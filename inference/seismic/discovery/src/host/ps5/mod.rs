@@ -20,7 +20,7 @@
 #![cfg_attr(not(target_vendor = "sie"), allow(dead_code, unused_imports))]
 
 use super::resolve;
-use seismic_topology::{CacheSize, Reported, ReportedBy};
+use seismic_topology::{CacheSize, DrmMemory, PciLocation, Reported, ReportedBy};
 use std::num::NonZeroUsize;
 
 /// Every OS read discovery makes on the PS5, its one owner. A `sysctl` name
@@ -228,10 +228,20 @@ pub(super) fn diagnostics(_sys: &impl Sys) -> Vec<seismic_topology::Diagnostic> 
 /// No cross-sample history is latched on the PS5.
 pub(crate) fn reset_sample_history() {}
 
+/// The console has no Linux DRM sysfs interface.
+pub(crate) fn device_drm_memory(_sys: &impl Sys, _location: PciLocation) -> Option<DrmMemory> {
+    None
+}
+
+/// The console's GPU allocations charge no host virtual commit (a Windows WDDM figure).
+pub(crate) fn commit_headroom(_sys: &impl Sys) -> Option<u64> {
+    None
+}
+
 mod memory;
 mod topology;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use memory::sample;
+pub(crate) use memory::{sample, sample_with_limits};
 pub(crate) use topology::{device_node, firmware, pin, place_process, processors};
