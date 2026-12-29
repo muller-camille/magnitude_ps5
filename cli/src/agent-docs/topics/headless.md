@@ -48,12 +48,16 @@ API and the Magnitude app on `http://127.0.0.1:10100`, so by default only this c
 - OpenAI-compatible: `http://127.0.0.1:10100/inference/v1`
 - Anthropic-compatible: `http://127.0.0.1:10100/inference/anthropic`
 
+Set `MAGNITUDE_PORT` or `network.port` in `config.json` to change the port (default `10100`). Set `MAGNITUDE_ENGINE_PORT` or `inference.enginePort` to pin the internal engine's loopback port.
+
 While it serves, `magnitude app open` opens the Magnitude app in this computer's browser at
 `http://127.0.0.1:10100`, or prints that address where there is no browser. It is the same app as the
 desktop app, without one-click Connect in Connections.
 
 A loaded model is unloaded after an hour without requests, or when the system runs short of memory;
-the next request, or `magnitude models load`, loads it again.
+the next request, or `magnitude models load`, loads it again. Change **Unload idle models** under
+**Settings → General** (applies immediately), or set `modelIdleTimeoutMinutes` (`1`–`65535`, or
+`null` to disable) in `config.json` (applies at the next service start).
 
 Run other commands, such as `magnitude status`, `magnitude models recommend` and
 `magnitude models pull <model-id>`, in another shell while it serves. They use the running service
@@ -228,14 +232,19 @@ background, waits until no inference request is running, installs it beside the 
 restarts in place. Clients reconnect when it is back, and a background service keeps running through
 the update. If a new version fails, it is held back and the current one keeps serving.
 
-To stop the automatic downloads, set `"autoDownloadUpdates": false` in `~/.magnitude/config.json`.
+To stop the automatic downloads while staying on the release channel, set `"autoDownloadUpdates": false` in `~/.magnitude/config.json`.
 `serve` then only prints that an update is available. Install one on demand with:
 
 ```sh
-magnitude update install
+magnitude update
 ```
 
-Without a running `serve`, nothing updates by itself; `magnitude update install` still works.
+To pin a specific version (pausing automatic downloads, idle installs, and update notices), install
+with `--version <semver>` (`-Version <semver>` on Windows), run `magnitude update <semver>`
+or `magnitude update pin`, or set `"pinnedVersion": "<semver>"` in `~/.magnitude/config.json`. Run
+`magnitude update unpin` (or clear `pinnedVersion`) to resume normal channel updates.
+
+Without a running `serve`, nothing updates by itself; `magnitude update [version]` still works.
 
 ## Switching to the desktop app
 

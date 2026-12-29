@@ -3,7 +3,7 @@
 
 use crate::{Charges, Contract, Device, TensorError};
 
-pub use seismic_runtime::pool::{block_bytes, BlockSize, BlockSizing, NativeAllocations, SizingError, BLOCK_ALIGNMENT};
+pub use seismic_runtime::pool::{block_bytes, block_bytes_for_capacity, BlockSize, BlockSizing, NativeAllocations, SizingError, BLOCK_ALIGNMENT};
 
 /// One store's granule pool on a device: blocks of the backend's plain
 /// allocations, each charged to the pool's ledger entry, cut into granules
@@ -139,6 +139,12 @@ impl Pool {
         self.inner.return_freed(freed)
     }
 
+    /// Return every currently empty block to the OS or driver without vacating
+    /// partially-occupied blocks (infallible: submits no GPU work).
+    pub fn return_empty_blocks(&self) -> u64 {
+        self.inner.return_empty_blocks()
+    }
+
     /// Synchronously return `freed` bytes to the OS or driver, waiting on any
     /// in-flight fences so every returned block is physically freed before
     /// returning.
@@ -211,7 +217,7 @@ mod tests {
             let freed = (2 * per_block - 2) * GRANULE;
             assert_eq!(pool.return_freed(0).unwrap(), 0, "each block keeps a live slab");
             let charged = tally.held();
-            let returned = pool.return_freed(freed).unwrap();
+            let returned = pool.return_freed_sync(freed).unwrap();
             assert!(returned >= block, "the newer block returned: {returned} of {block}");
             assert_eq!(pool.held_bytes(), held - returned, "the pool holds one block less");
             assert_eq!(tally.held(), charged - returned, "its charge left with it");

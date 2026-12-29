@@ -14,9 +14,9 @@
 
 use crate::decoder::{self, Context};
 use crate::{
-    Block, Decoder, DefinitionError, HeadNorm, HistoryRows, HyperConnectionMixing, Operator,
-    ResidualForm, RmsNorm, SublayerIndex, TokenId, WeightDescriptor, WeightKind, WeightRole,
-    WeightScope, checked_product, expect_shape,
+    Block, Decoder, DefinitionError, HeadNorm, HistoryRows, HyperConnectionMixing, InputBasis,
+    Operator, ResidualForm, RmsNorm, SublayerIndex, TokenId, WeightDescriptor, WeightKind,
+    WeightRole, WeightScope, checked_product, expect_shape,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -161,7 +161,7 @@ pub struct DraftContextProjection {
 /// where `hidden_i` is the slot's output-normed row.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConfidenceHead {
-    /// `[hidden + rank]` or `[1, hidden + rank]`.
+    /// `[hidden + rank]`.
     pub weight: WeightDescriptor,
     /// `[1]`; absent when the confidence projection has no bias.
     pub bias: Option<WeightDescriptor>,
@@ -700,6 +700,12 @@ pub struct DraftDefinition {
     /// per-slot learned embeddings (`mask_embed`).
     pub mask: DraftMask,
     pub layout: BlockLayout,
+    /// Optional draft-wide online block-256 input-basis rotation
+    /// (`magnitude.input_basis.*`). Every trellis-encoded draft projection
+    /// rotates its input activation vector with this basis before projection;
+    /// non-trellis weights remain unrotated.
+    #[serde(default)]
+    pub input_basis: Option<InputBasis>,
 }
 
 impl DraftDefinition {
@@ -832,7 +838,7 @@ impl DraftDefinition {
                             ));
                         }
                     }
-                    HyperConnectionMixing::LowRankGated { .. } => {
+                    HyperConnectionMixing::LowRankGated { .. } | HyperConnectionMixing::Static => {
                         return Err(DefinitionError::new(
                             "draft hyper-connections admit Sinkhorn mixing only",
                         ));
@@ -978,10 +984,7 @@ impl DraftDefinition {
                     let joined = hidden
                         .checked_add(rank)
                         .ok_or_else(|| DefinitionError::new("draft confidence width overflows"))?;
-                    if confidence.weight.shape != [joined] && confidence.weight.shape != [1, joined]
-                    {
-                        return Err(DefinitionError::new("draft confidence weight shape"));
-                    }
+                    expect_shape(&confidence.weight, &[joined], "draft confidence weight")?;
                     if let Some(bias) = &confidence.bias {
                         expect_shape(bias, &[1], "draft confidence bias")?;
                     }

@@ -10,7 +10,7 @@ use crate::operators::gated_delta::graph::{RecurrentControlPorts, bank_ports, sl
 use crate::operators::{Join, RecurrentBank, split_bank};
 use crate::programs::graph::facts::Numbers;
 use seismic::Argument;
-use crate::operators::output::{CheckedPostNormEntries, PostNorm, PostNormShape, TailEntries, post_norm};
+use crate::operators::output::{CheckedTailEntries, PostNorm, PostNormShape, TailEntries, gated_post_norm, post_norm};
 use crate::programs::graph::{
     GraphError,
     draft::{ControlSource, GraphDraft},
@@ -20,7 +20,7 @@ use crate::programs::native_target_graph::{
     PlannedWeights, WeightPort, packed_weight, scaled_weight, weight,
 };
 use crate::{
-    ShortConvBinding, ShortConvShape, StateResourcePlan, SublayerTail, native::ShortConvKernels,
+    ShortConvBinding, ShortConvShape, StateResourcePlan, native::ShortConvKernels,
 };
 use magnitude_family_contracts::{ShortConv, WeightKind, WeightScope};
 use magnitude_kernels::{attention_output, short_conv_project, short_conv_rows};
@@ -49,7 +49,7 @@ pub(crate) struct CheckedShortConvEntries {
     project: [(&'static str, Element); 5],
     rows: [(&'static str, Element); 1],
     output: [(&'static str, Element); 2],
-    post_norm: Option<CheckedPostNormEntries>,
+    tail: Option<CheckedTailEntries>,
 }
 
 impl CheckedShortConvEntries {
@@ -64,14 +64,7 @@ impl CheckedShortConvEntries {
             ],
             rows: [("A", binding.activation)],
             output: [("OW", binding.output), ("A", binding.activation)],
-            post_norm: match binding.tail {
-                SublayerTail::Residual => None,
-                SublayerTail::PostNorm { norm, .. } => Some(CheckedPostNormEntries::new(
-                    binding.output,
-                    binding.activation,
-                    norm,
-                )),
-            },
+            tail: CheckedTailEntries::from_tail(binding.tail, binding.output, binding.activation),
         }
     }
 
@@ -81,10 +74,7 @@ impl CheckedShortConvEntries {
         ShortConvGraphEntries {
             project: G::bind_ranged(&self.project),
             rows: G::bind(&self.rows),
-            output: match &self.post_norm {
-                None => TailEntries::Residual(G::bind_ranged(&self.output[..])),
-                Some(post_norm) => TailEntries::PostNorm(post_norm.entries()),
-            },
+            output: CheckedTailEntries::tail_entries(&self.tail, &self.output[..]),
         }
     }
 }
@@ -266,6 +256,7 @@ pub(crate) fn short_conv<'a, G: GraphDraft + 'a>(
             // One output head of every channel.
             let gated = gated.reshape(&[block.rows.clone(), Dim::from(1u64), shape.channels.clone()]);
             let inject = join.inject(graph, &block.rows, constants)?;
+            let no_rht = GraphConstant::empty_of(graph, Element::i32(), &[0, 0], constants)?;
             graph
                 .enqueue(
                     G::pick(entry, &block.rows),
@@ -274,6 +265,7 @@ pub(crate) fn short_conv<'a, G: GraphDraft + 'a>(
                         &[
                             ("OS", output.operands.scale.extent.clone()),
                             ("OB", output.operands.bound.extent.clone()),
+                            ("RHT", Dim::from(0u64)),
                         ],
                     ]
                     .concat(),
@@ -282,13 +274,15 @@ pub(crate) fn short_conv<'a, G: GraphDraft + 'a>(
                         inject: (&inject).into(),
                         gated: (&gated).into(),
                         output_weight: (&output.weight).into(),
+                        unrounded: join.unrounded_arg(),
                         output_scale: (&output.operands.scale.tensor).into(),
                         output_bound: (&output.operands.bound.tensor).into(),
+                        rht: (&no_rht).into(),
                     },
                 )?
                 .value
         }
-        (TailEntries::PostNorm(entries), Some(tail)) => {
+        (TailEntries::PostNorm(entries), Some(PostNorm::Scaled { epsilon, scale })) => {
             let norm = weight(graph, WeightKind::PostNorm)?;
             let out_rows = GraphConstant::row_identity(graph, &block.rows, Some("M"))?;
             let mixed = post_norm(
@@ -305,7 +299,34 @@ pub(crate) fn short_conv<'a, G: GraphDraft + 'a>(
                     inputs: shape.channels.clone(),
                     outputs: shape.hidden.clone(),
                 },
-                tail,
+                epsilon.f32(),
+                scale.f32(),
+                0,
+            )?;
+            constants.push(out_rows);
+            mixed
+        }
+        (TailEntries::GatedPostNorm(entries), Some(PostNorm::Gated { epsilon })) => {
+            let norm = weight(graph, WeightKind::PostNorm)?;
+            let gate = weight(graph, WeightKind::ResidualScale)?;
+            let out_rows = GraphConstant::row_identity(graph, &block.rows, Some("M"))?;
+            let mixed = gated_post_norm(
+                graph,
+                entries,
+                hidden,
+                (&gated).into(),
+                &output,
+                &norm,
+                &gate,
+                out_rows.port().tensor(),
+                PostNormShape {
+                    rows: block.rows.clone(),
+                    out: block.rows.clone(),
+                    inputs: shape.channels.clone(),
+                    outputs: shape.hidden.clone(),
+                },
+                epsilon.f32(),
+                0,
             )?;
             constants.push(out_rows);
             mixed
@@ -485,12 +506,14 @@ mod tests {
                     experts,
                     selected: 4,
                     intermediate: features,
+                    routed_input: None,
                     router: Router {
                         weight: tensor(name("ffn_gate_inp"), vec![experts, HIDDEN]),
                         input: RouterInput::Operator,
                         score: ScoreFunction::Sigmoid,
                         selection: ExpertSelection::TopK {
                             bias: Some(tensor(name("exp_probs_b"), vec![experts])),
+                            bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
                         },
                         media_bias: None,
                         normalization: RouteNormalization::SumPlusEpsilon(1e-6),
@@ -504,6 +527,8 @@ mod tests {
                     },
                     expert_down: tensor(name("ffn_down_exps"), vec![experts, HIDDEN, features]),
                     expert_scale: None,
+                    expert_output_norm: None,
+                    input_basis: None,
                     latent: None,
                     shared: None,
                 })),
@@ -555,6 +580,7 @@ mod tests {
                     unpadded_vocabulary: None,
                     softcap: None,
                 },
+                input_basis: None,
             },
             head: None,
             vision: None,

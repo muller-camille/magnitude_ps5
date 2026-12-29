@@ -2169,6 +2169,44 @@ impl StreamProgram {
         )
     }
 
+    /// As [`execute`](Self::execute), writing directly into caller-owned
+    /// `output` (`source.len() / unit * per_unit` bytes).
+    fn execute_into(&self, source: &[u8], unit: usize, flip: Option<&[u8]>, output: &mut [u8]) {
+        self.executions_into(source, unit, flip, Delivery::Whole, output);
+    }
+
+    /// As [`execute_mapped`](Self::execute_mapped), writing directly into
+    /// caller-owned `output` (`source.len() / unit * per_unit` bytes).
+    fn execute_mapped_into(
+        &self,
+        source: &[u8],
+        unit: usize,
+        flip: Option<&[u8]>,
+        per_unit: usize,
+        output: &mut [u8],
+        map: impl Fn(&[u8], &mut [u8]) + Sync,
+    ) {
+        self.executions_into(
+            source,
+            unit,
+            flip,
+            Delivery::Mapped {
+                per_unit,
+                map: &map,
+            },
+            output,
+        );
+    }
+
+    fn output_len(&self, source_len: usize, unit: usize, per_unit: Option<usize>) -> usize {
+        assert_eq!(source_len % unit, 0, "a repack source is whole units");
+        let per_unit = per_unit.unwrap_or_else(|| {
+            let units = self.0.row_bytes() / unit;
+            self.0.output_bytes() / units
+        });
+        source_len / unit * per_unit
+    }
+
     fn executions(
         &self,
         source: &[u8],
@@ -2176,6 +2214,23 @@ impl StreamProgram {
         flip: Option<&[u8]>,
         delivery: Delivery<'_>,
     ) -> Vec<u8> {
+        let per_unit = match delivery {
+            Delivery::Whole => None,
+            Delivery::Mapped { per_unit, .. } => Some(per_unit),
+        };
+        let mut output = vec![0u8; self.output_len(source.len(), unit, per_unit)];
+        self.executions_into(source, unit, flip, delivery, &mut output);
+        output
+    }
+
+    fn executions_into(
+        &self,
+        source: &[u8],
+        unit: usize,
+        flip: Option<&[u8]>,
+        delivery: Delivery<'_>,
+        output: &mut [u8],
+    ) {
         let program = &self.0;
         let execution = program.row_bytes();
         assert_eq!(source.len() % unit, 0, "a repack source is whole units");
@@ -2189,7 +2244,11 @@ impl StreamProgram {
             Delivery::Whole => produced,
             Delivery::Mapped { per_unit, .. } => per_unit,
         };
-        let mut output = vec![0u8; source.len() / unit * per_unit];
+        assert_eq!(
+            output.len(),
+            source.len() / unit * per_unit,
+            "repack output buffer length differs from expected"
+        );
         let executions = source.len().div_ceil(execution);
         let threads = threads(source.len());
         let chunk = executions.div_ceil(threads).max(1);
@@ -2256,12 +2315,16 @@ impl StreamProgram {
                 }
             }
         };
-        std::thread::scope(|scope| {
-            for (index, output) in output.chunks_mut(chunk * units * per_unit).enumerate() {
-                seismic_threads::spawn_scoped(scope, "repack-program", move || run(index * chunk, output)).expect("invariant violated: the host starts a thread");
-            }
-        });
-        output
+        if threads <= 1 {
+            run(0, output);
+        } else {
+            std::thread::scope(|scope| {
+                for (index, output) in output.chunks_mut(chunk * units * per_unit).enumerate() {
+                    seismic_threads::spawn_scoped(scope, "repack-program", move || run(index * chunk, output))
+                        .expect("invariant violated: the host starts a thread");
+                }
+            });
+        }
     }
 }
 
@@ -2343,42 +2406,49 @@ impl PacketForms {
         if output.is_empty() {
             return output;
         }
-        let per_thread = rows.div_ceil(threads(source.len()));
-        std::thread::scope(|scope| {
-            for (index, output) in output.chunks_mut(per_thread * row_packets * form).enumerate() {
-                seismic_threads::spawn_scoped(scope, "repack-program", move || {
-                    let mut executor = program.executor();
-                    let mut sources = Vec::with_capacity(program.row_segments());
-                    for (row, out) in output.chunks_mut(row_packets * form).enumerate() {
-                        let row = (index * per_thread + row) as u64;
-                        for (first, out) in out.chunks_mut(program.packets() * form).enumerate() {
-                            let first = (first * program.packets()) as u64;
-                            let spans = matrices.packet_spans(row, first..first + (out.len() / form) as u64);
-                            // In place when the execution's packets are all
-                            // the program's and each span and a block past
-                            // it lie in the source.
-                            sources.clear();
-                            if out.len() == program.output_bytes()
-                                && spans.clone().all(|span| span.end as usize + BLOCK <= source.len())
-                            {
-                                sources.extend(spans.map(|span| source[span.start as usize..].as_ptr()));
-                                // SAFETY: each segment and a block past it lie
-                                // in `source`, and the output is `out`.
-                                unsafe { executor.run_into(&sources, &[out.as_mut_ptr()]) };
-                                continue;
-                            }
-                            // Past the packets, the staging holds what an
-                            // earlier execution left: packets convert apart,
-                            // and the output past them is not kept.
-                            for (segment, span) in spans.enumerate() {
-                                executor.stage(0, segment, &source[span.start as usize..span.end as usize]);
-                            }
-                            out.copy_from_slice(&executor.run()[..out.len()]);
-                        }
+        let thread_count = threads(source.len());
+        let per_thread = rows.div_ceil(thread_count);
+        let run_chunk = |index: usize, output: &mut [u8]| {
+            let mut executor = program.executor();
+            let mut sources = Vec::with_capacity(program.row_segments());
+            for (row, out) in output.chunks_mut(row_packets * form).enumerate() {
+                let row = (index * per_thread + row) as u64;
+                for (first, out) in out.chunks_mut(program.packets() * form).enumerate() {
+                    let first = (first * program.packets()) as u64;
+                    let spans = matrices.packet_spans(row, first..first + (out.len() / form) as u64);
+                    // In place when the execution's packets are all
+                    // the program's and each span and a block past
+                    // it lie in the source.
+                    sources.clear();
+                    if out.len() == program.output_bytes()
+                        && spans.clone().all(|span| span.end as usize + BLOCK <= source.len())
+                    {
+                        sources.extend(spans.map(|span| source[span.start as usize..].as_ptr()));
+                        // SAFETY: each segment and a block past it lie
+                        // in `source`, and the output is `out`.
+                        unsafe { executor.run_into(&sources, &[out.as_mut_ptr()]) };
+                        continue;
                     }
-                }).expect("invariant violated: the host starts a thread");
+                    // Past the packets, the staging holds what an
+                    // earlier execution left: packets convert apart,
+                    // and the output past them is not kept.
+                    for (segment, span) in spans.enumerate() {
+                        executor.stage(0, segment, &source[span.start as usize..span.end as usize]);
+                    }
+                    out.copy_from_slice(&executor.run()[..out.len()]);
+                }
             }
-        });
+        };
+        if thread_count <= 1 {
+            run_chunk(0, &mut output);
+        } else {
+            std::thread::scope(|scope| {
+                for (index, output) in output.chunks_mut(per_thread * row_packets * form).enumerate() {
+                    seismic_threads::spawn_scoped(scope, "repack-program", move || run_chunk(index, output))
+                        .expect("invariant violated: the host starts a thread");
+                }
+            });
+        }
         output
     }
 }
@@ -2549,6 +2619,11 @@ pub struct ScaledCodesPlacement {
 }
 
 impl ScaledCodesPlacement {
+    /// Output byte length produced for `source_len` bytes of source rows.
+    pub fn output_len(&self, source_len: usize, per_row: Option<usize>) -> usize {
+        self.program.output_len(source_len, self.row, per_row)
+    }
+
     /// The placed rows of `source`, whole source rows, each mapped by
     /// `map(placed row, mapped row)` into `per_row` bytes while it is hot.
     pub fn execute_mapped(
@@ -2561,9 +2636,33 @@ impl ScaledCodesPlacement {
             .execute_mapped(source, self.row, self.flip.as_deref(), per_row, map)
     }
 
+    /// As [`Self::execute_mapped`], writing directly into caller-owned `output`.
+    pub fn execute_mapped_into(
+        &self,
+        source: &[u8],
+        per_row: usize,
+        output: &mut [u8],
+        map: impl Fn(&[u8], &mut [u8]) + Sync,
+    ) {
+        self.program.execute_mapped_into(
+            source,
+            self.row,
+            self.flip.as_deref(),
+            per_row,
+            output,
+            map,
+        );
+    }
+
     /// The placed rows of `source`, whole source rows.
     pub fn execute(&self, source: &[u8]) -> Vec<u8> {
         self.program.execute(source, self.row, self.flip.as_deref())
+    }
+
+    /// As [`Self::execute`], writing directly into caller-owned `output`.
+    pub fn execute_into(&self, source: &[u8], output: &mut [u8]) {
+        self.program
+            .execute_into(source, self.row, self.flip.as_deref(), output);
     }
 }
 

@@ -12,10 +12,10 @@ mod enqueue;
 mod executor;
 mod graph_cost;
 pub mod model;
-#[cfg(not(target_os = "windows"))]
 mod nvml;
 pub mod nvrtc;
 mod open;
+pub mod peer;
 mod profile;
 mod ptx;
 mod registered;
@@ -24,7 +24,7 @@ pub mod toolchain;
 pub mod topology;
 pub mod transfer;
 pub use driver::Event;
-pub use executor::PooledEvent;
+pub use executor::{HostGatedDrainGuard, PooledEvent};
 
 /// What `process` holds on the NVIDIA GPU `uuid` (`cuDeviceGetUuid_v2`,
 /// Vulkan's `deviceUUID`) through CUDA or graphics contexts, as NVML counts
@@ -140,7 +140,11 @@ pub use buffer::Buffer;
 pub use capability::CudaIntrinsic;
 pub use command::{CompiledKernel, OccupancyRelation};
 pub use compile::NativeCandidate;
-pub use executor::{CudaStores, Device, Executor, MemoryInfo, NativeStream};
+pub use direct::{DagToken, DirectExternalOp};
+pub use peer::BatchOpKind;
+pub use executor::{
+    wddm_non_local_headroom, wddm_non_local_room, CudaStores, Device, Executor, MemoryInfo, NativeStream,
+};
 pub use graph_cost::{graph_cost, UNMEASURED as UNMEASURED_GRAPH_COST};
 pub use open::{open, open_analytical, usable_memory_bytes, OpenedCuda};
 pub use profile::{

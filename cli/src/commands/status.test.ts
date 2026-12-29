@@ -112,7 +112,7 @@ describe("Magnitude service definitions", () => {
       startsAutomaticallyOnLogin: Option.none(), activeModel: { _tag: "Observed", model: Option.none() },
       owner: Option.some({ _tag: "Headless", service: false }),
       reach: Option.some({ endpoint: "http://127.0.0.1:10100", configPath: "/var/lib/magnitude/config.json", service: true, kubernetes: false,
-        network: Option.some({ enabled: true, bind: Option.none(), port: 10100, pending: false, container: false, interfaces: [{ name: "eth0", address: "10.0.0.4", kind: "lan" }] }) }),
+        network: Option.some({ enabled: true, bind: Option.none(), port: 10100, pending: false, container: false, remoteApp: false, interfaces: [{ name: "eth0", address: "10.0.0.4", kind: "lan" }] }) }),
       retrying: Option.none(), imageNotice: Option.none(), elsewhere: Option.none(),
     })
     expect(output).toContain("Address         *:10100 (all interfaces)")
@@ -120,5 +120,18 @@ describe("Magnitude service definitions", () => {
     expect(output).toContain("On this computer:   http://127.0.0.1:10100")
     expect(output).toContain("http://10.0.0.4:10100")
     expect(output).toContain("http://10.0.0.4:10100/inference/v1")
+  })
+
+  it("shows pinned version status inline when matching or differing from running version", () => {
+    const base = {
+      status: "Ready" as const, address: "127.0.0.1:10100",
+      startsAutomaticallyOnLogin: Option.none(), activeModel: { _tag: "Unavailable" as const },
+      owner: Option.some({ _tag: "Headless" as const, service: false }), reach: Option.none(),
+      retrying: Option.none(), imageNotice: Option.none(), elsewhere: Option.none(),
+    }
+    expect(renderStatus({ ...base, version: Option.some("0.3.16"), pinnedVersion: Option.some("0.3.16") }))
+      .toContain("  Version         0.3.16 (pinned)\n")
+    expect(renderStatus({ ...base, version: Option.some("0.3.20"), pinnedVersion: Option.some("0.3.16") }))
+      .toContain("  Version         0.3.20 (pinned to 0.3.16)\n")
   })
 })

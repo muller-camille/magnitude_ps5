@@ -143,6 +143,7 @@ pub(crate) fn fixture_definition_of(hidden: u64) -> ModelDefinition {
                 unpadded_vocabulary: None,
                 softcap: None,
             },
+            input_basis: None,
         },
         head: None,
         vision: None,
@@ -315,6 +316,7 @@ pub(crate) fn separate_draft_fixture(owns_output: bool) -> (ModelDefinition, Pac
         block_size: 2,
         mask: magnitude_family_contracts::DraftMask::Token(TokenId(0)),
         layout: BlockLayout::MaskSlots,
+        input_basis: None,
     });
     definition.validate().unwrap();
     let draft = definition.draft.as_ref().unwrap();
@@ -411,6 +413,7 @@ pub(crate) fn mix_site_hidden() -> u64 {
                 "S" => STREAMS,
                 "LR" => RANK,
                 "C" => u64::from(injected),
+                "DS" | "IS" | "RHT" => 0,
                 other => unreachable!("`stream_mix_down` declares no static `{other}`"),
             };
             statics.with_static(name.clone(), value)
@@ -529,11 +532,15 @@ pub fn sinkhorn_fixture_definition_over(
                 experts: EXPERTS,
                 selected: EXPERTS,
                 intermediate: FEATURES,
+                routed_input: None,
                 router: Router {
                     weight: descriptor(&name("ffn_gate_inp"), &[EXPERTS, hidden]),
                     input: RouterInput::Operator,
                     score: ScoreFunction::Softmax,
-                    selection: ExpertSelection::TopK { bias: None },
+                    selection: ExpertSelection::TopK {
+                        bias: None,
+                        bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
+                    },
                     media_bias: None,
                     normalization: RouteNormalization::Sum,
                     scale: 1.0,
@@ -546,6 +553,8 @@ pub fn sinkhorn_fixture_definition_over(
                 },
                 expert_down: descriptor(&name("ffn_down_exps"), &[EXPERTS, hidden, FEATURES]),
                 expert_scale: None,
+                expert_output_norm: None,
+                input_basis: None,
                 latent: None,
                 shared: None,
             }));
@@ -584,6 +593,9 @@ pub fn glm_slice_fixture_definition() -> ModelDefinition {
         key_heads: heads,
         value_heads: heads,
         width: STATE,
+        value_width: None,
+        householder_steps: 1,
+        gate_norm_order: magnitude_family_contracts::GateNormOrder::NormBeforeGate,
         head_mapping: RecurrentHeadMapping::Grouped,
         query_key_value: descriptor("blk.0.attn_qkv", &[3 * inner, hidden]),
         beta: descriptor("blk.0.ssm_beta", &[heads, hidden]),
@@ -680,6 +692,7 @@ pub fn glm_slice_b_fixture() -> (ModelDefinition, PackageManifest) {
         width: INDEX_WIDTH,
         query: IndexerQuery {
             input: IndexerInput::QueryRank,
+            pre_norm: None,
             projection: weight("indexer.attn_q_b", &[HEADS * INDEX_WIDTH, QUERY_RANK]),
             norm: HeadNorm::None,
             rounding: RowRounding::None,
@@ -746,11 +759,15 @@ pub fn glm_slice_b_fixture() -> (ModelDefinition, PackageManifest) {
         experts: EXPERTS,
         selected: 8,
         intermediate: FEATURES,
+        routed_input: None,
         router: Router {
             weight: weight("ffn_gate_inp", &[EXPERTS, hidden]),
             input: RouterInput::Operator,
             score: ScoreFunction::Sigmoid,
-            selection: ExpertSelection::TopK { bias: Some(weight("exp_probs_b.bias", &[EXPERTS])) },
+            selection: ExpertSelection::TopK {
+                bias: Some(weight("exp_probs_b.bias", &[EXPERTS])),
+                bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
+            },
             media_bias: None,
             normalization: RouteNormalization::SumPlusEpsilon(1e-20),
             scale: 2.5,
@@ -758,12 +775,16 @@ pub fn glm_slice_b_fixture() -> (ModelDefinition, PackageManifest) {
         expert_up: gated(fp8("ffn_gate_exps", &stacked), fp8("ffn_up_exps", &stacked)),
         expert_down: fp8("ffn_down_exps", &[EXPERTS, hidden, FEATURES]),
         expert_scale: None,
+        expert_output_norm: None,
+        input_basis: None,
         latent: None,
         shared: Some(SharedExpert {
             intermediate: FEATURES,
             up: gated(fp8("ffn_gate_shexp", &[FEATURES, hidden]), fp8("ffn_up_shexp", &[FEATURES, hidden])),
             down: fp8("ffn_down_shexp", &[hidden, FEATURES]),
             gate: SharedExpertGate::None,
+            output_norm: None,
+            input_basis: None,
         }),
     }));
     let mut block = definition.decoder.blocks[0].clone();
@@ -989,11 +1010,15 @@ pub fn qwen4exp_fixture_definition_of(attention_blocks: u64, experts: u64) -> Mo
             experts,
             selected: 2,
             intermediate: FEATURES,
+            routed_input: None,
             router: Router {
                 weight: descriptor(&name("ffn_gate_inp"), &[experts, hidden]),
                 input: RouterInput::Operator,
                 score: ScoreFunction::Softmax,
-                selection: ExpertSelection::TopK { bias: None },
+                selection: ExpertSelection::TopK {
+                    bias: None,
+                    bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
+                },
                 media_bias: None,
                 normalization: RouteNormalization::Sum,
                 scale: 1.0,
@@ -1004,6 +1029,8 @@ pub fn qwen4exp_fixture_definition_of(attention_blocks: u64, experts: u64) -> Mo
             ),
             expert_down: descriptor(&name("ffn_down_exps"), &[experts, hidden, FEATURES]),
             expert_scale: None,
+            expert_output_norm: None,
+            input_basis: None,
             latent: None,
             shared: Some(SharedExpert {
                 intermediate: FEATURES,
@@ -1016,6 +1043,8 @@ pub fn qwen4exp_fixture_definition_of(attention_blocks: u64, experts: u64) -> Mo
                     &name("ffn_gate_inp_shexp"),
                     &[hidden],
                 )),
+                output_norm: None,
+                input_basis: None,
             }),
         }))
     };
@@ -1027,6 +1056,9 @@ pub fn qwen4exp_fixture_definition_of(attention_blocks: u64, experts: u64) -> Mo
         key_heads,
         value_heads,
         width: STATE,
+        value_width: None,
+        householder_steps: 1,
+        gate_norm_order: magnitude_family_contracts::GateNormOrder::NormBeforeGate,
         head_mapping: RecurrentHeadMapping::Tiled,
         query_key_value: descriptor("blk.0.attn_qkv", &[channels, hidden]),
         beta: descriptor("blk.0.ssm_beta", &[value_heads, hidden]),
@@ -1035,6 +1067,7 @@ pub fn qwen4exp_fixture_definition_of(attention_blocks: u64, experts: u64) -> Mo
             alpha: descriptor("blk.0.ssm_alpha", &[value_heads, hidden]),
             time_bias: descriptor("blk.0.ssm_dt", &[value_heads]),
             decay: descriptor("blk.0.ssm_a", &[value_heads]),
+            decay_min: None,
         },
         key_norm_epsilon: 1e-6 * STATE as f64,
         norm: rms("blk.0.ssm_norm", STATE),
@@ -1288,11 +1321,15 @@ pub fn routed_fixture_definition(shape: RoutedShape) -> ModelDefinition {
             experts,
             selected,
             intermediate,
+            routed_input: None,
             router: Router {
                 weight: descriptor(&name("ffn_gate_inp"), &[experts, hidden]),
                 input: RouterInput::Operator,
                 score: ScoreFunction::Softmax,
-                selection: ExpertSelection::TopK { bias: None },
+                selection: ExpertSelection::TopK {
+                    bias: None,
+                    bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
+                },
                 media_bias: None,
                 normalization: RouteNormalization::Sum,
                 scale: 1.0,
@@ -1305,6 +1342,8 @@ pub fn routed_fixture_definition(shape: RoutedShape) -> ModelDefinition {
             },
             expert_down: descriptor(&name("ffn_down_exps"), &[experts, hidden, intermediate]),
             expert_scale: None,
+            expert_output_norm: None,
+            input_basis: None,
             latent: None,
             shared: None,
         };

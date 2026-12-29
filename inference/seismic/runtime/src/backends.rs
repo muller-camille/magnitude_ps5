@@ -259,6 +259,7 @@ pub(crate) fn open(
     info: Executor,
     topology: Arc<DeviceTopology>,
     memory: Arc<DeviceStores>,
+    memory_limits: Arc<seismic_topology::MemoryLimits>,
     options: crate::artifacts::DeviceOptions,
 ) -> Result<Arc<DeviceInner>, OpenError> {
     let selector = info.selector();
@@ -299,8 +300,9 @@ pub(crate) fn open(
         #[cfg(target_os = "macos")]
         ExecutorSelector::Metal { registry_id } => {
             let handle = seismic_metal::DeviceHandle::discover()
+                .map_err(OpenError::Backend)?
                 .into_iter()
-                .find(|handle| handle.registry_id() == registry_id)
+                .find(|handle| handle.try_registry_id().ok() == Some(registry_id))
                 .ok_or(OpenError::IdentityChanged(selector))?;
             let service =
                 seismic_metal::MetalDevice::open(handle.clone(), memory.store(Contract::DeviceOnly))
@@ -344,8 +346,13 @@ pub(crate) fn open(
             let cuda = DeviceFormer::new(seismic_cuda::toolchain::CudaToolchain::new(service.clone(), architecture), &store);
             let cuda_ptx =
                 DeviceFormer::new(seismic_cuda::toolchain::CudaPtxToolchain::new(service.clone(), architecture), &store);
-            graph_cost = given
-                .map_or_else(|| seismic_cuda::graph_cost(&service, cuda_ptx.programs()).map_err(open_error), Ok)?;
+            graph_cost = match given {
+                Some(cost) => {
+                    service.set_graph_cost(cost);
+                    cost
+                }
+                None => seismic_cuda::graph_cost(&service, cuda_ptx.programs()).map_err(open_error)?,
+            };
             let executor = seismic_cuda::Executor::new(service.clone());
             let analytical = cuda_ptx.programs().clone();
             let kind = OpenedKind::Cuda(Arc::new(Opened::new(
@@ -401,6 +408,7 @@ pub(crate) fn open(
         info,
         topology,
         memory,
+        memory_limits,
         capabilities: std::sync::OnceLock::new(),
         kind,
         properties,
@@ -408,8 +416,12 @@ pub(crate) fn open(
         trace: std::sync::Mutex::new(None),
         artifacts: store,
         native: crate::native::NativeState::default(),
+        pending_slab_repairs: crate::pool::PendingSlabRepairs::default(),
         graph_cost,
         chosen: std::sync::Mutex::new(std::collections::HashMap::new()),
+        implementation_digests: std::sync::Mutex::new(std::collections::HashMap::new()),
+        logical_entries: std::sync::Mutex::new(std::collections::HashMap::new()),
+        offered_implementations: std::sync::Mutex::new(std::collections::HashMap::new()),
     }))
 }
 
@@ -539,6 +551,23 @@ impl DevicePrograms {
             }
             #[cfg(not(target_os = "macos"))]
             Self::Vulkan { vulkan } => vulkan.clear_stored(),
+        }
+    }
+
+    /// Clear accumulated toolchain compile-time observations so optional tuning
+    /// search prices challenger compiles cleanly without mandatory-census
+    /// parallel-contention bias.
+    pub(crate) fn reset_compile_pricing(&self) {
+        match self {
+            Self::Cpu { cpu } => cpu.clear_compiled(),
+            #[cfg(target_os = "macos")]
+            Self::Metal { metal } => metal.clear_compiled(),
+            Self::Cuda { cuda, cuda_ptx } => {
+                cuda.clear_compiled();
+                cuda_ptx.clear_compiled();
+            }
+            #[cfg(not(target_os = "macos"))]
+            Self::Vulkan { vulkan } => vulkan.clear_compiled(),
         }
     }
 
@@ -685,10 +714,29 @@ impl DeviceInner {
         self.ran_work();
         self.kind.map_read_only_host_region(region, alignment).map_err(crate::api::TensorError::Execution)
     }
+
+    /// Wait until every parked/active host-gated submission on this device's
+    /// compute queue has opened/drained, outside any submission-order or pool
+    /// locks. Used by synchronous pool reclaim (`Pool::return_freed_sync`)
+    /// after non-blocking compaction deferred behind a parked host gate.
+    pub(crate) fn wait_host_gates_open(&self) -> Result<(), ExecutionError> {
+        seismic_memory::assert_blocking_allocation_allowed("DeviceInner::wait_host_gates_open");
+        match &self.kind {
+            #[cfg(not(target_os = "macos"))]
+            OpenedKind::Vulkan(opened) => opened.service().wait_host_gates_open(),
+            OpenedKind::Cuda(opened) => {
+                drop(opened.service().drain_host_gated_flights());
+                Ok(())
+            }
+            OpenedKind::Cpu(_) => Ok(()),
+            #[cfg(target_os = "macos")]
+            OpenedKind::Metal(_) => Ok(()),
+        }
+    }
 }
 
 pub(crate) fn host_cores() -> Result<std::num::NonZeroUsize, String> {
-    seismic_discovery::discover_processors().cores()
+    seismic_discovery::unplaced_processors().cores()
 }
 
 fn open_error(error: ExecutionError) -> OpenError {
@@ -707,6 +755,23 @@ impl OpenedKind {
                     .map(|info| info.free_bytes)
                     .map_err(|error| ObservationError::Failed(error.to_string())),
             ),
+            _ => None,
+        }
+    }
+
+    /// Raw CUDA driver `CUstream` handle for the compute stream; `None` on
+    /// non-CUDA backends.
+    pub(crate) fn cuda_compute_stream_raw(&self) -> Option<*mut std::ffi::c_void> {
+        match self {
+            Self::Cuda(device) => Some(device.service().compute_stream_raw()),
+            _ => None,
+        }
+    }
+
+    /// CUDA device ordinal; `None` on non-CUDA backends.
+    pub(crate) fn cuda_ordinal(&self) -> Option<u32> {
+        match self {
+            Self::Cuda(device) => Some(device.service().ordinal()),
             _ => None,
         }
     }

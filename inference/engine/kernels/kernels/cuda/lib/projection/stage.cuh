@@ -833,12 +833,14 @@ __device__ __forceinline__ void block_packed_codes(const Pro &pro, const float *
 // `ULEA` missing `ULEA.HI.X`.
 __device__ __forceinline__ u8 *advance_row_bytes(u8 *base, u64 bytes) {
     const u64 addr = reinterpret_cast<u64>(base);
-    u32 lo, hi;
     u64 sum;
-    asm("add.cc.u32 %1, %3, %5;\n\t"
-        "addc.u32 %2, %4, %6;\n\t"
-        "mov.b64 %0, {%1, %2};"
-        : "=l"(sum), "=&r"(lo), "=&r"(hi)
+    asm("{\n\t"
+        ".reg .u32 lo, hi;\n\t"
+        "add.cc.u32 lo, %1, %3;\n\t"
+        "addc.u32 hi, %2, %4;\n\t"
+        "mov.b64 %0, {lo, hi};\n\t"
+        "}"
+        : "=l"(sum)
         : "r"((u32)addr), "r"((u32)(addr >> 32)),
           "r"((u32)bytes), "r"((u32)(bytes >> 32)));
     return reinterpret_cast<u8 *>(sum);
@@ -939,6 +941,42 @@ template <class Pro> struct OperandsOf<3, Pro> {
 };
 template <int RECIPE, class Pro> using Operands = typename OperandsOf<RECIPE, Pro>::type;
 
+// Online static 256-lane basis rotation wrapper (`0`: identity, `1`: universal
+// fixed RHT256_NEG_MASK, `2`: pure WHT256) applied inside `form_row` right
+// after the wrapped prologue forms rounded-A activations.
+template <int RHT_, class Pro> struct RhtRows : Pro {
+    static constexpr int RHT_MODE = RHT_;
+    static constexpr bool STAGED = (RHT_ != 0) || Pro::STAGED;
+    static constexpr bool SINGLE_PASS_RMS = (RHT_ == 0) && has_single_pass_rms<Pro>::value;
+};
+template <int RHT_, class Pro> struct RhtWrap {
+    using type = RhtRows<RHT_, Pro>;
+};
+template <class Pro> struct RhtWrap<0, Pro> {
+    using type = Pro;
+};
+template <int RHT_, class Pro> using WithRht = typename RhtWrap<RHT_, Pro>::type;
+
+template <class Pro, class = void> struct rht_mode_of {
+    static constexpr int value = 0;
+};
+template <class Pro> struct rht_mode_of<Pro, decltype(void(Pro::RHT_MODE))> {
+    static constexpr int value = Pro::RHT_MODE;
+};
+template <class Pro, bool FOUR_OVER_SIX> struct rht_mode_of<Nvfp4Rows<Pro, FOUR_OVER_SIX>, void> {
+    static constexpr int value = rht_mode_of<Pro>::value;
+};
+template <class Pro> struct rht_mode_of<Mxfp8Rows<Pro>, void> {
+    static constexpr int value = rht_mode_of<Pro>::value;
+};
+
+template <int RHT_, class Pro> __device__ __forceinline__ WithRht<RHT_, Pro> with_rht(const Pro &pro) {
+    if constexpr (RHT_ == 0)
+        return pro;
+    else
+        return RhtRows<RHT_, Pro>{pro};
+}
+
 // The prologue's row m as A into out[m * K .. m * K + K), formed by the whole
 // block: the staging launch (one block per row, global scratch) and a GEMV
 // block at M = 1 (its shared memory, `shared_row`) both form rows with it. A
@@ -1004,6 +1042,38 @@ __device__ __forceinline__ void form_row(const Pro &pro, u32 m, u64 K, u8 *out,
         __syncthreads();
         if (published != nullptr && threadIdx.x < (unsigned)Pro::FACTORS)
             published->put(threadIdx.x * step, factors[threadIdx.x]);
+    }
+    constexpr int RHT_MODE = rht_mode_of<Pro>::value;
+    if constexpr (RHT_MODE != 0 && RECIPE == 0) {
+        const u64 lo = store_lo;
+        const u64 hi = clipped_hi;
+        if (lo < hi) {
+            const u32 warp = threadIdx.x >> 5u;
+            const u32 lane = threadIdx.x & 31u;
+            const u32 warps = blockDim.x >> 5u;
+            const bool vec4 = pro_can_vec4(pro, m);
+            const bool dst_vec4 = (!sliced && stage_stride == 0ull) ||
+                                  ((store_lo & 3ull) == 0ull && ((u64)m * out_stride & 3ull) == 0ull);
+            for (u64 blk = lo + (u64)warp * 256ull; blk < hi; blk += (u64)warps * 256ull) {
+                const u64 col = blk + (u64)lane * 8ull;
+                float lo4[4], hi4[4];
+                pro_load4(pro, vec4, factors, m, col, lo4);
+                pro_load4(pro, vec4, factors, m, col + 4ull, hi4);
+                float v[8] = {lo4[0], lo4[1], lo4[2], lo4[3], hi4[0], hi4[1], hi4[2], hi4[3]};
+                rht::fwht_256_warp_mode<RHT_MODE>(v, lane);
+                if (dst_vec4) {
+                    float out_lo[4] = {v[0], v[1], v[2], v[3]};
+                    float out_hi[4] = {v[4], v[5], v[6], v[7]};
+                    dst.template put_span<4>(col - lo, out_lo);
+                    dst.template put_span<4>(col + 4ull - lo, out_hi);
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        dst.put(col + (u64)j - lo, v[j]);
+                }
+            }
+        }
+        return;
     }
     if constexpr (RECIPE == 1 || RECIPE == 2) {
         const float g = nvfp4_stage::row_global<RECIPE == 2>(pro, factors, m, K, scratch);
@@ -1107,6 +1177,43 @@ __device__ __forceinline__ void form_row(const Pro &pro, u32 m, u64 K, u8 *out,
     }
 }
 
+// Single-pass dual formation of row `m` for mixed-RHT segmented projections:
+// prepares the prologue once, writes the unrotated 16-bit row to `unrot_out`,
+// and writes the static-RHT rotated 16-bit row to `rot_out`.
+template <int RHT_MODE, class Storage = Act, class Pro>
+__device__ __forceinline__ void form_row_dual(const Pro &pro, u32 m, u64 K, u8 *rot_out, u8 *unrot_out) {
+    static_assert(Storage::bytes == 2, "projection physical operands are 16-bit");
+    static_assert(RHT_MODE == 1 || RHT_MODE == 2, "form_row_dual requires active static RHT mode");
+    __shared__ float factors[Pro::FACTORS > 0 ? Pro::FACTORS : 1];
+    __shared__ float scratch[32];
+    if constexpr (Pro::FACTORS > 0) {
+        pro.prepare_row(factors, m, scratch);
+        __syncthreads();
+    }
+    const element::Out<Storage> rot_dst =
+        element::out_over_scratch<Storage>(advance_row_bytes(rot_out, (u64)m * K * (u64)Storage::bytes));
+    const element::Out<Storage> unrot_dst =
+        element::out_over_scratch<Storage>(advance_row_bytes(unrot_out, (u64)m * K * (u64)Storage::bytes));
+    const u32 warp = threadIdx.x >> 5u;
+    const u32 lane = threadIdx.x & 31u;
+    const u32 warps = blockDim.x >> 5u;
+    const bool vec4 = pro_can_vec4(pro, m);
+    for (u64 blk = (u64)warp * 256ull; blk < K; blk += (u64)warps * 256ull) {
+        const u64 col = blk + (u64)lane * 8ull;
+        float lo4[4], hi4[4];
+        pro_load4(pro, vec4, factors, m, col, lo4);
+        pro_load4(pro, vec4, factors, m, col + 4ull, hi4);
+        unrot_dst.template put_span<4>(col, lo4);
+        unrot_dst.template put_span<4>(col + 4ull, hi4);
+        float v[8] = {lo4[0], lo4[1], lo4[2], lo4[3], hi4[0], hi4[1], hi4[2], hi4[3]};
+        rht::fwht_256_warp_mode<RHT_MODE>(v, lane);
+        float out_lo[4] = {v[0], v[1], v[2], v[3]};
+        float out_hi[4] = {v[4], v[5], v[6], v[7]};
+        rot_dst.template put_span<4>(col, out_lo);
+        rot_dst.template put_span<4>(col + 4ull, out_hi);
+    }
+}
+
 // Warp-parallel equivalent of `form_packed_row` for a factor-free prologue
 // writing to a disjoint output `row` (`(K & 15) == 0`): zero SMEM and zero
 // block barriers. Single-pass registers for `K <= 512`; L1-cached two-pass
@@ -1191,15 +1298,16 @@ __device__ __forceinline__ void form_packed_row(const Pro &pro, u32 m, u64 K, u8
         const bool vec4 = pro_can_vec4(pro, m);
         const u64 step4 = (u64)blockDim.x * 4ull;
         const u32 qlane = threadIdx.x & 3u;
-        if (K <= 4096ull) {
-            // Single-pass coalesced HBM read into registers (<= 4 passes of 4 values/thread),
+        constexpr u32 REG_PASSES = 4u;
+        if (K <= (u64)REG_PASSES * step4) {
+            // Single-pass coalesced HBM read into registers (<= REG_PASSES passes of 4 values/thread),
             // zero 9 KB SMEM buffer, then 4-lane quad quantization with 2-shuffle coalesced
             // uint2 + u8 stores.
-            float v[4][4];
+            float v[REG_PASSES][4];
             float amax = 0.0f;
             const u32 passes = static_cast<u32>((K + step4 - 1ull) / step4);
 #pragma unroll
-            for (u32 p = 0u; p < 4u; ++p) {
+            for (u32 p = 0u; p < REG_PASSES; ++p) {
                 v[p][0] = v[p][1] = v[p][2] = v[p][3] = 0.0f;
                 if (p < passes) {
                     const u64 k = (u64)p * step4 + (u64)threadIdx.x * 4ull;
@@ -1215,7 +1323,7 @@ __device__ __forceinline__ void form_packed_row(const Pro &pro, u32 m, u64 K, u8
             const float g = packets::nvfp4::global_scale<RECIPE == 2>(reduce::group_peak(amax, scratch));
             const u32 warp_base_thread = threadIdx.x & ~31u;
 #pragma unroll
-            for (u32 p = 0u; p < 4u; ++p) {
+            for (u32 p = 0u; p < REG_PASSES; ++p) {
                 if (p < passes) {
                     const u64 base = (u64)p * step4;
                     if (base + (u64)warp_base_thread * 4ull < K) {
@@ -1269,6 +1377,17 @@ __device__ __forceinline__ void form_packed_row(const Pro &pro, u32 m, u64 K, u8
                 *reinterpret_cast<uint2 *>(row + block * 8) = codes[i];
                 row[PackedRows::scales(K) + block] = scale_fields[i];
             }
+        }
+        if (threadIdx.x == 0)
+            *reinterpret_cast<float *>(row + PackedRows::global(K)) = g;
+    } else {
+        const float g = nvfp4_stage::row_global<RECIPE == 2>(pro, factors, m, K, scratch);
+        for (u64 block = threadIdx.x; block < K / 16; block += blockDim.x) {
+            u8 sf;
+            uint2 codes;
+            nvfp4_stage::block_packed_codes<RECIPE == 2>(pro, factors, m, block, g, sf, codes);
+            *reinterpret_cast<uint2 *>(row + block * 8) = codes;
+            row[PackedRows::scales(K) + block] = sf;
         }
         if (threadIdx.x == 0)
             *reinterpret_cast<float *>(row + PackedRows::global(K)) = g;
@@ -1570,6 +1689,44 @@ template <bool ENTRIES> __device__ __forceinline__ u32 s8_real_offset(u32 v) {
         return half * 16 + 2 * t + (j % 2) + 8 * (j / 2);
 }
 
+// Quantize one 256-column block already rotated into per-warp shared memory
+// `warp_vals[0..256)` (lanes 0..7 quantize one 32-value group each).
+template <bool ENTRIES, bool GROUP64>
+__device__ __forceinline__ void stage_s8_block_from_smem(const float *warp_vals, u32 lane, u32 m, u64 K, u64 blk,
+                                                         u8 *q_row, float2 *groups) {
+    if (lane < 8u) {
+        const u64 group = (blk >> 5u) + lane;
+        const float *src = warp_vals + lane * 32u;
+        float values[32];
+        float maximum = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            values[j] = src[j];
+            maximum = packets::peak_with(maximum, values[j]);
+        }
+        if constexpr (GROUP64)
+            maximum = packets::peak_with(maximum, __shfl_xor_sync(0xffu, maximum, 1));
+        const float d = packets::int8_scale_of(maximum);
+        int total = 0;
+        u32 words[8];
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            u32 word = 0;
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const int code = packets::int8_code_of(values[s8_real_offset<ENTRIES>(4 * w + b)], d);
+                total += code;
+                word |= ((u32)code & 0xFFu) << (8 * b);
+            }
+            words[w] = word;
+        }
+        uint4 *out = reinterpret_cast<uint4 *>(q_row + group * 32ull);
+        out[0] = make_uint4(words[0], words[1], words[2], words[3]);
+        out[1] = make_uint4(words[4], words[5], words[6], words[7]);
+        groups[(u64)m * (K / 32ull) + group] = make_float2(d, d * (float)total);
+    }
+}
+
 // Staging launch of the INT8 candidate, one block per row m: the prologue's
 // row x[m, :] (rounded to A) quantized per 32 codes into `q` ([M, K] bytes,
 // virtual order, ENTRIES: `s8_real_offset`) and `groups` ([M, K / 32]
@@ -1580,6 +1737,30 @@ __device__ __forceinline__ void stage_row_s8(const Pro &pro, u32 m, u64 K, u8 *q
     __shared__ float scratch[32];
     pro.prepare_row(factors, m, scratch);
     __syncthreads();
+    constexpr int RHT_MODE = rht_mode_of<Pro>::value;
+    if constexpr (RHT_MODE != 0) {
+        __shared__ float rht_smem[8][256];
+        const u32 warp = threadIdx.x >> 5u;
+        const u32 lane = threadIdx.x & 31u;
+        const u32 warps = blockDim.x >> 5u;
+        const bool vec4 = pro_can_vec4(pro, m);
+        u8 *const q_row = advance_row_bytes(q, (u64)m * K);
+        for (u64 blk = (u64)warp * 256ull; blk < K; blk += (u64)warps * 256ull) {
+            const u64 col = blk + (u64)lane * 8ull;
+            float lo4[4], hi4[4];
+            pro_load4(pro, vec4, factors, m, col, lo4);
+            pro_load4(pro, vec4, factors, m, col + 4ull, hi4);
+            float v[8] = {lo4[0], lo4[1], lo4[2], lo4[3], hi4[0], hi4[1], hi4[2], hi4[3]};
+            rht::fwht_256_warp_mode<RHT_MODE>(v, lane);
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                rht_smem[warp][lane * 8u + j] = Act::round(v[j]);
+            __syncwarp();
+            stage_s8_block_from_smem<ENTRIES, GROUP64>(rht_smem[warp], lane, m, K, blk, q_row, groups);
+            __syncwarp();
+        }
+        return;
+    }
     const bool vec4 = pro_can_vec4(pro, m);
     for (u64 group = threadIdx.x; group < K / 32; group += blockDim.x) {
         float values[32];
@@ -1700,6 +1881,32 @@ __device__ __forceinline__ void stage_row_s8_and_act(const Pro &pro, u32 m, u64 
         element::out_over_scratch<Storage>(advance_row_bytes(act_out, (u64)m * K * (u64)Storage::bytes));
     u8 *const q_row = advance_row_bytes(q, (u64)m * K);
     const bool vec4 = pro_can_vec4(pro, m);
+    constexpr int RHT_MODE = rht_mode_of<Pro>::value;
+    if constexpr (RHT_MODE != 0) {
+        __shared__ float rht_smem[8][256];
+        const u32 warp = threadIdx.x >> 5u;
+        const u32 lane = threadIdx.x & 31u;
+        const u32 warps = blockDim.x >> 5u;
+        for (u64 blk = (u64)warp * 256ull; blk < K; blk += (u64)warps * 256ull) {
+            const u64 col = blk + (u64)lane * 8ull;
+            float lo4[4], hi4[4];
+            pro_load4(pro, vec4, factors, m, col, lo4);
+            pro_load4(pro, vec4, factors, m, col + 4ull, hi4);
+            float v[8] = {lo4[0], lo4[1], lo4[2], lo4[3], hi4[0], hi4[1], hi4[2], hi4[3]};
+            rht::fwht_256_warp_mode<RHT_MODE>(v, lane);
+            float out_lo[4] = {v[0], v[1], v[2], v[3]};
+            float out_hi[4] = {v[4], v[5], v[6], v[7]};
+            act_dst.template put_span<4>(col, out_lo);
+            act_dst.template put_span<4>(col + 4ull, out_hi);
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                rht_smem[warp][lane * 8u + j] = Act::round(v[j]);
+            __syncwarp();
+            stage_s8_block_from_smem<ENTRIES, GROUP64>(rht_smem[warp], lane, m, K, blk, q_row, groups);
+            __syncwarp();
+        }
+        return;
+    }
     for (u64 group = threadIdx.x; group < K / 32; group += blockDim.x) {
         float values[32];
         float maximum = 0.0f;
@@ -1746,6 +1953,55 @@ __device__ __forceinline__ void stage_row_s8_and_act(const Pro &pro, u32 m, u64 
         out[0] = make_uint4(words[0], words[1], words[2], words[3]);
         out[1] = make_uint4(words[4], words[5], words[6], words[7]);
         groups[(u64)m * (K / 32) + group] = make_float2(d, d * (float)total);
+    }
+}
+
+// Single-pass dual staging of row `m` for mixed-RHT segmented projections with
+// INT8-admitted rotated segments: writes unrotated 16-bit rows to `unrot_out`,
+// optional rotated 16-bit rows to `rot_act_out` (when non-null), and rotated s8
+// codes + groups to `q` / `groups`.
+template <int RHT_MODE, bool ENTRIES, class Storage = Act, bool GROUP64 = false, class Pro>
+__device__ __forceinline__ void stage_row_s8_and_dual_act(const Pro &pro, u32 m, u64 K, u8 *rot_act_out,
+                                                          u8 *unrot_out, u8 *q, float2 *groups) {
+    static_assert(Storage::bytes == 2, "projection physical operands are 16-bit");
+    static_assert(RHT_MODE == 1 || RHT_MODE == 2, "stage_row_s8_and_dual_act requires active static RHT mode");
+    __shared__ float factors[Pro::FACTORS > 0 ? Pro::FACTORS : 1];
+    __shared__ float scratch[32];
+    __shared__ float rht_smem[8][256];
+    pro.prepare_row(factors, m, scratch);
+    __syncthreads();
+    const element::Out<Storage> unrot_dst =
+        element::out_over_scratch<Storage>(advance_row_bytes(unrot_out, (u64)m * K * (u64)Storage::bytes));
+    const bool write_rot_act = (rot_act_out != nullptr);
+    const element::Out<Storage> rot_dst = write_rot_act
+        ? element::out_over_scratch<Storage>(advance_row_bytes(rot_act_out, (u64)m * K * (u64)Storage::bytes))
+        : unrot_dst;
+    u8 *const q_row = advance_row_bytes(q, (u64)m * K);
+    const u32 warp = threadIdx.x >> 5u;
+    const u32 lane = threadIdx.x & 31u;
+    const u32 warps = blockDim.x >> 5u;
+    const bool vec4 = pro_can_vec4(pro, m);
+    for (u64 blk = (u64)warp * 256ull; blk < K; blk += (u64)warps * 256ull) {
+        const u64 col = blk + (u64)lane * 8ull;
+        float lo4[4], hi4[4];
+        pro_load4(pro, vec4, factors, m, col, lo4);
+        pro_load4(pro, vec4, factors, m, col + 4ull, hi4);
+        unrot_dst.template put_span<4>(col, lo4);
+        unrot_dst.template put_span<4>(col + 4ull, hi4);
+        float v[8] = {lo4[0], lo4[1], lo4[2], lo4[3], hi4[0], hi4[1], hi4[2], hi4[3]};
+        rht::fwht_256_warp_mode<RHT_MODE>(v, lane);
+        if (write_rot_act) {
+            float out_lo[4] = {v[0], v[1], v[2], v[3]};
+            float out_hi[4] = {v[4], v[5], v[6], v[7]};
+            rot_dst.template put_span<4>(col, out_lo);
+            rot_dst.template put_span<4>(col + 4ull, out_hi);
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            rht_smem[warp][lane * 8u + j] = Act::round(v[j]);
+        __syncwarp();
+        stage_s8_block_from_smem<ENTRIES, GROUP64>(rht_smem[warp], lane, m, K, blk, q_row, groups);
+        __syncwarp();
     }
 }
 
@@ -2065,6 +2321,17 @@ __device__ __forceinline__ auto prescale_ordered_pro(const Nvfp4Rows<OrderedRms<
     return Nvfp4Rows<PrescaledOrderedRms<NORM, Rows>, FOUR_OVER_SIX>{
         prescale_ordered_pro(static_cast<const OrderedRms<NORM, Rows> &>(pro), invs)};
 }
+template <int RHT_, class Base>
+__device__ __forceinline__ auto prescale_ordered_pro(const RhtRows<RHT_, Base> &pro, const float *invs) {
+    return with_rht<RHT_>(prescale_ordered_pro(static_cast<const Base &>(pro), invs));
+}
+template <int RHT_, class Base, bool FOUR_OVER_SIX>
+__device__ __forceinline__ auto prescale_ordered_pro(const Nvfp4Rows<RhtRows<RHT_, Base>, FOUR_OVER_SIX> &pro,
+                                                     const float *invs) {
+    return Nvfp4Rows<decltype(prescale_ordered_pro(static_cast<const RhtRows<RHT_, Base> &>(pro), invs)),
+                     FOUR_OVER_SIX>{
+        prescale_ordered_pro(static_cast<const RhtRows<RHT_, Base> &>(pro), invs)};
+}
 template <class Pro>
 __device__ __forceinline__ void prescale_ordered_inverses(const Pro &, u32, float *, float *, u32) {}
 template <class NORM, class Rows>
@@ -2076,6 +2343,16 @@ template <class NORM, class Rows, bool FOUR_OVER_SIX>
 __device__ __forceinline__ void prescale_ordered_inverses(const Nvfp4Rows<OrderedRms<NORM, Rows>, FOUR_OVER_SIX> &pro,
                                                           u32 m_rows, float *invs, float *scratch, u32 scratch_floats) {
     static_cast<const OrderedRms<NORM, Rows> &>(pro).ordered_inverses(m_rows, invs, 0u, scratch, scratch_floats);
+}
+template <int RHT_, class Base>
+__device__ __forceinline__ void prescale_ordered_inverses(const RhtRows<RHT_, Base> &pro, u32 m_rows, float *invs,
+                                                          float *scratch, u32 scratch_floats) {
+    prescale_ordered_inverses(static_cast<const Base &>(pro), m_rows, invs, scratch, scratch_floats);
+}
+template <int RHT_, class Base, bool FOUR_OVER_SIX>
+__device__ __forceinline__ void prescale_ordered_inverses(const Nvfp4Rows<RhtRows<RHT_, Base>, FOUR_OVER_SIX> &pro,
+                                                          u32 m_rows, float *invs, float *scratch, u32 scratch_floats) {
+    prescale_ordered_inverses(static_cast<const RhtRows<RHT_, Base> &>(pro), m_rows, invs, scratch, scratch_floats);
 }
 
 template <class NORM, class Rows, u64 PARTS> struct OrderedSummed {

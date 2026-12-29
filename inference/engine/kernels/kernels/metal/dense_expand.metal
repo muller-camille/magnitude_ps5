@@ -55,11 +55,12 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
         SEISMIC_RESIDUAL_STRIDE_0, SEISMIC_RESIDUAL_STRIDE_1, norm, SEISMIC_NORM_STRIDE_0, \
         as_type<float>(uint(SEISMIC_PARAM_EPS)), k, {out_rows}};                        \
     const projection::Plain<activation_element, projection::AllRows> in{normalized, k, 1, k, {}}; \
-    const auto out = projection::scaling<(SEISMIC_DIM_GS != 0 || SEISMIC_DIM_US != 0)>::wrap( \
+    const auto out = projection::scaling<(SEISMIC_DIM_GS != 0 || SEISMIC_DIM_US != 0), (SEISMIC_DIM_GS > 1), \
+        (SEISMIC_DIM_US > 1)>::wrap( \
         projection::Glu<activation_element>{element::Out<activation_element>(result_cells), SEISMIC_RESULT_0_STRIDE_0, \
             SEISMIC_RESULT_0_STRIDE_1, int(SEISMIC_PARAM_ACTIVATION)},                  \
-        projection::scale_factor(gate_scale, SEISMIC_DIM_GS, 0, 0),                     \
-        projection::scale_factor(up_scale, SEISMIC_DIM_US, 0, 0));                      \
+        projection::dense_scale_ref<(SEISMIC_DIM_GS > 1)>(gate_scale, SEISMIC_DIM_GS, SEISMIC_GATE_SCALE_STRIDE_0), \
+        projection::dense_scale_ref<(SEISMIC_DIM_US > 1)>(up_scale, SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0)); \
     projection::Weights<packets::W0> w0{{gate_weight, KERNEL_W0_LAYOUT(k), k}};         \
     projection::Weights<packets::W1> w1{{up_weight, KERNEL_W1_LAYOUT(k), k}}
 
@@ -69,7 +70,7 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
 #define PROJECTION_GEMV_INPUT(x)                                                        \
     PROJECTION_SQUARES_SHARED(squares, decltype(raw)::parts);                           \
     projection::threadgroup_squares_runtime(raw, m, squares, simdgroups, sg, lane);     \
-    const auto x = projection::shared_norm(raw, squares)
+    const auto x = projection::with_rht<uint(SEISMIC_STATIC_RHT)>(projection::shared_norm(raw, squares))
 #define PROJECTION_FRAGMENTS normalized
 #define PROJECTION_FACTORS_0 gate_factors
 #define PROJECTION_SCALES_0 gate_scales
@@ -85,7 +86,8 @@ kernel void dense_expand_normalize(PROJECTION_ARGUMENTS,
     uint thread_index [[thread_index_in_threadgroup]]) {
     PROJECTION_NORMALIZE_SHARED(norms);
     PROJECTION_OPERANDS;
-    Operands::normalize<256>(raw, item, normalized, k, norms, thread_index);
+    Operands::normalize<256>(projection::with_rht<uint(SEISMIC_STATIC_RHT)>(raw), item, normalized, k, norms,
+        thread_index);
 }
 #endif
 
@@ -95,7 +97,8 @@ kernel void dense_expand_normalize_tall(PROJECTION_ARGUMENTS,
     uint thread_index [[thread_index_in_threadgroup]]) {
     PROJECTION_NORMALIZE_SHARED(norms);
     PROJECTION_OPERANDS;
-    Operands::normalize<256, projection::TallOrder<activation_element>>(raw, item, normalized, k, norms, thread_index);
+    Operands::normalize<256, projection::TallOrder<activation_element>>(
+        projection::with_rht<uint(SEISMIC_STATIC_RHT)>(raw), item, normalized, k, norms, thread_index);
 }
 #endif
 

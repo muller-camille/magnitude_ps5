@@ -35,20 +35,26 @@ for the CLI-only install, running `magnitude serve` in the background, updates, 
 The following commands manage models and agent connections:
 
 ```text
-magnitude update [check|status|download|install|discard]
+magnitude update [<version>|check|status|download|install|discard|pin|unpin]
 magnitude app open
 magnitude serve
 magnitude status
 magnitude hardware
-magnitude models list [--all]
+magnitude devices list
+magnitude devices set <auto | device-numbers...>
+magnitude memory show
+magnitude memory set [--ram-max <size>] [--ram-reserve <size>] [--vram-max <size>] [--vram-reserve <size>] [--device <device>]
+magnitude memory reset [--device <device>]
+magnitude models list [--all] [--hidden]
 magnitude models recommend [--country <code>] [--limit <count>]
 magnitude models search <query> [--limit <count>] [--more <cursor>]
 magnitude models show <model-id | owner/repo[:QUANT] | huggingface-url>
-magnitude models pull <model-id | owner/repo[:QUANT] | huggingface-url> [--drafter auto|none|<drafter>] [--force] [--only projector|drafter]
+magnitude models pull <model-id | owner/repo[:QUANT] | huggingface-url> [--drafter auto|none|<drafter>] [--context auto|<size>] [--force] [--only projector|drafter]
 magnitude models cancel|rm <model-id>
 magnitude models load <model-id>
 magnitude models stop [model-id]
 magnitude models drafter <model-id> <auto | none | drafter>
+magnitude models context <model-id> [auto | <size>]
 magnitude models hide|unhide <model-id>
 magnitude models folders list
 magnitude models folders add|remove <path>
@@ -60,6 +66,7 @@ magnitude connections sync [harness]
 magnitude connections remove <harness>
 magnitude hf login|status|logout
 magnitude docs [topic-id]
+magnitude completion <bash|zsh|fish|powershell>
 ```
 
 Run `magnitude serve` to host inference in the foreground, or open the desktop app. While `serve`
@@ -72,23 +79,31 @@ start one. `magnitude status` reports service and model status without starting 
 foreground server with Ctrl+C. Desktop launch-at-login and Quit are available in the desktop app.
 
 `update check` checks for a release; `download` waits until it is prepared; `status` reports the
-current update state; `discard` removes a prepared update. None of these commands opens Desktop.
-`update install` restarts a running Desktop to install. On macOS and Linux, and with the CLI only on Windows, Magnitude updates itself while
+current update and pin state; `discard` removes a prepared update; `pin` freezes the current
+version; `unpin` resumes normal channel updates. None of these commands opens Desktop.
+`update install [version]` installs the latest release or switches to and pins a specific signed
+version (upgrade or downgrade). On macOS and Linux, and with the CLI only on Windows, Magnitude updates itself while
 `serve` runs: it downloads updates, waits until no inference request is running, then installs and
 restarts in place. With `autoDownloadUpdates` set to `false`, `serve` only prints that an update is
-available; run `update install` to install it. Failed installation attempts require explicit retry.
-Desktop updates on Linux may require system authorization.
+available; run `update install` to install it. With `pinnedVersion` set in `~/.magnitude/config.json`
+(by `update pin`, `update install <version>`, `--version` in the installer, or editing the file
+directly), automatic downloads, idle installs, and update notices are paused while update checks
+continue in the background. Failed installation attempts require explicit retry.
+Desktop updates on Linux may require system authorization (and Linux desktop downgrades require a
+terminal with `sudo`).
 
 Each command prints only the product information relevant to that operation. Collection commands
 use borderless tables when the rows are directly comparable; detail commands use labeled fields.
 Exact model and harness IDs are always printed so their output can be used in later commands.
 
-Every `hardware`, `models`, and `hf` command accepts `--json` and then prints one JSON document
+Every `hardware`, `devices`, `memory`, `models`, and `hf` command accepts `--json` and then prints one JSON document
 of the same facts instead of text, with exact IDs, structured reasons a model can't run (with the
 engine's developer `detail`), and drafter verdicts. Optional fields are omitted when absent. Errors
 stay on stderr with a nonzero exit in both modes; with `--json` an error is one JSON document,
 `{"error": {"message": "...", "code": "..."}}`, whose `code` is a stable snake_case identifier. No command prompts or reads standard input: where
 a choice is needed it takes the app's default and prints what it chose.
+
+`memory` inspects and configures RAM and VRAM caps and reserves. Per-GPU limits set with `memory set --device <device>` replace the global `vram` default for that GPU rather than stacking with it; `memory show` lists each pool's active limit source, `memory reset --device <device>` clears a single GPU's override so it inherits the global default, and `memory reset` clears all limits.
 
 `models` finds, downloads, and runs models. `models recommend` lists the tested models for this
 computer at the quant chosen for each, with every quant of its ladder; `models search` searches

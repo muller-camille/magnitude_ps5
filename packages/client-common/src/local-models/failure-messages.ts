@@ -1,5 +1,6 @@
+import { Option } from "effect"
 import type { DrafterNotUsable, ModelAcquisitionFailure, ModelLocationKind, ModelVersionNotRunnable, UnsupportedReason } from "@magnitudedev/sdk"
-import { formatMemorySize, formatStorageSize } from "../utils/format-bytes"
+import { formatContext, formatMemorySize, formatStorageSize } from "../utils/format-bytes"
 import { huggingFaceAccessMessage } from "../hugging-face/account"
 
 export const modelDownloadFailureMessage = (failure: ModelAcquisitionFailure): string => {
@@ -11,8 +12,11 @@ export const modelDownloadFailureMessage = (failure: ModelAcquisitionFailure): s
       )} and try again.`
     case "SourceUnavailable": return "This model is not available from its source."
     case "HuggingFaceAccessRequired": return huggingFaceAccessMessage(failure.access)
+    case "SourceAccessRefused": return failure.message
     case "NetworkUnavailable":
       return "Couldn’t reach the model source. Check your connection and try again."
+    case "ProxyAuthenticationRequired":
+      return "Proxy authentication required. Check your system proxy credentials or HTTP_PROXY / HTTPS_PROXY settings, then try again."
     case "CorruptDownload": return "The downloaded file couldn’t be verified. Try the download again."
     case "LocalStorageFailure":
       return "Magnitude couldn’t write the model to disk. Check disk access and try again."
@@ -36,7 +40,7 @@ export const unsupportedReasonMessage = (reason: UnsupportedReason): string => {
     case "DraftArchitecture": return `Drafting with a separate ${reason.architecture} file isn't supported yet`
     case "TargetMismatch": return "Its drafter wasn't built for this model"
     case "KernelDomain":
-    case "Backend": return `Its layer sizes aren't supported on this ${backendDevice(reason.backend)}`
+    case "Backend": return `Its format or layer sizes aren't supported on this ${backendDevice(reason.backend)}`
     case "Unreadable": return "Magnitude can't read this file"
     case "UnsupportedFormat": return "Stored in a format Magnitude can't read yet"
     case "Unknown": return reason.detail.trim() === "" ? "Magnitude can't run this model" : `Magnitude can't run this model (${reason.detail.trim()})`
@@ -108,10 +112,16 @@ export const drafterNotUsableMessage = ({ reasons }: Pick<DrafterNotUsable, "rea
     : `This drafter can't be used with this model: ${unsupportedReasonMessages(reasons).join("; ")}.`
 
 /** Why a version was refused before anything downloaded. */
-export const modelVersionNotRunnableMessage = ({ version, verdict }: Pick<ModelVersionNotRunnable, "version" | "verdict">): string =>
-  verdict._tag === "Unsupported"
-    ? `Magnitude can't run ${version}: ${unsupportedReasonMessages(verdict.reasons).join("; ")}.`
-    : `${version} needs ${formatMemorySize(verdict.deficitBytes, { rounding: "up" })} more memory than this computer can provide.`
+export const modelVersionNotRunnableMessage = ({ version, verdict }: Pick<ModelVersionNotRunnable, "version" | "verdict">): string => {
+  if (verdict._tag === "Unsupported") {
+    return `Magnitude can't run ${version}: ${unsupportedReasonMessages(verdict.reasons).join("; ")}.`
+  }
+  const base = `${version} needs ${formatMemorySize(verdict.deficitBytes, { rounding: "up" })} more memory than this computer can provide.`
+  return Option.match(verdict.tightFitContextTokens, {
+    onNone: () => base,
+    onSome: (tokens) => `${base} Fits at ${formatContext(tokens)} context.`,
+  })
+}
 
 const joinWithAnd = (values: ReadonlyArray<string>): string =>
   values.length <= 2 ? values.join(" and ") : `${values.slice(0, -1).join(", ")}, and ${values.at(-1)}`

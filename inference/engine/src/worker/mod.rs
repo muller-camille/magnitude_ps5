@@ -22,6 +22,7 @@ mod session;
 pub mod transport;
 
 pub use binding::GenerationBinding;
+pub use execution::DRAIN_TIMEOUT;
 pub use client::{
     connect_worker, EngineClient, EngineRequest, RequestEvent, RequestOptions, WorkerConnection,
 };
@@ -36,7 +37,7 @@ use crate::execution::LoadAttempt;
 use magnitude_executor::UnpreparedUnits;
 use crate::error::{ArtifactError, LoadError, UnloadCause};
 use crate::options::{ExecutionManifest, InputModalities, ReadyInfo, ResolvedModelPolicy, ResourcePlanSummary};
-use execution::ExecutionOwner;
+use execution::{ExecutionOwner, ShardedExecutionOwner};
 use magnitude_artifacts::Package;
 use magnitude_chat::{
     artifacts::{gguf_byte_bpe, gguf_templates},
@@ -118,6 +119,7 @@ pub(crate) fn run_worker_with_tokenizer(
 /// worker on a `Load`'s manifest, only prepare a `Prepare`'s, or only
 /// measure the machine for a `Measure`.
 pub fn serve_worker(transport: impl WorkerTransport) -> Served {
+    register_abort_quiescence();
     let (mut receiver, mut sender) = transport.split();
     let worker = EngineBuild::current();
     let host = match receiver.receive() {
@@ -192,13 +194,42 @@ impl Served {
     }
 }
 
+/// Abort any in-flight streamed-MoE host waits and quiesce active GPU command
+/// queues so neither `libc::_exit` nor a fatal panic/watchdog abort leaves a
+/// committed Metal command buffer running on Apple Silicon (AGX).
+fn quiesce_for_process_exit() {
+    magnitude_executor::abort_for_process_exit();
+    seismic::quiesce_for_process_exit();
+}
+
+/// Register [`quiesce_for_process_exit`] as the process's single bounded
+/// before-abort hook so fatal host-thread panics and watchdog trips drain AGX
+/// cleanly before `std::process::abort()`.
+fn register_abort_quiescence() {
+    seismic::threads::set_before_abort(quiesce_for_process_exit);
+}
+
 /// End this process with `code` at once, without dropping the device it
-/// held: once the programs the device compiled are stored (in the
-/// process's one store, `seismic::ProgramStore::user`), what it holds is
-/// released by the process's end, as by a kill, with no teardown of its
-/// own, which on CUDA takes longer than the kernel's.
+/// held: every durable effect (including `seismic::ProgramStore::user().settle()`)
+/// is settled before `Unloaded` is announced, so what the process still holds
+/// is released by the OS on exit with no userspace device teardown.
+///
+/// Before invoking `libc::_exit`, abort any in-flight streamed-MoE host waits
+/// (`magnitude_executor::abort_for_process_exit`) and quiesce any active GPU
+/// command queues (`seismic::quiesce_for_process_exit`): on macOS Apple
+/// Silicon (AGX), exiting while a committed Metal command buffer is actively
+/// executing can wedge the GPU driver and leak wired memory until reboot.
 pub(crate) fn end_at_once(code: i32) -> ! {
-    seismic::ProgramStore::user().settle();
+    let started = std::time::Instant::now();
+    magnitude_executor::abort_for_process_exit();
+    let aborted_ms = started.elapsed().as_millis() as u64;
+    seismic::quiesce_for_process_exit();
+    tracing::info!(
+        code,
+        aborted_ms,
+        quiesce_ms = started.elapsed().as_millis() as u64,
+        "worker quiesced GPU for process exit"
+    );
     magnitude_service_utils::process::end(code)
 }
 
@@ -228,8 +259,11 @@ fn prepare_only(
             ))
         })
         .and_then(|package| {
-            let catalog =
-                seismic::Devices::discover(&[]).map_err(|error| internal(error.to_string()))?;
+            let catalog = seismic::Devices::discover_with_limits(
+                &[],
+                manifest.memory_limits.clone(),
+            )
+            .map_err(|error| internal(error.to_string()))?;
             crate::execution::search(
                 Rc::new(catalog),
                 &manifest,
@@ -265,6 +299,7 @@ fn serve(
     sender: Box<dyn MessageSender<WorkerMessage>>,
     shared_tokenizer: Option<Arc<ByteBpeTokenizer>>,
 ) -> Served {
+    register_abort_quiescence();
     let outbound: Outbound = Arc::new(Mutex::new(sender));
     let hello = WorkerMessage::Hello {
         build: EngineBuild::current(),
@@ -286,7 +321,10 @@ fn serve(
         }
         // Nothing of the model was placed, and everything the attempt
         // opened was dropped before this answer.
-        Ok(LoadAttempt::Unprepared) => match outbound.lock().unwrap().send(WorkerMessage::Unprepared)
+        Ok(LoadAttempt::Unprepared { planned_prefill_rows }) => match outbound
+            .lock()
+            .unwrap()
+            .send(WorkerMessage::Unprepared { planned_prefill_rows })
         {
             Ok(()) => WorkerExit::Unprepared,
             Err(transport) => WorkerExit::TransportFailed(transport.to_string()),
@@ -315,6 +353,11 @@ struct ExecutionReady {
     service: magnitude_scheduler::ServiceLimits,
     resources: ResourcePlanSummary,
     device: seismic::ExecutorSelector,
+    active_devices: Vec<seismic::ExecutorSelector>,
+    split_percents: Vec<u8>,
+    interconnect: Option<seismic::InterconnectKind>,
+    single_gpu_reason: Option<String>,
+    supports_vision: bool,
     backend: seismic::BackendName,
     census: AllocationCensus,
 }
@@ -323,6 +366,234 @@ struct ExecutionReady {
 struct ChatIdentity {
     template_fingerprint: String,
     modalities: InputModalities,
+}
+
+/// Construct the single-device execution owner and readiness summary from a
+/// built [`magnitude_executor::ExecutorDomain`] and its admitted plan. Shared
+/// by [`load`] and the `P == 1` [`crate::execution::MeshRuntime::Single`] arm
+/// in [`load_mesh_worker`].
+#[allow(clippy::too_many_arguments)]
+fn build_single_execution_owner(
+    manifest: &ExecutionManifest,
+    domain: Box<magnitude_executor::ExecutorDomain>,
+    bindings: magnitude_executor::StateBindings,
+    plan: magnitude_executor::ResourcePlan,
+    device: seismic::ExecutorSelector,
+    active_devices: Vec<seismic::ExecutorSelector>,
+    interconnect: Option<seismic::InterconnectKind>,
+    single_gpu_reason: Option<String>,
+    pricing: crate::execution::LoadPricing,
+    wakes: WorkerWakeHandle<UnloadCause>,
+    owner_census: Arc<execution::CensusWatch>,
+    owner_statuses: Arc<execution::StatusTable>,
+) -> Result<(Box<dyn Driven<Stopped = UnloadCause>>, ExecutionReady), LoadError> {
+    let prepared_method = domain.execution_method();
+    let model = manifest.model.capped_to_execution_method(prepared_method);
+    let max_entry_rows = Some(domain.execution_limits().max_launch_rows);
+    let defer_prefill_priming = domain.parks_drafter_for_prefill();
+    let head_window = domain.head_window();
+    let method = model
+        .factory_for_domain(
+            &manifest.package.identity.to_string(),
+            domain.fronts(),
+            prepared_method.draft_rows(),
+            max_entry_rows,
+            defer_prefill_priming,
+            head_window,
+        )
+        .map_err(internal)?;
+    if domain.execution_path() != manifest.path {
+        return Err(internal(
+            "executor domain differs from the planned execution path",
+        ));
+    }
+    let backend = domain.execution_backend();
+    let service = resolved_service_limits(&manifest.service, &domain.execution_limits());
+    let resources = ResourcePlanSummary::from_plan(&plan).map_err(internal)?;
+    let owner = Owner::with_resource_plan(
+        domain,
+        bindings,
+        service.clone(),
+        &plan,
+        Arc::new(wakes) as Arc<dyn Wakes>,
+    )
+    .map_err(internal)?;
+    let census = AllocationCensus {
+        stores: owner.store_allocations(),
+        serving: owner.serving_census().map_err(internal)?,
+    };
+    let ready = ExecutionReady {
+        model,
+        service,
+        resources,
+        device,
+        active_devices,
+        split_percents: Vec::new(),
+        interconnect,
+        single_gpu_reason,
+        supports_vision: true,
+        backend,
+        census,
+    };
+    Ok((
+        Box::new(ExecutionOwner::new(
+            owner,
+            method,
+            pricing,
+            owner_census,
+            owner_statuses,
+        )) as Box<dyn Driven<Stopped = UnloadCause>>,
+        ready,
+    ))
+}
+
+/// Construct the worker's execution owner through `load_mesh_domain_in` when
+/// `manifest.device_selection` admits multiple devices (`P >= 2` candidates).
+#[inline(never)]
+fn load_mesh_worker(
+    catalog: &Rc<seismic::Devices>,
+    manifest: &ExecutionManifest,
+    package: Arc<Package>,
+    unprepared: UnpreparedUnits,
+    wakes: WorkerWakeHandle<UnloadCause>,
+    owner_census: Arc<execution::CensusWatch>,
+    owner_statuses: Arc<execution::StatusTable>,
+) -> Result<LoadAttempt<(Box<dyn Driven<Stopped = UnloadCause>>, ExecutionReady)>, LoadError> {
+    let loaded = match crate::execution::load_mesh_domain_in(
+        catalog,
+        manifest,
+        package,
+        unprepared,
+        std::collections::BTreeMap::new(),
+    )? {
+        LoadAttempt::Loaded(loaded) => *loaded,
+        LoadAttempt::Unprepared { planned_prefill_rows } => {
+            return Ok(LoadAttempt::Unprepared { planned_prefill_rows })
+        }
+    };
+    match loaded.runtime {
+        crate::execution::MeshRuntime::Single {
+            domain,
+            bindings,
+            plan,
+            ..
+        } => {
+            let single_gpu_reason = crate::planning::single_gpu_fallback_reason_for(
+                loaded.candidate_count,
+                &loaded.placement,
+                loaded.interconnect,
+                crate::planning::sharded_mesh_unsupported_feature(&manifest.definition),
+            );
+            let pricing = loaded
+                .pricing
+                .ok_or_else(|| internal("single-device mesh load missing pricing"))?;
+            Ok(LoadAttempt::Loaded(Box::new(build_single_execution_owner(
+                manifest,
+                domain,
+                *bindings,
+                *plan,
+                loaded.device,
+                loaded.active_devices,
+                loaded.interconnect,
+                single_gpu_reason,
+                pricing,
+                wakes,
+                owner_census,
+                owner_statuses,
+            )?)))
+        }
+        crate::execution::MeshRuntime::Sharded(sharded) => {
+            let prepared_method = sharded.drafter_method();
+            let model = manifest.model.capped_to_execution_method(prepared_method);
+            // `ShardedMeshExecutor` captures host-staged Rank-0 features during
+            // target prefill and runs rank-0 drafter steps via host
+            // `Operation::Head` transactions (never inline device priming).
+            // Defer prefill priming in chunks bounded by rank 0's prepared
+            // drafter row limit so `DrafterState` and rank 0's `head_seq` stay
+            // locked in step across arbitrary prompt lengths.
+            let max_entry_rows = sharded.drafter_max_entry_rows();
+            let defer_prefill_priming = max_entry_rows.is_some();
+            let method = model
+                .factory_for_domain(
+                    &manifest.package.identity.to_string(),
+                    false,
+                    prepared_method.draft_rows(),
+                    max_entry_rows,
+                    defer_prefill_priming,
+                    None,
+                )
+                .map_err(internal)?;
+            let service = manifest.service.clone();
+            let immutable_bytes: u64 = sharded
+                .rank_summaries()
+                .iter()
+                .map(|&(_, _, bytes, _, _)| bytes)
+                .fold(0u64, u64::saturating_add);
+            let domain_capacity_bytes: u64 = loaded
+                .budget
+                .devices
+                .iter()
+                .map(|d| d.available)
+                .fold(0u64, u64::saturating_add);
+            let state_bytes = loaded.target_kv_budget_bytes;
+            let retention_entries = if state_bytes == 0 || loaded.admitted_history_rows == 0 {
+                0
+            } else {
+                (loaded.admitted_history_rows
+                    / magnitude_scheduler::prefix_cache::MIN_PREFIX_HIT)
+                    .max(magnitude_executor::CONVERSATION_CHECKPOINTS)
+            };
+            let resources = ResourcePlanSummary {
+                domain_capacity_bytes,
+                planned_bytes: immutable_bytes.saturating_add(state_bytes),
+                immutable_bytes,
+                state_bytes,
+                scratch_bytes: 0,
+                active_sequences: service.conversations.get(),
+                in_flight_sequences: service.conversations.get(),
+                retained_sequences: retention_entries,
+                retention_entries,
+                history_rows: loaded.admitted_history_rows,
+            };
+            let census = AllocationCensus {
+                stores: sharded.store_allocations(),
+                serving: magnitude_scheduler::serving::ServingCensus {
+                    group_places: sharded.group_places(),
+                    group_capacity: sharded.group_capacity().max(service.conversations),
+                    experts: None,
+                },
+            };
+            let split_percents = crate::planning::split_percents(&loaded.placement);
+            let supports_vision = sharded.supports_vision();
+            let ready = ExecutionReady {
+                model,
+                service: service.clone(),
+                resources,
+                device: loaded.device,
+                active_devices: loaded.active_devices,
+                split_percents,
+                interconnect: loaded.interconnect,
+                single_gpu_reason: None,
+                supports_vision,
+                backend: loaded.backend,
+                census,
+            };
+            let owner = ShardedExecutionOwner::new(
+                sharded,
+                method,
+                service,
+                Arc::new(wakes) as Arc<dyn Wakes>,
+                state_bytes,
+                retention_entries,
+                owner_statuses,
+            )
+            .with_pricings(loaded.sharded_pricings);
+            Ok(LoadAttempt::Loaded(Box::new((
+                Box::new(owner) as Box<dyn Driven<Stopped = UnloadCause>>,
+                ready,
+            ))))
+        }
+    }
 }
 
 /// Build the execution owner on its own thread while this thread prepares
@@ -335,7 +606,7 @@ fn load(
 ) -> Result<LoadAttempt<(Loaded, ReadyInfo)>, LoadError> {
     /// Why the worker's two halves stopped constructing.
     enum Stopped {
-        Unprepared,
+        Unprepared { planned_prefill_rows: Option<usize> },
         Failed(LoadError),
     }
     impl From<LoadError> for Stopped {
@@ -346,7 +617,7 @@ fn load(
     impl std::fmt::Display for Stopped {
         fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             match self {
-                Self::Unprepared => formatter.write_str("the load stopped unprepared"),
+                Self::Unprepared { .. } => formatter.write_str("the load stopped unprepared"),
                 Self::Failed(error) => error.fmt(formatter),
             }
         }
@@ -365,70 +636,85 @@ fn load(
     let progress_outbound = outbound.clone();
     let census = Arc::new(execution::CensusWatch::default());
     let owner_census = census.clone();
+    let statuses = Arc::new(execution::StatusTable::default());
+    let owner_statuses = statuses.clone();
     let factory = move |wakes: WorkerWakeHandle<UnloadCause>| -> Result<
         (Box<dyn Driven<Stopped = UnloadCause>>, ExecutionReady),
         Stopped,
     > {
-        let catalog = seismic::Devices::discover(&[]).map_err(|error| internal(error.to_string()))?;
-        let built = match crate::execution::build(
-            catalog,
-            &manifest,
-            package,
-            unprepared,
-            Rc::new(move |progress| {
-                // A host that is gone is noticed by the session reader.
-                let _ = progress_outbound
-                    .lock()
-                    .unwrap()
-                    .send(WorkerMessage::LoadProgress { progress });
-            }),
-        )? {
-            LoadAttempt::Loaded(built) => *built,
-            LoadAttempt::Unprepared => return Err(Stopped::Unprepared),
+        let catalog = Rc::new(
+            seismic::Devices::discover_with_limits(&[], manifest.memory_limits.clone())
+                .map_err(|error| internal(error.to_string()))?,
+        );
+        let selected_single = match &manifest.device_selection {
+            crate::options::DeviceSelection::Single(_) => None,
+            crate::options::DeviceSelection::Mesh(_)
+            | crate::options::DeviceSelection::AutoMesh { .. } => {
+                let devs = crate::planning::select_mesh_devices(&catalog, &manifest)
+                    .map_err(|error| LoadError::from(crate::error::classify_platform(error)))?;
+                if devs.len() >= 2 {
+                    return match load_mesh_worker(
+                        &catalog,
+                        &manifest,
+                        package,
+                        unprepared,
+                        wakes,
+                        owner_census,
+                        owner_statuses,
+                    )? {
+                        LoadAttempt::Loaded(loaded) => Ok(*loaded),
+                        LoadAttempt::Unprepared { planned_prefill_rows } => {
+                            Err(Stopped::Unprepared { planned_prefill_rows })
+                        }
+                    };
+                }
+                devs.into_iter().next()
+            }
         };
-        let prepared_method = built.domain.execution_method();
-        let model = manifest.model.capped_to_execution_method(prepared_method);
-        let defer_prefill_priming = built
-            .domain
-            .parks_drafter_for_prefill()
-            .then_some(built.domain.execution_limits().max_launch_rows);
-        let method = model
-            .factory_for_domain(
-                &manifest.package.identity.to_string(),
-                built.domain.fronts(),
-                prepared_method.draft_rows(),
-                defer_prefill_priming,
-            )
-            .map_err(internal)?;
-        if built.domain.execution_path() != manifest.path {
-            return Err(
-                internal("executor domain differs from the planned execution path").into(),
-            );
-        }
-        let backend = built.domain.execution_backend();
-        let service = resolved_service_limits(&manifest.service, &built.domain.execution_limits());
-        let resources = ResourcePlanSummary::from_plan(&built.plan).map_err(internal)?;
-        let owner = Owner::with_resource_plan(
+
+        let progress_cb = Rc::new(move |progress| {
+            // A host that is gone is noticed by the session reader.
+            let _ = progress_outbound
+                .lock()
+                .unwrap()
+                .send(WorkerMessage::LoadProgress { progress });
+        });
+        let built = match match selected_single {
+            Some(selected) => crate::execution::build_on_selected(
+                catalog,
+                &manifest,
+                selected,
+                package,
+                unprepared,
+                progress_cb,
+            )?,
+            None => crate::execution::build(
+                catalog,
+                &manifest,
+                package,
+                unprepared,
+                progress_cb,
+            )?,
+        } {
+            LoadAttempt::Loaded(built) => *built,
+            LoadAttempt::Unprepared { planned_prefill_rows } => {
+                return Err(Stopped::Unprepared { planned_prefill_rows })
+            }
+        };
+        Ok(build_single_execution_owner(
+            &manifest,
             built.domain,
             built.bindings,
-            service.clone(),
-            &built.plan,
-            Arc::new(wakes) as Arc<dyn Wakes>,
-        )
-        .map_err(internal)?;
-        let census = AllocationCensus { stores: owner.store_allocations(), serving: owner.serving_census().map_err(internal)? };
-        let ready = ExecutionReady {
-            model,
-            service,
-            resources,
-            device: built.device,
-            backend,
-            census,
-        };
-        Ok((
-            Box::new(ExecutionOwner::new(owner, method, built.pricing, owner_census)) as Box<dyn Driven<Stopped = UnloadCause>>,
-            ready,
-        ))
+            built.plan,
+            built.device,
+            vec![built.device],
+            None,
+            None,
+            built.pricing,
+            wakes,
+            owner_census,
+            owner_statuses,
+        )?)
     };
     let host = move || -> Result<(GenerationBinding, ChatIdentity), Stopped> {
         use crate::error::UnsupportedModel;
@@ -472,9 +758,10 @@ fn load(
         (binding, chat),
     ) = match Worker::spawn_ready_with(factory, usize::MAX, host) {
         Ok(spawned) => spawned,
-        Err(SpawnError::Factory(Stopped::Unprepared) | SpawnError::Host(Stopped::Unprepared)) => {
-            return Ok(LoadAttempt::Unprepared)
-        }
+        Err(
+            SpawnError::Factory(Stopped::Unprepared { planned_prefill_rows })
+            | SpawnError::Host(Stopped::Unprepared { planned_prefill_rows }),
+        ) => return Ok(LoadAttempt::Unprepared { planned_prefill_rows }),
         Err(
             SpawnError::Factory(Stopped::Failed(error)) | SpawnError::Host(Stopped::Failed(error)),
         ) => return Err(error),
@@ -482,15 +769,22 @@ fn load(
             return Err(internal(error.to_string()))
         }
     };
+    let modalities = InputModalities {
+        image: chat.modalities.image && execution_ready.supports_vision,
+    };
     let ready = ReadyInfo {
         package: manifest_identity,
         template_fingerprint: chat.template_fingerprint,
-        modalities: chat.modalities,
+        modalities,
         model: execution_ready.model,
         service: execution_ready.service,
         resources: execution_ready.resources,
         path: ready_path,
         device: execution_ready.device,
+        active_devices: execution_ready.active_devices,
+        split_percents: execution_ready.split_percents,
+        interconnect: execution_ready.interconnect,
+        single_gpu_reason: execution_ready.single_gpu_reason,
         backend: execution_ready.backend,
         census: execution_ready.census,
     };
@@ -500,6 +794,7 @@ fn load(
             binding,
             definition: session_definition,
             census,
+            statuses,
         },
         ready,
     ))))

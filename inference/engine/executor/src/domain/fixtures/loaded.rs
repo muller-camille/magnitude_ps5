@@ -65,6 +65,7 @@ pub(crate) fn drafted_with_vision(
     use magnitude_family_contracts::{
         ActivationDType, CellReduction, MergerStage, PositionSampling, VisionActivation,
         VisionAttention, VisionAttentionScale, VisionAttentionSpan, VisionBlock, VisionDescription,
+        VisionRotary,
         VisionFeedForward, VisionLinear, VisionMerger, VisionNorm, VisionOperator, VisionPositions,
         VisionPreprocessing, VisionResampling, VisionResize, VisionStem, VisionUp,
         WeightDescriptor,
@@ -124,7 +125,7 @@ pub(crate) fn drafted_with_vision(
                 query_norm: None,
                 key_norm: None,
                 value_norm: None,
-                rotary_base: Some(10000.0),
+                rotary: Some(VisionRotary::standard(10000.0)),
                 scale: VisionAttentionScale::InverseSqrtWidth,
                 span: VisionAttentionSpan::Full,
                 output: linear("o", 128, 128),
@@ -143,6 +144,7 @@ pub(crate) fn drafted_with_vision(
         merger: VisionMerger {
             norm: Some(layer_norm("post", 128)),
             reduction: CellReduction::Concatenate,
+            padding: Default::default(),
             standardize: None,
             projection_norm: None,
             stages: vec![
@@ -159,6 +161,7 @@ pub(crate) fn drafted_with_vision(
             ],
             feed_forward: None,
             output_norm: None,
+            framing: None,
         },
     };
     let mut named = std::collections::HashSet::new();
@@ -229,8 +232,7 @@ pub(crate) fn drafted_with_vision(
 /// [`drafted`] with lookahead and prompt chaining enabled at `context` rows
 /// and `chain_capacity`, so real primed prompt chains (including closing
 /// front head launches) execute end-to-end with an enabled head component.
-#[cfg(test)]
-pub(crate) fn drafted_chaining(
+pub fn drafted_chaining(
     test: &str,
     context: u64,
     chain_capacity: usize,
@@ -323,7 +325,7 @@ pub(crate) fn write_gguf(
     write_gguf_tensors(&manifest.target.tensors, path, constant);
 }
 
-fn write_gguf_tensors(
+pub(crate) fn write_gguf_tensors(
     tensors: &[magnitude_artifacts::gguf::TensorDescriptor],
     path: &std::path::Path,
     constant: &dyn Fn(&str) -> Option<f32>,
@@ -382,7 +384,7 @@ fn write_gguf_tensors(
         for extent in tensor.shape.iter().rev() {
             header.extend_from_slice(&extent.to_le_bytes());
         }
-        header.extend_from_slice(&(tensor.encoding as u32).to_le_bytes());
+        header.extend_from_slice(&tensor.encoding.ggml_id().to_le_bytes());
         header.extend_from_slice(&(offset as u64).to_le_bytes());
         let values = tensor.shape.iter().product::<u64>() as usize;
         offset += tensor_bytes(tensor.encoding, values);
@@ -1013,7 +1015,10 @@ fn bind_domain(
     // tier of a capped bank backs its load-time slots in.
     let load = execution.load();
     let demand = match load.expert_bank() {
-        Some(bank) => load.clone().with_load_slots(bank.slots, bank.host_slots).unwrap().target_weight_demand(),
+        Some(bank) => {
+            let slots = if bank.whole() { bank.slots } else { bank.floor() };
+            load.clone().with_load_slots(slots, 0).unwrap().target_weight_demand()
+        }
         None => load.target_weight_demand(),
     }
     .unwrap();
@@ -1054,7 +1059,7 @@ fn bind_domain(
             programs.clone(),
             (*execution).clone(),
             identity,
-            ledgers.changes().clone(),
+            &ledgers,
             pools.clone(),
         )
         .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
@@ -1075,8 +1080,21 @@ fn bind_domain(
         .change(|keeping| resources.ledgers().claim(&keeping.claims(), &device, crate::memory::ledger::CommittedKind::Load, constants))
         .unwrap();
     let request_slot = crate::domain::fixtures::request_slot(resources.ledgers(), &device, &execution, 0);
-    let reader = crate::DeviceReader::open(reading.clone(), release, device).unwrap();
-    let (domain, bindings) = ExecutorDomain::new(
+    let reader = crate::DeviceReader::open(reading.clone(), release, device.clone()).unwrap();
+    let vision_loader = definition.vision.as_ref().map(|_| {
+        let store = ResidencyStore::for_component(
+            device.clone(),
+            programs.clone(),
+            (*execution).clone(),
+            ResourceDomainId::new("loaded-vision").unwrap(),
+            resources.ledgers(),
+            pools.clone(),
+        )
+        .unwrap();
+        crate::ComponentLoader::vision(store, definition.clone(), package.clone())
+            .unwrap_or_else(|error| panic!("{backend:?}: {error}"))
+    });
+    let (mut domain, bindings) = ExecutorDomain::new(
         execution,
         definition.clone(),
         reader,
@@ -1092,6 +1110,10 @@ fn bind_domain(
         request_slot,
     )
     .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
+    domain.seal_load(crate::LoadComplete::sealed());
+    domain
+        .settle_bank_after_startup()
+        .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
     domain
         .begin_host_backing()
         .unwrap_or_else(|error| panic!("{backend:?}: {error}"));

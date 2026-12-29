@@ -305,6 +305,7 @@ fn real_4b_projections_match_their_operand_emulation() {
                                 eps: EPSILON,
                                 activation: 0,
                                 glu_limit: &i32_tensor(&device, &[0, 0], &[]),
+                                rht: &i32_tensor(&device, &[0, 0], &[]),
                                 gate_scale: &Tensor::from_host(&charges, Element::f32(), &[0], &[])
                                     .unwrap(),
                                 up_scale: &Tensor::from_host(&charges, Element::f32(), &[0], &[])
@@ -403,6 +404,7 @@ fn real_12b_physical_f16_projection_operands() {
             }),
             &Mapping {
                 int8: 0,
+                k64: 0,
                 ksplit: 4,
                 rotate: 1,
                 residency: 1,
@@ -415,7 +417,8 @@ fn real_12b_physical_f16_projection_operands() {
                     .with_static("F", intermediate as u64)
                     .with_static("GS", 0)
                     .with_static("US", 0)
-                    .with_static("LB", 0),
+                    .with_static("LB", 0)
+                    .with_static("RHT", 0),
             )
             .with_param("OPERAND", operand),
         )
@@ -430,6 +433,7 @@ fn real_12b_physical_f16_projection_operands() {
         eps: 1e-6,
         activation: 1,
         glu_limit: &no_limit,
+        rht: &no_limit,
         gate_scale: &absent,
         up_scale: &absent,
         gate_bound: &absent,
@@ -507,6 +511,7 @@ fn real_12b_physical_f16_projection_operands() {
                 .with_static("K", intermediate as u64)
                 .with_static("N", hidden as u64)
                 .with_static("WS", 0)
+                .with_static("RHT", 0)
                 .with_param("INT8", 0)
                 .with_param("OPERAND", operand)
                 .with_param("KSPLIT", 4)
@@ -519,6 +524,7 @@ fn real_12b_physical_f16_projection_operands() {
         weight: &down,
         weight_scale: &absent,
         weight_bound: &absent,
+        rht: &no_limit,
     };
     let exact_down = down_kernel(0);
     let physical_down = down_kernel(1);
@@ -571,6 +577,7 @@ fn real_12b_physical_f16_projection_operands() {
                     .with_static("K", intermediate as u64)
                     .with_static("N", hidden as u64)
                     .with_static("WS", 0)
+                    .with_static("RHT", 0)
                     .with_param("INT8", 0)
                     .with_param("OPERAND", operand)
                     .with_param("KSPLIT", 4)
@@ -583,6 +590,7 @@ fn real_12b_physical_f16_projection_operands() {
             weight: &down,
             weight_scale: &absent,
             weight_bound: &absent,
+            rht: &no_limit,
         };
         let left = read_f32(&form(0).call(&charges, args()).unwrap().value);
         let right = read_f32(&form(1).call(&charges, args()).unwrap().value);
@@ -662,7 +670,11 @@ fn real_26b_grouped_physical_f16_operands() {
                 .with_static("H", h as u64)
                 .with_static("F", f as u64)
                 .with_static("GS", 0)
+                .with_static("GR", 0)
                 .with_static("US", 0)
+                .with_static("UR", 0)
+                .with_static("DS", 0)
+                .with_static("DR", 0)
                 .with_static("LB", 0)
                 .with_static("CD", 1)
                 .with_param("INT8", 0)
@@ -671,7 +683,7 @@ fn real_26b_grouped_physical_f16_operands() {
         .unwrap()
     };
     // The GGUF's experts are unscaled: the scale ports are absent.
-    let unscaled = Tensor::zeros(&charges, Element::f32(), &[0]).unwrap();
+    let unscaled = Tensor::zeros(&charges, Element::f32(), &[0, 0]).unwrap();
     // Every block used, over every row; no map.
     let (rows, used) = (i32_tensor(&device, &[1], &[m as i32]), i32_tensor(&device, &[1], &[e as i32]));
     let (map, step) = (
@@ -701,6 +713,10 @@ fn real_26b_grouped_physical_f16_operands() {
         chunk_div: &chunk_div,
         gate_scale: &unscaled,
         up_scale: &unscaled,
+        down_scale: &unscaled,
+        rht: &no_limit,
+        rht_seed: 0,
+        rht_layer: 0,
     };
     let baseline = form(0);
     let physical = form(1);

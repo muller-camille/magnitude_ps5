@@ -85,6 +85,7 @@ pub struct ResolvedConfigurations {
     release: ReleaseRate,
     serving: ServingDevice,
     bounds: LoadBounds,
+    memory_limits: seismic::MemoryLimits,
     cache: ResolutionCache<ResolvedConfiguration>,
 }
 
@@ -102,8 +103,16 @@ impl ResolvedConfigurations {
             release,
             serving,
             bounds,
+            memory_limits: seismic::MemoryLimits::default(),
             cache: ResolutionCache::new(RETAINED_CONFIGURATIONS),
         }
+    }
+
+    /// Attach configured [`seismic::MemoryLimits`] stamped onto every resolved
+    /// [`ExecutionManifest`] so workers enforce the exact same limits as assessment.
+    pub fn with_memory_limits(mut self, memory_limits: seismic::MemoryLimits) -> Self {
+        self.memory_limits = memory_limits;
+        self
     }
 
     /// The kernel cache directory where standing machine measurement records are stored.
@@ -150,20 +159,25 @@ impl ResolvedConfigurations {
         package_ids: Vec<ModelPackageId>,
         context_tokens: u32,
     ) -> Result<Arc<ResolvedConfiguration>, InventoryError> {
+        let device_selection = self.serving.device_selection();
         let configuration = engine_configuration(
             paths,
             self.kernel_directory.clone(),
             self.release,
-            self.serving,
+            &self.serving,
             self.bounds,
             context_tokens,
         );
         let resolved = magnitude_service_utils::blocking::run(move || configuration.resolve())
             .await
             .map_err(resolve_failure)?;
+        let manifest = resolved
+            .manifest
+            .with_device_selection(device_selection)
+            .with_memory_limits(self.memory_limits.clone());
         Ok(Arc::new(ResolvedConfiguration {
             host: resolved.host,
-            manifest: resolved.manifest,
+            manifest,
             package_ids,
         }))
     }
@@ -181,6 +195,13 @@ impl ResolvedConfigurations {
                 .any(|id| package_ids.contains(id))
         });
     }
+
+    /// Drop retained idle configurations (and their tokenizer/template
+    /// [`HostArtifacts`]) that are not held by any active resident engine or
+    /// caller, freeing host RSS before loading a model (#685).
+    pub fn release_idle(&self) {
+        self.cache.release_idle();
+    }
 }
 
 /// The engine configuration serving a bundle's material: its components, its declared method
@@ -191,7 +212,7 @@ fn engine_configuration(
     package: ModelPackagePaths,
     kernel_directory: PathBuf,
     release: ReleaseRate,
-    serving: ServingDevice,
+    serving: &ServingDevice,
     bounds: LoadBounds,
     served: u32,
 ) -> EngineConfiguration {
@@ -366,6 +387,24 @@ impl<T, K: Clone + Ord> ResolutionCache<T, K> {
         }
     }
 
+    fn release_idle(&self) {
+        {
+            let mut recent = self.recent.lock().expect("resolution cache lock");
+            recent.retain(|(_, entry)| match entry.get() {
+                // Keep resolutions currently held by an active caller (e.g. a
+                // resident engine: `strong_count > 1`) or still initializing;
+                // drop idle cache-only entries immediately so their
+                // `HostArtifacts` RSS returns to the OS.
+                Some(resolved) => Arc::strong_count(resolved) > 1,
+                None => true,
+            });
+        }
+        {
+            let mut held = self.held.lock().expect("resolution cache lock");
+            held.retain(|_, weak| weak.strong_count() > 0);
+        }
+    }
+
     #[cfg(test)]
     fn sizes(&self) -> (usize, usize) {
         (
@@ -404,7 +443,7 @@ mod tests {
             material(ModelMethod::DSpark),
             kernels.clone(),
             ReleaseRate::of_machine(None),
-            serving,
+            &serving,
             LoadBounds::default(),
             0,
         )
@@ -427,7 +466,7 @@ mod tests {
                 material(method),
                 kernels.clone(),
                 ReleaseRate::of_machine(None),
-                serving,
+                &serving,
                 LoadBounds::default(),
                 0,
             )
@@ -456,7 +495,7 @@ mod tests {
             },
             std::env::temp_dir(),
             ReleaseRate::of_machine(None),
-            serving,
+            &serving,
             LoadBounds::default(),
             0,
         );
@@ -559,5 +598,36 @@ mod tests {
         assert_eq!(resolutions.load(std::sync::atomic::Ordering::Relaxed), before);
         let _ = resolve_counting(&cache, 1, &resolutions).await;
         assert_eq!(resolutions.load(std::sync::atomic::Ordering::Relaxed), before + 1);
+    }
+
+    #[tokio::test]
+    async fn release_idle_drops_unheld_entries_while_preserving_active_resident() {
+        let cache = ResolutionCache::<String, ServableModelBundleKey>::new(4);
+        let resolutions = std::sync::atomic::AtomicUsize::new(0);
+        let active = resolve_counting(&cache, 1, &resolutions).await;
+        let idle = resolve_counting(&cache, 2, &resolutions).await;
+        let weak_active = Arc::downgrade(&active);
+        let weak_idle = Arc::downgrade(&idle);
+        drop(idle);
+        assert_eq!(cache.sizes(), (2, 2));
+        assert!(weak_idle.upgrade().is_some(), "idle entry retained before release_idle");
+
+        // Releasing idle entries drops the unheld configuration immediately while
+        // keeping the active resident's entry alive and a cache hit.
+        cache.release_idle();
+        assert!(weak_idle.upgrade().is_none(), "unheld idle entry must be dropped immediately");
+        assert!(weak_active.upgrade().is_some(), "actively held entry must stay alive");
+        assert_eq!(cache.sizes(), (1, 1));
+
+        let before = resolutions.load(std::sync::atomic::Ordering::Relaxed);
+        let hit = resolve_counting(&cache, 1, &resolutions).await;
+        assert!(Arc::ptr_eq(&active, &hit));
+        assert_eq!(resolutions.load(std::sync::atomic::Ordering::Relaxed), before);
+
+        // Once the active caller drops its handle, `release_idle` frees that too.
+        drop((active, hit));
+        cache.release_idle();
+        assert!(weak_active.upgrade().is_none());
+        assert_eq!(cache.sizes(), (0, 0));
     }
 }

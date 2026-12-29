@@ -16,8 +16,9 @@ use crate::model::{
     PhysicalIdentity, Reported, ReportedBy, Revision, StoreId, StoreKind, VolumeId,
 };
 use crate::processors::{HostNode, Processors};
+pub use crate::reports::{AdapterReport, CudaMemory};
 use crate::reports::{
-    build, AdapterReport, CpuReport, CudaMemory, CudaReport, MetalReport, Reports, VolumeReport,
+    build, CpuReport, CudaReport, MetalReport, Reports, VolumeReport,
     VulkanHeap, VulkanMemory, VulkanReport,
 };
 use crate::system::SystemIdentity;
@@ -85,19 +86,25 @@ fn cuda(mut report: CudaReport) -> CudaReport {
 }
 
 /// A recorded Vulkan memory layout: each heap's memory types' flags (`DL`,
-/// `HV`, `HC`, `C`), heap by heap.
+/// `HV`, `HC`, `C`, plus disqualifying flags `P` = `PROTECTED`, `LA` =
+/// `LAZILY_ALLOCATED`, `DCA` = `DEVICE_COHERENT_AMD`, `DUA` =
+/// `DEVICE_UNCACHED_AMD`), heap by heap.
 pub type Layout<'a> = &'a [&'a [&'a str]];
 
 /// The Vulkan kinds of `layout` on `heaps`, as the backend reports them
-/// (`seismic_vulkan`'s topology holds itself to these): each memory type a
-/// kind on its heap, the host mapping a mappable type, through its caches
-/// where it is host-cached.
+/// (`seismic_vulkan`'s topology holds itself to these): each usable memory type
+/// a kind on its heap (preserving its native Vulkan `memoryTypeIndex` as `id`),
+/// omitting unusable types (`P`, `LA`, `DCA`, `DUA`).
 fn recorded_vulkan_kinds(layout: Layout<'_>, heaps: &[(u64, bool)]) -> Vec<KindReport> {
     let has = |flags: &str, flag: &str| flags.split('|').any(|each| each == flag);
-    let mappable = |flags: &str| has(flags, "HV") && has(flags, "HC");
+    let usable = |flags: &str| {
+        !has(flags, "P") && !has(flags, "LA") && !has(flags, "DCA") && !has(flags, "DUA")
+    };
+    let mappable = |flags: &str| usable(flags) && has(flags, "HV") && has(flags, "HC");
     let types = layout.iter().enumerate().flat_map(|(heap, types)| types.iter().map(move |flags| (heap, *flags)));
     (0..)
         .zip(types)
+        .filter(|(_, (_, flags))| usable(flags))
         .map(|(id, (heap, flags))| {
             let (bytes, device_local) = heaps[heap];
             KindReport {
@@ -148,6 +155,13 @@ pub mod recorded {
         super::topology(&super::gb10())
     }
 
+    /// Windows 11 ARM64 RTX Spark N1X (`sm_121`, Issue #630): 128 GB physical
+    /// unified memory split into a 96 GiB DXGI dedicated GPU carve-out and
+    /// 30.5 GiB Windows host-visible RAM (`cuDeviceTotalMem` ~111.77 GiB).
+    pub fn rtx_spark_n1x_windows() -> DeviceTopology {
+        super::topology(&super::rtx_spark_n1x_windows())
+    }
+
     /// Strix Halo on Linux (#199, RADV heaps of report 42266).
     pub fn strix_halo_linux() -> DeviceTopology {
         super::topology(&super::strix_halo_linux())
@@ -156,6 +170,21 @@ pub mod recorded {
     /// Strix Halo on Windows (#207, heaps of report 52227, 96 GB dedicated).
     pub fn strix_halo_windows() -> DeviceTopology {
         super::topology(&super::strix_halo_windows())
+    }
+
+    /// Windows 11 Radeon 780M iGPU with 12 GiB BIOS UMA carve-out and no ReBAR
+    /// (#458, Adrenalin 26.11.2): 12.64 GB unmapped `DL` heap 0, 6.32 GB
+    /// shared `HV|HC`/`HV|HC|C` heap 1, and 256 MiB `DL|HV|HC` BAR heap 2.
+    pub fn radeon_780m_windows() -> DeviceTopology {
+        super::topology(&super::radeon_780m_windows())
+    }
+
+    /// Windows 11 Ryzen 5 7530U integrated Radeon with 256 MiB BIOS UMA
+    /// carve-out and 16 GB system RAM (#539): 256 MiB unmapped `DL` heap 0,
+    /// 7.45 GiB (`8,000,634,880` B) shared `HV|HC`/`HV|HC|C` heap 1, and
+    /// 256 MiB `DL|HV|HC` BAR heap 2.
+    pub fn ryzen_7530u_windows() -> DeviceTopology {
+        super::topology(&super::ryzen_7530u_windows())
     }
 
     /// Lunar Lake (#206, ANV heap of report 52450).
@@ -167,6 +196,13 @@ pub mod recorded {
     /// dedicated compatibility figure and shared unified Vulkan heap).
     pub fn lunar_lake_windows() -> DeviceTopology {
         super::topology(&super::lunar_lake_windows())
+    }
+
+    /// Intel Arrow Lake / Arc 140T on Linux with non-LLC Mesa ANV (#423):
+    /// unified heap with `DL`, `DL|HV|HC` (uncached coherent), and `DL|HV|C`
+    /// (non-coherent cached) — no `HV|HC|C` memory type.
+    pub fn arrow_lake_linux() -> DeviceTopology {
+        super::topology(&super::arrow_lake_linux())
     }
 
     /// A Ryzen iGPU (report 39430) and an RTX 4070 (report 51857).
@@ -285,6 +321,7 @@ pub fn uuid(hex: &str) -> [u8; 16] {
 /// (each one's size and whether it is device-local), its memory `layout`,
 /// and whose largest allocation is `max_allocation`: the report's
 /// `min(maxMemoryAllocationSize, maxBufferSize)`, as the backend reads it.
+#[allow(clippy::too_many_arguments)]
 pub fn vulkan(
     uuid: [u8; 16],
     name: &str,
@@ -295,6 +332,17 @@ pub fn vulkan(
     max_allocation: u64,
     luid: Option<[u8; 8]>,
 ) -> VulkanReport {
+    let kinds = recorded_vulkan_kinds(layout, heaps);
+    let usable_heap_bytes: u64 = heaps
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| {
+            kinds
+                .iter()
+                .any(|kind| matches!(kind.memory, KindMemory::Heap { index: heap, .. } if heap == *index))
+        })
+        .map(|(_, &(bytes, _))| bytes)
+        .sum();
     VulkanReport {
         uuid,
         kind: if memory_is_host {
@@ -307,7 +355,7 @@ pub fn vulkan(
         floor: Ok(()),
         driver: driver.into(),
         max_allocation,
-        least_object: Ok(heaps.iter().map(|&(bytes, _)| bytes).sum::<u64>().div_ceil(VULKAN_MEMORY_OBJECTS)),
+        least_object: Ok(usable_heap_bytes.div_ceil(VULKAN_MEMORY_OBJECTS)),
         host_node: HostNode::Any,
         memory: VulkanMemory {
             luid,
@@ -316,11 +364,11 @@ pub fn vulkan(
                 .map(|&(bytes, device_local)| VulkanHeap {
                     bytes,
                     device_local,
-                    budget: None,
                 })
                 .collect(),
+            drm: None,
         },
-        kinds: recorded_vulkan_kinds(layout, heaps),
+        kinds,
         properties: None,
         has_side_queue: true,
     }
@@ -345,13 +393,44 @@ pub const STRIX_HALO_WINDOWS_LAYOUT: Layout<'static> = &[
         "DL", "DL|HV|HC", "DL", "DL|HV|HC", "DL", "DL|HV|HC", "DL", "DL|HV|HC",
     ],
 ];
+/// Windows 11 AMD Radeon 780M (Ryzen 7 8845HS, 32 GB RAM, 12 GiB BIOS carve-out,
+/// Adrenalin 26.11.2, #458): unmapped `DL` heap 0, host-visible shared heap 1,
+/// and 256 MiB BAR window heap 2.
+pub const RADEON_780M_WINDOWS_LAYOUT: Layout<'static> = &[
+    &["DL"],
+    &["HV|HC", "HV|HC|C"],
+    &["DL|HV|HC"],
+];
 /// Report 52450's layout (Lunar Lake): one heap.
 pub const LUNAR_LAKE_LAYOUT: Layout<'static> =
     &[&["DL", "DL|HV|HC", "DL|HV|HC|C", "DL|HV|HC", "DL|HV|HC|C"]];
+/// Intel Meteor Lake / Arrow Lake (`has_llc == false`) on Mesa ANV without
+/// cached-coherent PAT (#423): one unified heap splitting `DL|HV|HC`
+/// (uncached coherent) and `DL|HV|C` (non-coherent cached), with zero
+/// `HV|HC|C` types.
+pub const ARROW_LAKE_ANV_LAYOUT: Layout<'static> = &[&["DL", "DL|HV|HC", "DL|HV|C"]];
 /// Report 51857's layout (RTX 4070).
 pub const RTX4070_LAYOUT: Layout<'static> = &[&["DL", "DL|HV|HC"], &["", "HV|HC", "HV|HC|C"]];
 /// The A10-8Q vGPU slice's one heap, as its record gives it.
 pub const A10_8Q_LAYOUT: Layout<'static> = &[&["DL", "DL|HV|HC"]];
+/// Qualcomm Adreno X2-90 on Windows ARM64 (Issue #670): 11 memory types across
+/// 3 heaps, with type 0 (`0x0001 = DL`) and type 6 (`0x000f = DL|HV|HC|C`) on
+/// heap 0, protected type 8 (`0x0021 = DL|P`) on heap 1, and special-purpose
+/// unusable types 9..=10 on heap 2.
+pub const ADRENO_X2_90_LAYOUT: Layout<'static> = &[
+    &[
+        "DL",
+        "DL|HV|HC",
+        "DL|HV|C",
+        "DL|LA",
+        "DL",
+        "DL|HV|HC",
+        "DL|HV|HC|C",
+        "DL|HV|C",
+    ],
+    &["DL|P"],
+    &["DL|LA", "DL|P"],
+];
 
 /// RTX 3090, report 52089 (NVIDIA 615.71.09, Linux).
 pub fn rtx3090_vulkan(uuid: [u8; 16]) -> VulkanReport {
@@ -399,6 +478,7 @@ fn rtx3090_cuda_of(uuid: [u8; 16], usable: u64) -> CudaReport {
             },
             kinds: Vec::new(),
             properties: None,
+            peers: Vec::new(),
         },
     )
 }
@@ -568,6 +648,7 @@ pub fn gb10() -> Reports {
             memory: CudaMemory::Host,
             kinds: Vec::new(),
             properties: None,
+            peers: Vec::new(),
         },
     ));
     reports.vulkan.push(vulkan(
@@ -580,6 +661,46 @@ pub fn gb10() -> Reports {
         NVIDIA_VULKAN_MAX_ALLOCATION,
         None,
     ));
+    reports
+}
+
+/// Windows 11 ARM64 RTX Spark N1X (`sm_121`, ASUS ProArt P16 H7607BA,
+/// Issue #630): 128 GB physical unified memory split by Windows/BIOS into a
+/// 96 GiB (`98,304 MiB`) DXGI dedicated GPU pool and 30.5 GiB Windows
+/// host-visible RAM (`GlobalMemoryStatusEx.ullTotalPhys = 32,742,236,160`).
+pub const RTX_SPARK_N1X_WINDOWS_HOST: u64 = 32_742_236_160;
+pub const RTX_SPARK_N1X_WINDOWS_DEDICATED: u64 = 98_304 << 20;
+pub const RTX_SPARK_N1X_WINDOWS_CUDA_TOTAL: u64 = 120_010_272_768;
+pub const RTX_SPARK_N1X_WINDOWS_UUID: [u8; 16] = [
+    0x63, 0x00, 0x12, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x30,
+];
+pub const RTX_SPARK_N1X_WINDOWS_LUID: [u8; 8] = [0x30, 0x06, 0x12, 0x10, 0, 0, 0, 0];
+
+pub fn rtx_spark_n1x_windows() -> Reports {
+    let mut reports = windows_host(RTX_SPARK_N1X_WINDOWS_HOST, STRIX_HALO_WINDOWS_OS);
+    reports.adapters.push(AdapterReport {
+        luid: RTX_SPARK_N1X_WINDOWS_LUID,
+        dedicated: RTX_SPARK_N1X_WINDOWS_DEDICATED,
+        shared: RTX_SPARK_N1X_WINDOWS_HOST / 2,
+    });
+    reports.cuda.push(cuda(CudaReport {
+        uuid: RTX_SPARK_N1X_WINDOWS_UUID,
+        luid: Some(RTX_SPARK_N1X_WINDOWS_LUID),
+        name: "NVIDIA RTX Spark N1X".into(),
+        driver: "cuda driver 13.0".into(),
+        admission: Ok(()),
+        total: RTX_SPARK_N1X_WINDOWS_CUDA_TOTAL,
+        max_allocation: RTX_SPARK_N1X_WINDOWS_CUDA_TOTAL,
+        allocation_granularity: CUDA_DEVICE_GRANULARITY,
+        integrated: true,
+        prefers_direct_prefill: true,
+        l2: Some(GB10_CUDA_L2),
+        host_node: HostNode::Any,
+        memory: CudaMemory::Host,
+        kinds: Vec::new(),
+        properties: None,
+        peers: Vec::new(),
+    }));
     reports
 }
 
@@ -648,7 +769,7 @@ pub fn strix_halo_windows() -> Reports {
     reports.adapters.push(AdapterReport {
         luid: STRIX_HALO_WINDOWS_LUID,
         dedicated: STRIX_HALO_WINDOWS_DEDICATED,
-        local_budget: None,
+        shared: STRIX_HALO_WINDOWS_HOST / 2,
     });
     reports.vulkan.push(vulkan(
         uuid(STRIX_HALO_WINDOWS_UUID),
@@ -660,6 +781,97 @@ pub fn strix_halo_windows() -> Reports {
         STRIX_HALO_WINDOWS_MAX_ALLOCATION,
         Some(STRIX_HALO_WINDOWS_LUID),
     ));
+    reports
+}
+
+pub const RADEON_780M_WINDOWS_OS_RAM: u64 = 20 * GB;
+pub const RADEON_780M_WINDOWS_UUID: &str = "00000000780E00000000000000000000";
+pub const RADEON_780M_WINDOWS_LUID: [u8; 8] = [0x42, 0x10, 0x01, 0, 0, 0, 0, 0];
+pub const RADEON_780M_WINDOWS_HEAPS: [u64; 3] = [12_637_700_096, 6_318_850_048, 268_435_456];
+
+pub fn radeon_780m_windows() -> Reports {
+    let [local, shared, bar] = RADEON_780M_WINDOWS_HEAPS;
+    let mut reports = windows_host(RADEON_780M_WINDOWS_OS_RAM, STRIX_HALO_WINDOWS_OS);
+    reports.adapters.push(AdapterReport {
+        luid: RADEON_780M_WINDOWS_LUID,
+        dedicated: local,
+        shared: RADEON_780M_WINDOWS_OS_RAM / 2,
+    });
+    let vk = vulkan(
+        uuid(RADEON_780M_WINDOWS_UUID),
+        "AMD Radeon(TM) 780M Graphics",
+        "AMD proprietary driver 26.11.2",
+        true,
+        &[(local, true), (shared, false), (bar, true)],
+        RADEON_780M_WINDOWS_LAYOUT,
+        STRIX_HALO_WINDOWS_MAX_ALLOCATION,
+        Some(RADEON_780M_WINDOWS_LUID),
+    );
+    reports.vulkan.push(vk);
+    reports
+}
+
+/// Windows 11 Ryzen 5 7530U integrated Radeon (16 GB RAM, 256 MiB BIOS
+/// carve-out, #539): exact 3-heap topology from `inference.log`:
+/// `heap[0]` = 256 MiB unmapped `DL`, `heap[1]` = 8,000,634,880 B shared
+/// `HV|HC`/`HV|HC|C`, `heap[2]` = 256 MiB `DL|HV|HC` BAR window.
+pub const RYZEN_7530U_WINDOWS_OS_RAM: u64 = 16_001_269_760;
+pub const RYZEN_7530U_WINDOWS_UUID: &str = "00000000753000000000000000000000";
+pub const RYZEN_7530U_WINDOWS_LUID: [u8; 8] = [0x30, 0x75, 0x01, 0, 0, 0, 0, 0];
+pub const RYZEN_7530U_WINDOWS_HEAPS: [u64; 3] = [268_435_456, 8_000_634_880, 268_435_456];
+
+pub fn ryzen_7530u_windows() -> Reports {
+    let [local, shared, bar] = RYZEN_7530U_WINDOWS_HEAPS;
+    let mut reports = windows_host(RYZEN_7530U_WINDOWS_OS_RAM, STRIX_HALO_WINDOWS_OS);
+    reports.adapters.push(AdapterReport {
+        luid: RYZEN_7530U_WINDOWS_LUID,
+        dedicated: local,
+        shared,
+    });
+    let vk = vulkan(
+        uuid(RYZEN_7530U_WINDOWS_UUID),
+        "AMD Radeon(TM) Graphics",
+        "AMD proprietary driver 26.11.2",
+        true,
+        &[(local, true), (shared, false), (bar, true)],
+        RADEON_780M_WINDOWS_LAYOUT,
+        STRIX_HALO_WINDOWS_MAX_ALLOCATION,
+        Some(RYZEN_7530U_WINDOWS_LUID),
+    );
+    reports.vulkan.push(vk);
+    reports
+}
+
+/// Windows 11 ARM64 Qualcomm Adreno X2-90 (Snapdragon X2 Elite Extreme, 48 GB
+/// unified RAM, Issues #653/#670): 3 heaps (`heap[0]` = main unified
+/// `DEVICE_LOCAL` heap, `heap[1]` = protected-only `DEVICE_LOCAL` heap holding
+/// memory type 8 `0x0021`, `heap[2]` = special-purpose unusable heap) and 11
+/// memory types.
+pub const ADRENO_X2_90_WINDOWS_HOST: u64 = 48 * GB;
+pub const ADRENO_X2_90_WINDOWS_DEDICATED: u64 = 128 << 20;
+pub const ADRENO_X2_90_WINDOWS_UUID: &str = "00000000A29000000000000000000000";
+pub const ADRENO_X2_90_WINDOWS_LUID: [u8; 8] = [0x90, 0xA2, 0x01, 0, 0, 0, 0, 0];
+pub const ADRENO_X2_90_WINDOWS_HEAPS: [u64; 3] = [24 * GB, 512 << 20, 256 << 20];
+
+pub fn adreno_x2_90_windows() -> Reports {
+    let [unified, protected, special] = ADRENO_X2_90_WINDOWS_HEAPS;
+    let mut reports = windows_host(ADRENO_X2_90_WINDOWS_HOST, STRIX_HALO_WINDOWS_OS);
+    reports.adapters.push(AdapterReport {
+        luid: ADRENO_X2_90_WINDOWS_LUID,
+        dedicated: ADRENO_X2_90_WINDOWS_DEDICATED,
+        shared: ADRENO_X2_90_WINDOWS_HOST / 2,
+    });
+    let vk = vulkan(
+        uuid(ADRENO_X2_90_WINDOWS_UUID),
+        "Qualcomm(R) Adreno(TM) X2-90 GPU",
+        "vulkan driver 8 version 32.0.149.0",
+        true,
+        &[(unified, true), (protected, true), (special, true)],
+        ADRENO_X2_90_LAYOUT,
+        LUNAR_LAKE_MAX_ALLOCATION,
+        Some(ADRENO_X2_90_WINDOWS_LUID),
+    );
+    reports.vulkan.push(vk);
     reports
 }
 
@@ -701,7 +913,7 @@ pub fn lunar_lake_windows() -> Reports {
     reports.adapters.push(AdapterReport {
         luid: LUNAR_LAKE_WINDOWS_LUID,
         dedicated: LUNAR_LAKE_WINDOWS_DEDICATED,
-        local_budget: None,
+        shared: LUNAR_LAKE_WINDOWS_HOST / 2,
     });
     reports.vulkan.push(vulkan(
         uuid(LUNAR_LAKE_UUID),
@@ -712,6 +924,28 @@ pub fn lunar_lake_windows() -> Reports {
         LUNAR_LAKE_LAYOUT,
         LUNAR_LAKE_MAX_ALLOCATION,
         Some(LUNAR_LAKE_WINDOWS_LUID),
+    ));
+    reports
+}
+
+// Intel Arrow Lake / Arc 140T on Ubuntu 24.04 Mesa ANV (#423): `has_llc == false`
+// splits host-visible memory into uncached coherent (`DL|HV|HC`) and cached
+// non-coherent (`DL|HV|C`) on one unified heap.
+pub const ARROW_LAKE_LINUX_HOST: u64 = 32 * GB;
+pub const ARROW_LAKE_LINUX_UUID: &str = "86807D51040000000002000000000000";
+pub const ARROW_LAKE_LINUX_HEAP: u64 = 24 * GB;
+
+pub fn arrow_lake_linux() -> Reports {
+    let mut reports = linux_host(ARROW_LAKE_LINUX_HOST);
+    reports.vulkan.push(vulkan(
+        uuid(ARROW_LAKE_LINUX_UUID),
+        "Intel(R) Graphics (ARL)",
+        "vulkan driver 6 version 25.0.7",
+        true,
+        &[(ARROW_LAKE_LINUX_HEAP, true)],
+        ARROW_LAKE_ANV_LAYOUT,
+        LUNAR_LAKE_MAX_ALLOCATION,
+        None,
     ));
     reports
 }
@@ -788,6 +1022,7 @@ pub fn a10_8q() -> Reports {
             },
             kinds: Vec::new(),
             properties: None,
+            peers: Vec::new(),
         },
     ));
     reports.vulkan.push(vulkan(
@@ -940,8 +1175,9 @@ pub fn show(row: &str, topology: &DeviceTopology) {
     eprintln!("{row}\n{}", describe(topology));
 }
 
-/// Every path names nodes of its revision, and every placement names the
-/// executor's own access paths.
+/// Every path names nodes of its revision, every placement names the
+/// executor's own access paths, every available executor places every
+/// contract, and no unavailable executor places any contract.
 pub fn assert_consistent(topology: &DeviceTopology) {
     for path in topology.access_paths() {
         assert!(topology.executor(path.executor()).is_some());
@@ -952,7 +1188,21 @@ pub fn assert_consistent(topology: &DeviceTopology) {
         assert!(topology.executor(path.by()).is_some());
     }
     for executor in topology.executors() {
+        let available = *executor.availability() == Availability::Available;
         for contract in crate::Contract::ALL {
+            if available {
+                assert!(
+                    !executor.paths(contract).is_empty(),
+                    "available executor {} must place {contract:?}",
+                    executor.selector()
+                );
+            } else {
+                assert!(
+                    executor.paths(contract).is_empty(),
+                    "unavailable executor {} must not place {contract:?}",
+                    executor.selector()
+                );
+            }
             for &id in executor.paths(contract) {
                 assert_eq!(topology.access_path(id).unwrap().executor(), executor.id());
             }

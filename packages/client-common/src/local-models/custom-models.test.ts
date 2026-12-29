@@ -16,7 +16,7 @@ import {
 import { customModelId, makeFoundModel, makeSetupModel, providerModelId } from "../application/fixtures/model"
 import { activeLocalModel } from "../application/session"
 import { localModelsFromCatalog } from "../model-catalog/projection"
-import { catalogVariantOfName, localModelSourceTag, unsupportedLocalModelSourceTag } from "../utils/model-presentation"
+import { catalogVariantOfFamily, catalogVariantOfName, localModelSourceTag, unsupportedLocalModelSourceTag } from "../utils/model-presentation"
 import {
   candidateDownloadBytes,
   customModelDrafterOffer,
@@ -47,8 +47,18 @@ describe("unsupported reasons in the UI", () => {
     expect(modelVersionNotRunnableMessage(new ModelVersionNotRunnable({
       reference: "owner/model-GGUF:Q8_0",
       version: "Q8_0",
-      verdict: { _tag: "DoesNotFit", deficitBytes: 6 * 1024 ** 3 + 1 },
+      verdict: { _tag: "DoesNotFit", deficitBytes: 6 * 1024 ** 3 + 1, tightFitContextTokens: Option.none() },
     }))).toBe("Q8_0 needs 6.5 GB more memory than this computer can provide.")
+    expect(modelVersionNotRunnableMessage(new ModelVersionNotRunnable({
+      reference: "owner/model-GGUF:Q4_K_M",
+      version: "Q4_K_M",
+      verdict: { _tag: "DoesNotFit", deficitBytes: 2 * 1024 ** 3, tightFitContextTokens: Option.some(16_384) },
+    }))).toBe("Q4_K_M needs 2.2 GB more memory than this computer can provide. Fits at 16K context.")
+    expect(modelVersionNotRunnableMessage(new ModelVersionNotRunnable({
+      reference: "owner/model-GGUF:Q4_K_M",
+      version: "Q4_K_M",
+      verdict: { _tag: "DoesNotFit", deficitBytes: 2 * 1024 ** 3, tightFitContextTokens: Option.some(131_000) },
+    }))).toBe("Q4_K_M needs 2.2 GB more memory than this computer can provide. Fits at 131K context.")
   })
 
   it("explains a refused drafter in the client's words, never the engine's detail", () => {
@@ -93,8 +103,8 @@ describe("unsupported reasons in the UI", () => {
       "Uses a tied output layer, which Magnitude doesn't support yet",
       "Drafting with a separate nemotron_h_moe file isn't supported yet",
       "Its drafter wasn't built for this model",
-      "Its layer sizes aren't supported on this GPU",
-      "Its layer sizes aren't supported on this GPU",
+      "Its format or layer sizes aren't supported on this GPU",
+      "Its format or layer sizes aren't supported on this GPU",
       "Magnitude can't read this file",
       "Stored in a format Magnitude can't read yet",
     ])
@@ -107,10 +117,10 @@ describe("unsupported reasons in the UI", () => {
       { _tag: "Backend", backend: "cuda" },
       { _tag: "Backend", backend: "native" },
     ].map((value) => unsupportedReasonMessage(reason(value)))).toEqual([
-      "Its layer sizes aren't supported on this CPU",
-      "Its layer sizes aren't supported on this CPU",
-      "Its layer sizes aren't supported on this GPU",
-      "Its layer sizes aren't supported on this computer",
+      "Its format or layer sizes aren't supported on this CPU",
+      "Its format or layer sizes aren't supported on this CPU",
+      "Its format or layer sizes aren't supported on this GPU",
+      "Its format or layer sizes aren't supported on this computer",
     ])
   })
 
@@ -136,7 +146,7 @@ describe("unsupported reasons in the UI", () => {
     expect(unsupportedReasonMessages([
       reason({ _tag: "KernelDomain", backend: "metal", entry: "a", statics: [] }),
       reason({ _tag: "Backend", backend: "metal" }),
-    ])).toEqual(["Its layer sizes aren't supported on this GPU"])
+    ])).toEqual(["Its format or layer sizes aren't supported on this GPU"])
   })
 
   it("says many unrecognized parts once, with how many there are", () => {
@@ -268,6 +278,17 @@ describe("drafter presentation", () => {
       recommendedDrafter: Option.some(candidate({})),
     }))).toEqual(Option.none())
   })
+
+  it("blocks and warns when a bound drafter is withheld for DoesNotFit", () => {
+    const unfitting = candidate({ automatic: false, withheldReason: "DoesNotFit" })
+    expect(drafterCandidateSelectable(unfitting)).toBe(false)
+    expect(drafterCandidateWarning(unfitting)).toEqual(
+      Option.some("Doesn’t fit at current context — needs smaller context or more memory"),
+    )
+    expect(customModelDrafterOffer(makeFoundModel({
+      recommendedDrafter: Option.some(unfitting),
+    }))).toEqual(Option.none())
+  })
 })
 
 describe("custom models in client projections", () => {
@@ -332,6 +353,10 @@ describe("custom models in client projections", () => {
     const listed = makeSetupModel(false)
     const otherVariant = HuggingFaceFormModelIdSchema.make("hf:owner/Setup-Model-GGUF/Setup-Model-Q2_K.gguf")
     expect(catalogVariantOfName([listed], Option.some(otherVariant))).toEqual(Option.some("Setup Model"))
+    expect(catalogVariantOfFamily([listed], Option.some(otherVariant))).toEqual(Option.some({
+      displayName: "Setup Model",
+      groupId: "setup-model",
+    }))
     const unavailable = makeFoundModel({
       acquisitionState: {
         _tag: "Unavailable",

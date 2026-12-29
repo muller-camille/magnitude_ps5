@@ -15,10 +15,15 @@ import {
   ModelVariantLabelSchema,
   ModelCapabilitiesSchema,
   UnsupportedLocalModelSchema,
+  identityMemoryDomainFold,
   localModelSourceLabel,
+  memoryDomainFoldFromHardware,
   parseModelId,
+  projectInferenceMemoryAssessments,
+  projectInferencePlacement,
   projectInferenceResidency,
   type AttachedDrafter,
+  type ContextChoice,
   type DrafterChoice,
   type DrafterVerdict,
   type ExploreModelData,
@@ -30,6 +35,7 @@ import {
   type LocalModelServingState,
   type LocalModelsState,
   type MachineMeasurement,
+  type MemoryDomainFold,
   type ModelCapabilities,
   type ModelFailure,
   type ModelId,
@@ -37,7 +43,7 @@ import {
   type ResolvedModelInstallation,
   type UnsupportedLocalModel,
 } from "@magnitudedev/acn-protocol"
-import { IcnDownloads, IcnInstances, IcnModelAssessments } from "@magnitudedev/icn"
+import { IcnDownloads, IcnHardware, IcnInstances, IcnModelAssessments } from "@magnitudedev/icn"
 import type {
   DrafterVerdict as NativeDrafterVerdict,
   MeasurementState,
@@ -59,7 +65,7 @@ import {
   type LocalModelSource,
   type LocalModelSourcesState,
 } from "./local-model-sources"
-import { configuredDrafterChoice, CustomModels } from "./custom-models"
+import { configuredContextChoice, configuredDrafterChoice, CustomModels } from "./custom-models"
 import {
   drafterReferenceKey,
   drafterReferenceNaming,
@@ -143,7 +149,7 @@ type CoordinatedLocalModelAssessment =
       readonly capabilities: ModelCapabilities
       readonly drafter: DrafterVerdict | undefined
       readonly drafterWithheld: boolean
-      readonly drafterWithheldReason?: "DoesNotFit" | "NotFasterOnThisMachine" | undefined
+      readonly drafterWithheldReason?: "DoesNotFit" | undefined
     }
   | { readonly _tag: "Dropped" }
 
@@ -182,7 +188,7 @@ const projectPerformance = <Performance extends ModelPerformance>(
     ? { _tag: "Pending" as const, measurement: encodeMeasurement(measurement) }
     : performance as Exclude<Performance, { readonly _tag: "Pending" }>
 
-const projectFitResidency = (residency: NativeModelResidency, measurement: MeasurementState) =>
+export const projectFitResidency = (residency: NativeModelResidency, measurement: MeasurementState) =>
   residency._tag === "Streamed"
     ? {
         _tag: "Streamed" as const,
@@ -195,32 +201,47 @@ const projectFitResidency = (residency: NativeModelResidency, measurement: Measu
 export const projectAssessment = (
   snapshot: ModelAssessmentsSnapshot,
   assessment: ModelAssessment,
+  memoryDomainFold: MemoryDomainFold = identityMemoryDomainFold,
 ): LocalModelAssessment => {
   const environmentId = snapshot.environmentId
   if (assessment._tag === "Fits") {
-    const totalRequiredBytes = assessment.memory.reduce((total, item) => total + item.requiredBytes, 0)
-    const requiredSystemMemoryBytes = assessment.memory.filter((item) => item.memoryDomainId === "system")
+    const domains = projectInferenceMemoryAssessments(assessment.memory, memoryDomainFold)
+    const totalRequiredBytes = domains.reduce((total, item) => total + item.requiredBytes, 0)
+    const requiredSystemMemoryBytes = domains.filter((item) => item.memoryDomainId === "system")
       .reduce((total, item) => total + item.requiredBytes, 0)
     return decodeLocalModelAssessment({
       _tag: "Fits", assessmentId: assessment.assessmentId, environmentId,
       profile: assessment.profile,
       served: assessment.served,
       memory: {
-        domains: assessment.memory, totalRequiredBytes, requiredSystemMemoryBytes,
+        domains, totalRequiredBytes, requiredSystemMemoryBytes,
         breakdown: assessment.memoryBreakdown,
       },
-      placement: assessment.placement,
+      placement: projectInferencePlacement(assessment.placement),
       residency: projectFitResidency(assessment.residency, snapshot.measurement),
     })
   }
   if (assessment._tag === "DoesNotFit") {
+    const memoryDomains = projectInferenceMemoryAssessments(assessment.memory, memoryDomainFold)
     return decodeLocalModelAssessment({
       _tag: "DoesNotFit", assessmentId: assessment.assessmentId, environmentId,
       profile: assessment.profile,
       shortfall: assessment.shortfall,
-      memoryDomains: assessment.memory,
-      totalRequiredBytes: assessment.memory.reduce((total, item) => total + item.requiredBytes, 0),
+      memoryDomains,
+      totalRequiredBytes: memoryDomains.reduce((total, item) => total + item.requiredBytes, 0),
       deficitBytes: assessment.deficitBytes, limitingResource: assessment.limitingResource,
+      ...Option.match(assessment.tightFitContext, {
+        onNone: () => ({}),
+        onSome: (tightFit) => ({
+          tightFitContext: {
+            tokens: tightFit.tokens,
+            ...Option.match(tightFit.estimatedTokensPerSecond, {
+              onNone: () => ({}),
+              onSome: (estimatedTokensPerSecond) => ({ estimatedTokensPerSecond }),
+            }),
+          },
+        }),
+      }),
     })
   }
   return decodeLocalModelAssessment({
@@ -238,6 +259,7 @@ export const productDrafterVerdict = (verdict: NativeDrafterVerdict): DrafterVer
 export const coordinatedAssessment = (
   snapshot: ModelAssessmentsSnapshot,
   modelId: ModelId,
+  memoryDomainFold: MemoryDomainFold = identityMemoryDomainFold,
 ): CoordinatedLocalModelAssessment | undefined => {
   const domain = snapshot.models
   if (domain._tag === "Pending") return undefined
@@ -250,7 +272,7 @@ export const coordinatedAssessment = (
     ? { _tag: "Dropped" }
     : {
         _tag: "Assessed",
-        assessment: projectAssessment(snapshot, assessment),
+        assessment: projectAssessment(snapshot, assessment, memoryDomainFold),
         capabilities: capabilities.value,
         drafter: assessment._tag === "Unsupported" ? undefined : productDrafterVerdict(assessment.drafter),
         drafterWithheld: Option.getOrElse(entry.state.drafterWithheld, () => false),
@@ -260,9 +282,13 @@ export const coordinatedAssessment = (
       }
 }
 
-const residencyFor = (modelId: string, instances: readonly ModelInstance[]): ModelResidency => {
+const residencyFor = (
+  modelId: string,
+  instances: readonly ModelInstance[],
+  memoryDomainFold: MemoryDomainFold = identityMemoryDomainFold,
+): ModelResidency => {
   const instance = instances.findLast((candidate) => candidate.modelId === modelId)
-  return instance === undefined ? { _tag: "Unloaded" } : projectInferenceResidency(instance)
+  return instance === undefined ? { _tag: "Unloaded" } : projectInferenceResidency(instance, memoryDomainFold)
 }
 
 export const productInstallation = (installation: NativeResolvedModelInstallation): ResolvedModelInstallation => ({
@@ -310,6 +336,13 @@ const fileStem = (path: string) => (path.split(/[\\/]/).at(-1) ?? path).replace(
 const exploreStorageBytes = (entry: ExploreModelSource, drafterWithheld: boolean): number =>
   drafterWithheld ? entry.source.quant.downloadBytes : entry.source.desired.metadata.storageBytes
 
+const exploreDesiredModel = (entry: ExploreModelSource, drafterWithheld: boolean): ReadyModel => {
+  const storageBytes = exploreStorageBytes(entry, drafterWithheld)
+  return drafterWithheld
+    ? { ...entry.source.desired, metadata: { ...entry.source.desired.metadata, storageBytes } }
+    : entry.source.desired
+}
+
 const localModelServingState = (
   profile: ReadyModel["profile"],
   ready: ReadyModel | undefined,
@@ -340,6 +373,8 @@ export interface LocalModelInputs {
   readonly instances: readonly ModelInstance[]
   readonly related: readonly RelatedDownload[]
   readonly drafterChoice: DrafterChoice
+  readonly contextChoice?: ContextChoice
+  readonly memoryDomainFold?: MemoryDomainFold
 }
 
 export const attachedDrafter = (inputs: LocalModelInputs): Option.Option<AttachedDrafter> => {
@@ -481,9 +516,13 @@ export const projectPresentLocalModel = (inputs: LocalModelInputs): Option.Optio
   if (assessment?._tag === "Dropped" && origin._tag !== "Added") return Option.none()
   if (Option.isSome(externalUnsupportedAssessment(inputs, origin))) return Option.none()
   const visible = assessment?._tag === "Dropped" ? undefined : assessment
-  const acquisitionState = projectLocalAcquisition(origin, entry.source, related, residencyFor(entry.id, instances))
+  const acquisitionState = projectLocalAcquisition(
+    origin,
+    entry.source,
+    related,
+    residencyFor(entry.id, instances, inputs.memoryDomainFold),
+  )
   if (Option.isNone(acquisitionState)) return Option.none()
-  const ready = entry.source.state._tag === "Ready" ? entry.source.state.model : undefined
   const unavailable = entry.source.state._tag === "Unavailable" ? entry.source.state.failure : undefined
   const drafter = attachedDrafter(inputs)
   const drafterWithheld = Option.isNone(drafter)
@@ -495,6 +534,11 @@ export const projectPresentLocalModel = (inputs: LocalModelInputs): Option.Optio
         : undefined)
       ?? (visible?._tag === "Assessed" ? visible.drafterWithheldReason : undefined))
     : undefined
+  const ready = entry.source.state._tag === "Ready"
+    ? entry.source.state.model
+    : Option.isSome(explore) && entry.source.state._tag === "NotInstalled"
+      ? exploreDesiredModel(explore.value, drafterWithheld)
+      : undefined
   const servingState: LocalModelServingState = assessment?._tag === "Dropped"
     ? { _tag: "Failed", profile: Option.some(entry.source.profile), failure: unavailableAssessment }
     : localModelServingState(entry.source.profile, ready, unavailable, visible, drafterWithheld)
@@ -544,6 +588,7 @@ export const projectPresentLocalModel = (inputs: LocalModelInputs): Option.Optio
     drafterWithheld,
     ...(drafterWithheldReason !== undefined ? { drafterWithheldReason } : {}),
     drafterChoice: inputs.drafterChoice,
+    contextChoice: inputs.contextChoice ?? { _tag: "Auto" },
     recommendedDrafter: Option.flatMap(entry.source.recommendedDrafter, (candidate) =>
       productDrafterCandidate(candidate, allExplore)),
     missingProjectorBytes,
@@ -561,6 +606,7 @@ const projectUninstalledExploreModel = (
   assessment: CoordinatedLocalModelAssessment | undefined,
   related: readonly RelatedDownload[],
   drafterChoice: DrafterChoice,
+  contextChoice: ContextChoice,
 ): Option.Option<LocalModel> => {
   if (assessment?._tag === "Dropped") return Option.none()
   const exploreData = projectExploreData(entry)
@@ -569,9 +615,7 @@ const projectUninstalledExploreModel = (
     ? assessment.drafterWithheldReason
     : undefined
   const storageBytes = exploreStorageBytes(entry, drafterWithheld)
-  const desired = drafterWithheld
-    ? { ...entry.source.desired, metadata: { ...entry.source.desired.metadata, storageBytes } }
-    : entry.source.desired
+  const desired = exploreDesiredModel(entry, drafterWithheld)
   const targetDownload = currentDownload(related, "Target")
   const acquisitionState: LocalModelAcquisitionState = Option.match(targetDownload, {
     onNone: (): LocalModelAcquisitionState => ({ _tag: "NotInstalled" }),
@@ -615,6 +659,7 @@ const projectUninstalledExploreModel = (
     drafterWithheld,
     ...(drafterWithheldReason !== undefined ? { drafterWithheldReason } : {}),
     drafterChoice,
+    contextChoice,
     recommendedDrafter: Option.none(),
     missingProjectorBytes: Option.none(),
     acquisitionState,
@@ -657,26 +702,34 @@ export class LocalModels extends Context.Tag("LocalModels")<LocalModels, LocalMo
 export const LocalModelsLive: Layer.Layer<
   LocalModels,
   never,
-  LocalModelSources | IcnModelAssessments | IcnInstances | IcnDownloads | CustomModels
+  LocalModelSources | IcnModelAssessments | IcnHardware | IcnInstances | IcnDownloads | CustomModels
 > = Layer.scoped(LocalModels, Effect.gen(function* () {
   const sources = yield* LocalModelSources
   const assessments = yield* IcnModelAssessments
+  const hardware = yield* IcnHardware
   const instances = yield* IcnInstances
   const downloads = yield* IcnDownloads
   const customModels = yield* CustomModels
   const project = Effect.gen(function* () {
     const source = yield* sources.state
     const assessment = (yield* assessments.get).state
+    const memoryDomainFold = memoryDomainFoldFromHardware((yield* hardware.get).state)
     const runtime = (yield* instances.get).instances
     const config = yield* customModels.get
     const nativeDownloads = (yield* downloads.get).state.downloads
-    return projectLocalModels({ source, assessment, runtime, config, downloads: nativeDownloads })
+    return projectLocalModels({ source, assessment, runtime, config, downloads: nativeDownloads, memoryDomainFold })
   })
   const projection = yield* materializeProjection({
     project,
     invalidations: Stream.mergeAll([
       sources.changes.pipe(Stream.map(() => undefined)),
       assessments.changes.pipe(Stream.map(() => undefined)),
+      hardware.changes.pipe(
+        Stream.map(({ state }) => memoryDomainFoldFromHardware(state).key),
+        Stream.changes,
+        Stream.drop(1),
+        Stream.map(() => undefined),
+      ),
       instances.changes.pipe(Stream.map(() => undefined)),
       downloads.changes.pipe(Stream.map(() => undefined)),
       customModels.changes.pipe(Stream.map(() => undefined)),
@@ -697,10 +750,12 @@ export interface LocalModelsInputs {
   readonly runtime: readonly ModelInstance[]
   readonly config: CustomModelsConfig
   readonly downloads: readonly ModelDownload[]
+  readonly memoryDomainFold?: MemoryDomainFold
 }
 
 export const projectLocalModels = (inputs: LocalModelsInputs): LocalModelsState => {
   const { source, assessment, runtime, config, downloads } = inputs
+  const memoryDomainFold = inputs.memoryDomainFold ?? identityMemoryDomainFold
   const exploreById = new Map(source.exploreModels.map((entry) => [entry.id as string, entry] as const))
   const localById = new Map(source.localModels.map((entry) => [entry.id as string, entry] as const))
   const hiddenIds = new Set<string>(source.hiddenModels.map((entry) => entry.id))
@@ -716,6 +771,8 @@ export const projectLocalModels = (inputs: LocalModelsInputs): LocalModelsState 
     instances: runtime,
     related: modelDownloadsFor(entry.id, downloads),
     drafterChoice: configuredDrafterChoice(config, entry.id),
+    contextChoice: configuredContextChoice(config, entry.id),
+    memoryDomainFold,
   })
 
   const exploreRows: LocalModel[] = []
@@ -723,14 +780,15 @@ export const projectLocalModels = (inputs: LocalModelsInputs): LocalModelsState 
     if (hiddenIds.has(exploreEntry.id)) continue
     const localEntry = localById.get(exploreEntry.id)
     if (localEntry !== undefined) {
-      const row = projectPresentLocalModel(buildInputs(localEntry, coordinatedAssessment(assessment, localEntry.id)))
+      const row = projectPresentLocalModel(buildInputs(localEntry, coordinatedAssessment(assessment, localEntry.id, memoryDomainFold)))
       if (Option.isSome(row)) exploreRows.push(row.value)
     } else {
       const row = projectUninstalledExploreModel(
         exploreEntry,
-        coordinatedAssessment(assessment, exploreEntry.id),
+        coordinatedAssessment(assessment, exploreEntry.id, memoryDomainFold),
         modelDownloadsFor(exploreEntry.id, downloads),
         configuredDrafterChoice(config, exploreEntry.id),
+        configuredContextChoice(config, exploreEntry.id),
       )
       if (Option.isSome(row)) exploreRows.push(row.value)
     }
@@ -738,10 +796,10 @@ export const projectLocalModels = (inputs: LocalModelsInputs): LocalModelsState 
 
   const nonExploreInputs = source.localModels
     .filter((entry) => !exploreById.has(entry.id))
-    .map((entry) => buildInputs(entry, coordinatedAssessment(assessment, entry.id)))
+    .map((entry) => buildInputs(entry, coordinatedAssessment(assessment, entry.id, memoryDomainFold)))
 
   const allLocalInputs = source.localModels.map((entry) =>
-    buildInputs(entry, coordinatedAssessment(assessment, entry.id)))
+    buildInputs(entry, coordinatedAssessment(assessment, entry.id, memoryDomainFold)))
 
   return {
     preparation: projectLocalModelPreparation(source, assessment),

@@ -28,11 +28,11 @@ pub(crate) mod streamed;
 use crate::error::PlanError;
 use crate::programs::graph::facts::Numbers;
 use seismic::Argument;
-use crate::{DenseScales, RoutedBinding, ScalableWeight};
+use crate::{DenseScales, RoutedBinding, ScalableWeight, SublayerTail};
 use magnitude_family_contracts::{
-    ActivationFunction, Decoder, ExpertSelection, FeedForwardUp, GluLimit, Operator,
-    RouteNormalization, RoutedFfn, RouterInput, ScoreFunction, SharedExpert, SharedExpertGate,
-    WeightKind,
+    ActivationFunction, Decoder, ExpertSelection, FeedForwardUp, GluLimit, Operator, OutputForm,
+    RouteNormalization, RoutedFfn, RouterBiasSpace, RouterInput, ScoreFunction, SharedExpert,
+    SharedExpertGate, WeightKind,
 };
 use seismic::{Dim, Element};
 
@@ -78,12 +78,127 @@ pub(crate) struct ExpansionForm {
     pub limit: Option<GluLimit>,
 }
 
+/// Per-rank Expert Ownership (E-split) filter bindings for a routed layer:
+/// keeps global `E` for routing and preserves global expert IDs in `[start, end)`
+/// (remapping to local `[0, end - start)` when `rebase` is true for physically
+/// sliced resident stacks, or preserving global IDs when `rebase` is false for
+/// streamed expert banks), mapping unowned experts to `-1`.
+pub(crate) struct OwnedExperts<'a, G: crate::programs::graph::draft::GraphDraft + 'a> {
+    pub start: u64,
+    pub end: u64,
+    pub rebase: bool,
+    pub own_routes: G::Binding<'a, magnitude_kernels::routed_own_routes::Entry>,
+}
+
+impl<'a, G: crate::programs::graph::draft::GraphDraft + 'a> OwnedExperts<'a, G> {
+    /// Mask `routes` (`[rows, selected]`) to `[self.start, self.end)`, rebasing
+    /// to local `[0, self.end - self.start)` when `self.rebase` is true or
+    /// preserving global IDs otherwise, and mapping unowned choices to `-1`.
+    pub(super) fn filter_routes(
+        self,
+        graph: &mut G,
+        rows: &Dim,
+        selected: &Dim,
+        routes: &seismic::WorkflowTensor,
+    ) -> Result<seismic::WorkflowTensor, crate::programs::graph::GraphError> {
+        Ok(graph
+            .enqueue(
+                self.own_routes,
+                &[("M", rows.clone()), ("K", selected.clone())],
+                magnitude_kernels::routed_own_routes::WorkflowArgs {
+                    routes: routes.into(),
+                    e_start: (self.start as i32).into(),
+                    e_end: (self.end as i32).into(),
+                    rebase: i32::from(self.rebase).into(),
+                },
+            )?
+            .value)
+    }
+}
+
+impl<'a, G: crate::programs::graph::draft::GraphDraft + 'a> Copy for OwnedExperts<'a, G> {}
+impl<'a, G: crate::programs::graph::draft::GraphDraft + 'a> Clone for OwnedExperts<'a, G> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+/// Opt-in router probe configuration for building a single routed layer graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) struct RoutedProbeHook {
+    /// Export the router's computed `routes` (`[M, K] i32`) and `scores`/`weights`
+    /// (`[M, K] f32`) local tensors after selection.
+    pub export_routes: bool,
+    /// Bind an external `[M, K] i32` input port for `routes` and feed it to
+    /// downstream expert consumers instead of the router's computed `routes`.
+    pub force_routes: bool,
+    /// Bind an external `[M, K] f32` input port for `scores`/`weights` and feed
+    /// it to downstream combine consumers instead of the router's computed values.
+    pub force_scores: bool,
+}
+
+/// Optional graph ports and exported tensors captured while building one
+/// routed FFN graph under [`RoutedProbeHook`].
+#[derive(Clone, Default)]
+pub(crate) struct RoutedProbePorts {
+    pub forced_routes_in: Option<seismic::NativePort>,
+    pub forced_scores_in: Option<seismic::NativePort>,
+    pub routes_out: Option<seismic::WorkflowTensor>,
+    pub scores_out: Option<seismic::WorkflowTensor>,
+}
+
+/// Optionally attach external forced `routes`/`scores` ports and record the
+/// computed local `routes`/`scores` workflow tensors for export.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_routed_probe<'a, G: crate::programs::graph::draft::GraphDraft + 'a, E: seismic::EntryContract + 'a>(
+    graph: &mut G,
+    entry: G::Binding<'a, E>,
+    dimensions: &[(&str, impl Clone + Into<Dim>)],
+    routes_local: &seismic::NativePort,
+    scores_local: &seismic::NativePort,
+    weights_param: &str,
+    probe: Option<RoutedProbeHook>,
+    probe_out: Option<&mut Option<RoutedProbePorts>>,
+) -> Result<(seismic::WorkflowTensor, seismic::WorkflowTensor), crate::programs::graph::GraphError> {
+    let Some(hook) = probe else {
+        return Ok((routes_local.tensor().clone(), scores_local.tensor().clone()));
+    };
+    let forced_routes_in = hook
+        .force_routes
+        .then(|| graph.port_for(entry, "routes", dimensions))
+        .transpose()?;
+    let forced_scores_in = hook
+        .force_scores
+        .then(|| graph.port_for(entry, weights_param, dimensions))
+        .transpose()?;
+    let effective_routes = forced_routes_in
+        .as_ref()
+        .map_or_else(|| routes_local.tensor().clone(), |p| p.tensor().clone());
+    let effective_scores = forced_scores_in
+        .as_ref()
+        .map_or_else(|| scores_local.tensor().clone(), |p| p.tensor().clone());
+    if let Some(slot) = probe_out {
+        *slot = Some(RoutedProbePorts {
+            forced_routes_in,
+            forced_scores_in,
+            routes_out: hook.export_routes.then(|| routes_local.tensor().clone()),
+            scores_out: hook.export_routes.then(|| scores_local.tensor().clone()),
+        });
+    }
+    Ok((effective_routes, effective_scores))
+}
+
 /// Every static axis and numerical parameter of a general routed operator
 /// over a `hidden`-wide residual.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GeneralRoutedShape {
     pub hidden: u64,
     pub experts: u64,
+    /// Physical local expert stack extent (`routed.expert_down.shape[0]`, equal
+    /// to `experts` on `P=1` / `FeatureSplit`, or `owned.len()` on `ExpertOwned`).
+    /// Included in `Eq`/`Hash` so preparation and kernel caches distinguish
+    /// asymmetric expert ownership ranges.
+    pub local_experts: u64,
     pub selected: u64,
     pub intermediate: u64,
     /// The width the experts act in: the latent width, or `hidden`.
@@ -92,6 +207,8 @@ pub struct GeneralRoutedShape {
     pub experts_expansion: Expansion,
     /// The shared expert's width and expansion.
     pub shared: Option<(u64, Expansion)>,
+    /// Whether the shared expert is gated by `sigmoid(dot(x, shared_router))`.
+    pub shared_gate: bool,
     /// `routed_select`'s `score` code: 0 softmax, 1 sigmoid, 2 sqrt(softplus).
     pub score: i32,
     /// `routed_select`'s `normalization` code: 0 none, 1 sum, 2 sum + ε,
@@ -103,15 +220,44 @@ pub struct GeneralRoutedShape {
     pub scale: u32,
     /// Whether the router ranks on a stored selection bias.
     pub bias: bool,
+    /// Whether the router ranks media rows on a separate selection bias
+    /// (`Router::media_bias`, active when the load has a vision component).
+    pub media_bias: bool,
     /// Whether per-expert output scales multiply the combine weights.
     pub expert_scale: bool,
     /// Whether the router reads its own normalization of the residual.
     pub router_norm: bool,
+    /// Shared expert output RMSNorm epsilon as F32 bits, when present.
+    pub shared_output_norm_epsilon: Option<u32>,
+    /// Per-expert output RMSNorm epsilon as F32 bits, when present.
+    pub expert_output_norm_epsilon: Option<u32>,
+    /// Post-sum latent RMSNorm epsilon as F32 bits (`LatentExperts::norm`), when present.
+    pub latent_norm_epsilon: Option<u32>,
+    /// Pre-mixer shortcut input RMSNorm epsilon as F32 bits (`RoutedFfn::routed_input`),
+    /// when routed experts read a pre-mixer shortcut row while `shared` reads the
+    /// post-mixer sublayer input.
+    pub shortcut_norm_epsilon: Option<u32>,
+    /// Whether routed expert weights are stored in the `rht256` rotated input
+    /// basis. The per-layer `(seed, layer)` parameters are runtime arguments
+    /// supplied at graph-build / site-open time so all layers with the same
+    /// shape share one binding, tuning, and qualification key.
+    pub input_basis: bool,
 }
 
 impl GeneralRoutedShape {
-    /// The shape of an admitted general routed operator.
+    /// The shape of an admitted general routed operator (without a media-row
+    /// selection bias; use [`Self::of_with_media`] on vision-capable targets).
     pub(crate) fn of(hidden: u64, routed: &RoutedFfn) -> Result<Self, PlanError> {
+        Self::of_with_media(hidden, routed, false)
+    }
+
+    /// The shape of an admitted general routed operator; `media_bias` is
+    /// enabled when `vision` is true and the router declares one.
+    pub(crate) fn of_with_media(
+        hidden: u64,
+        routed: &RoutedFfn,
+        vision: bool,
+    ) -> Result<Self, PlanError> {
         admit(routed)?;
         let router = &routed.router;
         let (normalization, epsilon) = match router.normalization {
@@ -123,6 +269,7 @@ impl GeneralRoutedShape {
         Ok(Self {
             hidden,
             experts: routed.experts,
+            local_experts: routed.expert_down.shape.first().copied().unwrap_or(routed.experts),
             selected: routed.selected,
             intermediate: routed.intermediate,
             expert_hidden: routed.expert_hidden(hidden),
@@ -132,38 +279,96 @@ impl GeneralRoutedShape {
                 .shared
                 .as_ref()
                 .map(|shared| (shared.intermediate, Expansion::of(&shared.up))),
-            score: match router.score {
-                ScoreFunction::Softmax => 0,
-                ScoreFunction::Sigmoid => 1,
-                ScoreFunction::SqrtSoftplus => 2,
+            shared_gate: routed
+                .shared
+                .as_ref()
+                .is_some_and(|shared| matches!(shared.gate, SharedExpertGate::Sigmoid(_))),
+            score: match (router.score, &router.selection) {
+                (ScoreFunction::Softmax, _) => 0,
+                (
+                    ScoreFunction::Sigmoid,
+                    ExpertSelection::TopK {
+                        bias_space: RouterBiasSpace::Logit,
+                        ..
+                    },
+                ) => 3,
+                (ScoreFunction::Sigmoid, _) => 1,
+                (ScoreFunction::SqrtSoftplus, _) => 2,
             },
             normalization,
             normalization_epsilon: (epsilon as f32).to_bits(),
             scale: (router.scale as f32).to_bits(),
-            bias: matches!(router.selection, ExpertSelection::TopK { bias: Some(_) }),
+            bias: matches!(router.selection, ExpertSelection::TopK { bias: Some(_), .. }),
+            media_bias: vision && router.media_bias.is_some(),
             expert_scale: routed.expert_scale.is_some(),
             router_norm: matches!(router.input, RouterInput::Residual(_)),
+            shared_output_norm_epsilon: routed
+                .shared
+                .as_ref()
+                .and_then(|shared| shared.output_norm.as_ref())
+                .map(|norm| (norm.epsilon as f32).to_bits()),
+            expert_output_norm_epsilon: routed
+                .expert_output_norm
+                .as_ref()
+                .map(|norm| (norm.epsilon as f32).to_bits()),
+            latent_norm_epsilon: routed
+                .latent
+                .as_ref()
+                .and_then(|latent| latent.norm.as_ref())
+                .map(|norm| (norm.epsilon as f32).to_bits()),
+            shortcut_norm_epsilon: routed
+                .routed_input
+                .as_ref()
+                .map(|shortcut| (shortcut.norm.epsilon as f32).to_bits()),
+            input_basis: routed.input_basis.is_some(),
         })
     }
 
     /// The operator's numbers as constant dimensions.
     fn numbers(&self) -> GeneralRoutedNumbers {
-        crate::programs::graph::facts::constant(self.split().1)
+        crate::programs::graph::facts::constant(self.split(None).1)
     }
 
     /// The operator's topology and its numbers: every static axis apart
     /// from its form.
-    pub(crate) fn split(&self) -> (GeneralRoutedForm<f64>, GeneralRoutedNumbers<u64>) {
+    pub(crate) fn split(
+        &self,
+        input_basis: Option<magnitude_family_contracts::RoutedInputBasis>,
+    ) -> (GeneralRoutedForm<f64>, GeneralRoutedNumbers<u64>) {
+        let (rht_seed, rht_layer) = match input_basis {
+            Some(magnitude_family_contracts::RoutedInputBasis::Rht256 { seed, layer }) => {
+                (seed, u64::from(layer))
+            }
+            Some(magnitude_family_contracts::RoutedInputBasis::Wht256) => {
+                (0, magnitude_kernels::constants::RHT_LAYER_WHT256)
+            }
+            None => (0, 0),
+        };
         (
             GeneralRoutedForm {
                 latent: self.latent,
                 experts_expansion: self.experts_expansion.form(),
                 shared: self.shared.map(|(_, expansion)| expansion.form()),
+                shared_gate: self.shared_gate,
                 normalization_epsilon: f64::from(f32::from_bits(self.normalization_epsilon)),
                 scale: f64::from(f32::from_bits(self.scale)),
                 bias: self.bias,
+                media_bias: self.media_bias,
                 expert_scale: self.expert_scale,
                 router_norm: self.router_norm,
+                shared_output_norm: self
+                    .shared_output_norm_epsilon
+                    .map(|bits| f64::from(f32::from_bits(bits))),
+                expert_output_norm: self
+                    .expert_output_norm_epsilon
+                    .map(|bits| f64::from(f32::from_bits(bits))),
+                latent_norm: self
+                    .latent_norm_epsilon
+                    .map(|bits| f64::from(f32::from_bits(bits))),
+                shortcut_norm: self
+                    .shortcut_norm_epsilon
+                    .map(|bits| f64::from(f32::from_bits(bits))),
+                input_basis: self.input_basis,
             },
             GeneralRoutedNumbers {
                 hidden: self.hidden,
@@ -174,6 +379,8 @@ impl GeneralRoutedShape {
                 activation: self.experts_expansion.activation_number(),
                 score: crate::operators::code(self.score),
                 normalization: crate::operators::code(self.normalization),
+                rht_seed,
+                rht_layer,
                 shared: self.shared.map(|(features, expansion)| SharedExpertNumbers {
                     features,
                     activation: expansion.activation_number(),
@@ -184,7 +391,7 @@ impl GeneralRoutedShape {
 
     /// [`GeneralRoutedNumbers::expert_scale_extent`] of the operator.
     pub fn expert_scale_extent(&self, down: u64) -> u64 {
-        let (form, numbers) = (self.split().0, self.numbers());
+        let (form, numbers) = (self.split(None).0, self.numbers());
         numbers.expert_scale_extent(&form, Dim::from(down)).fixed()
     }
 
@@ -209,11 +416,24 @@ pub(crate) struct GeneralRoutedForm<R = Argument<f64>> {
     pub experts_expansion: ExpansionForm,
     /// The shared expert's expansion, where it has one.
     pub shared: Option<ExpansionForm>,
+    /// Whether the shared expert is sigmoid-gated (`SharedExpertGate::Sigmoid`).
+    pub shared_gate: bool,
     pub normalization_epsilon: R,
     pub scale: R,
     pub bias: bool,
+    pub media_bias: bool,
     pub expert_scale: bool,
     pub router_norm: bool,
+    /// Shared expert output RMSNorm epsilon, when present.
+    pub shared_output_norm: Option<R>,
+    /// Per-expert output RMSNorm epsilon, when present.
+    pub expert_output_norm: Option<R>,
+    /// Post-sum latent RMSNorm epsilon (`LatentExperts::norm`), when present.
+    pub latent_norm: Option<R>,
+    /// Pre-mixer shortcut input RMSNorm epsilon (`RoutedFfn::routed_input`), when present.
+    pub shortcut_norm: Option<R>,
+    /// Whether online `rht256` input-basis rotation is active on routed experts.
+    pub input_basis: bool,
 }
 
 impl<R> Numbers<R> for GeneralRoutedForm<R> {
@@ -223,11 +443,18 @@ impl<R> Numbers<R> for GeneralRoutedForm<R> {
             latent: self.latent,
             experts_expansion: self.experts_expansion,
             shared: self.shared,
+            shared_gate: self.shared_gate,
             normalization_epsilon: f(self.normalization_epsilon),
             scale: f(self.scale),
             bias: self.bias,
+            media_bias: self.media_bias,
             expert_scale: self.expert_scale,
             router_norm: self.router_norm,
+            shared_output_norm: self.shared_output_norm.map(&mut *f),
+            expert_output_norm: self.expert_output_norm.map(&mut *f),
+            latent_norm: self.latent_norm.map(&mut *f),
+            shortcut_norm: self.shortcut_norm.map(f),
+            input_basis: self.input_basis,
         }
     }
 }
@@ -247,6 +474,8 @@ pub(crate) struct GeneralRoutedNumbers<D = Dim> {
     pub activation: D,
     pub score: D,
     pub normalization: D,
+    pub rht_seed: D,
+    pub rht_layer: D,
     pub shared: Option<SharedExpertNumbers<D>>,
 }
 
@@ -270,6 +499,8 @@ impl<D> Numbers<D> for GeneralRoutedNumbers<D> {
             activation: f(self.activation),
             score: f(self.score),
             normalization: f(self.normalization),
+            rht_seed: f(self.rht_seed),
+            rht_layer: f(self.rht_layer),
             shared: self.shared.map(|shared| SharedExpertNumbers {
                 features: f(shared.features),
                 activation: f(shared.activation),
@@ -317,8 +548,11 @@ impl GeneralRoutedNumbers {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GeneralRoutedBinding {
     pub shape: GeneralRoutedShape,
-    /// The sublayer's input RMS weight.
+    /// The sublayer's input RMS weight (`Element::f32()` when `plain_input` is true).
     pub norm: Element,
+    /// `true` iff the sublayer reads directly from a normless HyperConnection
+    /// mix site (`InputForm::PLAIN`, no `WeightKind::InputNorm`).
+    pub plain_input: bool,
     /// The router's own input norm, else `norm`.
     pub router_norm: Element,
     pub router: Element,
@@ -328,24 +562,84 @@ pub struct GeneralRoutedBinding {
     pub expert_down: Element,
     /// `(down, up)` of a latent operator.
     pub latent: Option<(Element, Element)>,
+    /// Post-sum latent RMSNorm weight element (`LatentExperts::norm`), when present.
+    pub latent_norm: Option<Element>,
+    /// Pre-mixer shortcut input RMSNorm weight element (`RoutedFfn::routed_input`), when present.
+    pub shortcut_norm: Option<Element>,
     /// `(gate, up, down)` of the shared expert; `gate` absent for up-only.
     pub shared: Option<(Option<Element>, Element, Element)>,
+    /// Active input basis when any shared expert weight is a trellis weight.
+    pub shared_input_basis: Option<magnitude_family_contracts::InputBasis>,
+    /// Shared expert output RMSNorm weight element, when present.
+    pub shared_output_norm: Option<Element>,
+    /// Per-expert output RMSNorm weight element, when present.
+    pub expert_output_norm: Option<Element>,
+    /// How the sublayer joins the residual (`OutputForm`).
+    pub tail: SublayerTail,
     pub activation: Element,
     pub scales: GeneralRoutedScales,
 }
 
-/// The extents of the routed entries' per-expert scale ports (`[S] f32`,
-/// `routed.seismic`): each stacked expert weight's resident second-level
-/// scales, E where it has them, else 0.
+impl GeneralRoutedBinding {
+    /// Whether the shared expert's `gate`/`up` consume rotated input.
+    pub fn shared_rht_up(&self) -> bool {
+        self.shared_input_basis.is_some()
+            && self
+                .shared
+                .is_some_and(|(g, u, _)| g.is_some_and(|e| e.is_trellis()) || u.is_trellis())
+    }
+
+    /// Whether the shared expert's `down` consumes rotated product.
+    pub fn shared_rht_down(&self) -> bool {
+        self.shared_input_basis.is_some()
+            && self.shared.is_some_and(|(_, _, d)| d.is_trellis())
+    }
+
+    /// Whether the shared expert runs `block_fwht_256`.
+    pub fn shared_uses_rht(&self) -> bool {
+        self.shared_rht_up() || self.shared_rht_down()
+    }
+}
+
+/// The 2D extents `[experts, rows]` of one routed expert stack's scale port:
+/// `(0, 0)` when absent, `(E, 1)` for per-expert scalar, `(E, N)` for per-row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ExpertScale {
+    pub experts: u64,
+    pub rows: u64,
+}
+
+impl ExpertScale {
+    pub const fn of(weight: ScalableWeight) -> Self {
+        Self { experts: weight.scale, rows: weight.scale_rows }
+    }
+
+    pub const fn is_per_row(self) -> bool {
+        self.rows > 1
+    }
+
+    /// 1D extent folded into the router's `ES` port (scalar `down` scale only).
+    pub const fn routed_down_extent(self) -> u64 {
+        if self.experts != 0 && !self.is_per_row() { self.experts } else { 0 }
+    }
+
+    /// 2D `(DS, DR)` extents passed to down projection epilogues (per-row only).
+    pub const fn epilogue_down(self) -> (u64, u64) {
+        if self.is_per_row() { (self.experts, self.rows) } else { (0, 0) }
+    }
+}
+
+/// The extents of the routed entries' expert scale ports (`[S, R] f32`,
+/// `routed.seismic`): each stacked expert weight's resident second-level scales.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ExpertScales {
     /// The gate and up weights': the expansions scale each expert's
-    /// accumulators (GS, US).
-    pub gate: u64,
-    pub up: u64,
-    /// The down weight's: the route folds it into each choice's combine
-    /// weight (ES), as it does stored per-expert output scales.
-    pub down: u64,
+    /// accumulators (`GS, GR` and `US, UR`).
+    pub gate: ExpertScale,
+    pub up: ExpertScale,
+    /// The down weight's: scalar `[E]` folds into router combine weights (`ES`);
+    /// per-row `[E, H]` applies in the down projection epilogue (`DS, DR`).
+    pub down: ExpertScale,
 }
 
 /// The extents of a general routed operator's accumulator-scale ports: its
@@ -390,7 +684,7 @@ pub(crate) fn is_fused(routed: &RoutedFfn) -> bool {
     };
     router.input == RouterInput::Operator
         && router.score == ScoreFunction::Softmax
-        && router.selection == (ExpertSelection::TopK { bias: None })
+        && matches!(router.selection, ExpertSelection::TopK { bias: None, .. })
         && matches!(
             router.normalization,
             RouteNormalization::None | RouteNormalization::Sum
@@ -398,45 +692,54 @@ pub(crate) fn is_fused(routed: &RoutedFfn) -> bool {
         && router.scale == 1.0
         && silu_gated(&routed.expert_up)
         && routed.expert_scale.is_none()
+        && routed.expert_output_norm.is_none()
         && routed.latent.is_none()
+        && routed.routed_input.is_none()
         && routed.shared.as_ref().is_some_and(|shared| {
-            silu_gated(&shared.up) && matches!(shared.gate, SharedExpertGate::Sigmoid(_))
+            silu_gated(&shared.up)
+                && matches!(shared.gate, SharedExpertGate::Sigmoid(_))
+                && shared.output_norm.is_none()
+                && match shared.input_basis {
+                    None => true,
+                    Some(basis) => {
+                        basis.static_rht_mode().is_some()
+                            && shared.intermediate >= 256
+                            && shared.intermediate % 256 == 0
+                            && shared
+                                .down
+                                .shape
+                                .first()
+                                .copied()
+                                .is_some_and(|h| h >= 256 && h % 256 == 0)
+                    }
+                }
         })
 }
 
 /// The forms the general routed entries implement: every score function
 /// with top-k selection, any normalization and finite scale, a router input
 /// norm of the sublayer's epsilon, gated or up-only experts, and an ungated
-/// shared expert.
+/// or sigmoid-gated shared expert.
 pub(crate) fn admit(routed: &RoutedFfn) -> Result<(), PlanError> {
     let router = &routed.router;
     if !router.scale.is_finite() {
         return Err(PlanError::Unsupported("expert router scale"));
     }
-    if routed
-        .shared
-        .as_ref()
-        .is_some_and(|shared| shared.gate != SharedExpertGate::None)
-    {
-        return Err(PlanError::Unsupported(
-            "gated shared expert with general routing",
-        ));
-    }
     Ok(())
 }
 
 /// Media rows of a decoder whose routers rank them on their own selection
-/// bias (`Router::media_bias`): no selection reads that bias yet, so a
-/// decoder with a vision component and one is refused, rather than ranking
-/// its media rows on the text bias. Without a vision component there are no
-/// media rows, and text rows never read it.
+/// bias (`Router::media_bias`): supported on the general routed path
+/// (`routed_select` / `routed_select_streamed`), refused only if declared on a
+/// fused router that does not read a selection bias.
 pub(crate) fn admit_media(decoder: &Decoder, vision: bool) -> Result<(), PlanError> {
-    let media_biased = decoder.sublayers().any(|(_, sublayer)| {
-        routed_ffn(&sublayer.op).is_some_and(|routed| routed.router.media_bias.is_some())
+    let unsupported_fused = decoder.sublayers().any(|(_, sublayer)| {
+        routed_ffn(&sublayer.op)
+            .is_some_and(|routed| is_fused(routed) && routed.router.media_bias.is_some())
     });
-    match vision && media_biased {
+    match vision && unsupported_fused {
         true => Err(PlanError::Unsupported(
-            "media rows ranked on their own expert selection bias",
+            "media rows ranked on their own expert selection bias in a fused router",
         )),
         false => Ok(()),
     }
@@ -449,8 +752,11 @@ pub(super) fn weights<'a>(routed: &'a RoutedFfn, push: &mut super::WeightPush<'_
     if let RouterInput::Residual(norm) = &router.input {
         push(WeightKind::RouterInputNorm, &norm.weight);
     }
-    if let ExpertSelection::TopK { bias: Some(bias) } = &router.selection {
+    if let ExpertSelection::TopK { bias: Some(bias), .. } = &router.selection {
         push(WeightKind::RouterSelectionBias, bias);
+    }
+    if let Some(bias) = &router.media_bias {
+        push(WeightKind::RouterMediaSelectionBias, bias);
     }
     if let Some(SharedExpert {
         gate: SharedExpertGate::Sigmoid(gate),
@@ -467,8 +773,20 @@ pub(super) fn weights<'a>(routed: &'a RoutedFfn, push: &mut super::WeightPush<'_
     if let Some(scale) = &routed.expert_scale {
         push(WeightKind::ExpertScale, scale);
     }
+    if let Some(norm) = &routed.expert_output_norm {
+        push(WeightKind::ExpertOutputNorm, &norm.weight);
+    }
+    if let Some(shortcut) = &routed.routed_input {
+        if let Some(read) = &shortcut.stream_read {
+            push(WeightKind::ShortcutStreamRead, read);
+        }
+        push(WeightKind::ShortcutInputNorm, &shortcut.norm.weight);
+    }
     if let Some(latent) = &routed.latent {
         push(WeightKind::LatentDown, &latent.down);
+        if let Some(norm) = &latent.norm {
+            push(WeightKind::LatentNorm, &norm.weight);
+        }
         push(WeightKind::LatentUp, &latent.up);
     }
     if let Some(shared) = &routed.shared {
@@ -477,41 +795,140 @@ pub(super) fn weights<'a>(routed: &'a RoutedFfn, push: &mut super::WeightPush<'_
         }
         push(WeightKind::SharedUp, shared.up.up());
         push(WeightKind::SharedDown, &shared.down);
+        if let Some(norm) = &shared.output_norm {
+            push(WeightKind::SharedOutputNorm, &norm.weight);
+        }
     }
+}
+
+/// Static 256-lane basis mode (`0`/`1`/`2`) fused into decode routed expert
+/// kernels when `routed.input_basis` is static and dimensions are multiples of
+/// 256 (`0` falls back to external `block_fwht_256`).
+pub(crate) fn fused_expert_rht(routed: &RoutedFfn, hidden: u64) -> u64 {
+    match routed
+        .input_basis
+        .and_then(magnitude_family_contracts::RoutedInputBasis::static_rht_mode)
+    {
+        Some(mode)
+            if hidden >= 256
+                && hidden % 256 == 0
+                && routed.intermediate >= 256
+                && routed.intermediate % 256 == 0 =>
+        {
+            mode
+        }
+        _ => 0,
+    }
+}
+
+/// Static 256-lane basis modes `(shared_rht_up, shared_rht_down)` (`0`/`1`/`2`)
+/// fused into shared expert gate/up and down kernels. Only trellis weights
+/// consume the rotated basis (plain weights stay unrotated even when another
+/// half of the shared expert is trellis); mixed trellis and non-trellis paired
+/// gate/up under a shared input basis cannot share one `SRHT` and is refused.
+pub(crate) fn fused_shared_rht_modes(
+    routed: &RoutedFfn,
+    hidden: u64,
+    shared_gate: Element,
+    shared_up: Element,
+    shared_down: Element,
+) -> Result<(u64, u64), PlanError> {
+    let Some(shared) = routed.shared.as_ref() else {
+        return Ok((0, 0));
+    };
+    let Some(mode) = shared
+        .input_basis
+        .and_then(magnitude_family_contracts::InputBasis::static_rht_mode)
+    else {
+        return Ok((0, 0));
+    };
+    if shared_gate.is_trellis() != shared_up.is_trellis() {
+        return Err(PlanError::Unsupported(
+            "mixed trellis and non-trellis shared expert gate/up with input basis",
+        ));
+    }
+    let up = if shared_gate.is_trellis() && hidden >= 256 && hidden % 256 == 0 {
+        mode
+    } else {
+        0
+    };
+    let down = if shared_down.is_trellis()
+        && shared.intermediate >= 256
+        && shared.intermediate % 256 == 0
+    {
+        mode
+    } else {
+        0
+    };
+    Ok((up, down))
 }
 
 /// Every numerical parameter of Qwen's fused form a sealed graph holds apart
 /// from its weights.
 pub(super) fn fused_shape_key(routed: &RoutedFfn) -> String {
+    let local_experts = routed
+        .expert_down
+        .shape
+        .first()
+        .copied()
+        .unwrap_or(routed.experts);
     format!(
-        "routed {} {} {} {:?} {:?}",
+        "routed {} {} {} {} {:?} {:?} {:?} {:?}",
         routed.experts,
+        local_experts,
         routed.selected,
         routed.intermediate,
         routed.shared.as_ref().map(|shared| shared.intermediate),
-        routed.router.normalization
+        routed.router.normalization,
+        routed.input_basis,
+        routed.shared.as_ref().and_then(|shared| shared.input_basis),
     )
 }
 
 /// The program binding of Qwen's fused form (`is_fused`); `lookup` resolves
 /// the planned element of a role in its scope that its entry binds without
-/// an accumulator-scale port (the shared expert's), `scalable` one it binds
-/// with one (the experts').
+/// an accumulator-scale port, `scalable` one it binds with one.
 pub(super) fn fused_binding(
     routed: &RoutedFfn,
     hidden: u64,
+    input_basis: Option<magnitude_family_contracts::InputBasis>,
     lookup: impl Fn(WeightKind) -> Result<Element, PlanError>,
     scalable: impl Fn(WeightKind) -> Result<ScalableWeight, PlanError>,
     activation: Element,
 ) -> Result<RoutedBinding, PlanError> {
+    let router = lookup(WeightKind::Router)?;
+    if input_basis.is_some()
+        && (router.is_trellis()
+            || (routed
+                .shared
+                .as_ref()
+                .is_some_and(|s| matches!(s.gate, SharedExpertGate::Sigmoid(_)))
+                && lookup(WeightKind::SharedRouter)?.is_trellis()))
+    {
+        return Err(PlanError::Unsupported(
+            "rotated trellis MoE router weight is unsupported",
+        ));
+    }
     let (gate, up, down) = (
         scalable(WeightKind::ExpertGate)?,
         scalable(WeightKind::ExpertUp)?,
         scalable(WeightKind::ExpertDown)?,
     );
+    let (shared_gate, shared_up, shared_down) = (
+        scalable(WeightKind::SharedGate)?,
+        scalable(WeightKind::SharedUp)?,
+        scalable(WeightKind::SharedDown)?,
+    );
+    let local_experts = routed
+        .expert_down
+        .shape
+        .first()
+        .copied()
+        .unwrap_or(routed.experts);
     Ok(RoutedBinding {
         hidden,
         experts: routed.experts,
+        local_experts,
         selected: routed.selected,
         features: routed.intermediate,
         shared: routed
@@ -523,18 +940,41 @@ pub(super) fn fused_binding(
             .intermediate,
         normalize_selected: routed.router.normalization == RouteNormalization::Sum,
         norm: lookup(WeightKind::InputNorm)?,
-        router: lookup(WeightKind::Router)?,
+        router,
         expert_gate: gate.element,
         expert_up: up.element,
         expert_down: down.element,
-        shared_gate: lookup(WeightKind::SharedGate)?,
-        shared_up: lookup(WeightKind::SharedUp)?,
-        shared_down: lookup(WeightKind::SharedDown)?,
+        shared_gate: shared_gate.element,
+        shared_up: shared_up.element,
+        shared_down: shared_down.element,
         activation,
         scales: ExpertScales {
-            gate: gate.scale,
-            up: up.scale,
-            down: down.scale,
+            gate: ExpertScale::of(gate),
+            up: ExpertScale::of(up),
+            down: ExpertScale::of(down),
+        },
+        shared_scales: [shared_gate.scale, shared_up.scale, shared_down.scale],
+        input_basis: routed.input_basis.is_some(),
+        expert_rht: fused_expert_rht(routed, hidden),
+        shared_rht_up: {
+            let (up, _) = fused_shared_rht_modes(
+                routed,
+                hidden,
+                shared_gate.element,
+                shared_up.element,
+                shared_down.element,
+            )?;
+            up
+        },
+        shared_rht_down: {
+            let (_, down) = fused_shared_rht_modes(
+                routed,
+                hidden,
+                shared_gate.element,
+                shared_up.element,
+                shared_down.element,
+            )?;
+            down
         },
     })
 }
@@ -544,13 +984,21 @@ pub(super) fn fused_binding(
 /// accumulator-scale port, `scalable` one it binds with one.
 pub(super) fn binding(
     routed: &RoutedFfn,
+    output: &OutputForm,
+    plain_input: bool,
     hidden: u64,
+    input_basis: Option<magnitude_family_contracts::InputBasis>,
     lookup: impl Fn(WeightKind) -> Result<Element, PlanError>,
     scalable: impl Fn(WeightKind) -> Result<ScalableWeight, PlanError>,
     activation: Element,
+    vision: bool,
 ) -> Result<GeneralRoutedBinding, PlanError> {
-    let shape = GeneralRoutedShape::of(hidden, routed)?;
-    let norm = lookup(WeightKind::InputNorm)?;
+    let shape = GeneralRoutedShape::of_with_media(hidden, routed, vision)?;
+    let norm = if plain_input {
+        Element::f32()
+    } else {
+        lookup(WeightKind::InputNorm)?
+    };
     let mut scales = GeneralRoutedScales::default();
     let expert_gate = shape
         .experts_expansion
@@ -559,16 +1007,18 @@ pub(super) fn binding(
         .transpose()?;
     let expert_up = scalable(WeightKind::ExpertUp)?;
     let expert_down = scalable(WeightKind::ExpertDown)?;
-    // The route's one per-expert scale port holds either.
-    if expert_down.scale != 0 && shape.expert_scale {
+    // The route's one per-expert scale port holds either architectural
+    // `expert_scale` or a router-folded scalar `expert_down` scale (per-row
+    // `expert_down` scales apply in the down epilogue instead).
+    if expert_down.scale != 0 && expert_down.scale_rows <= 1 && shape.expert_scale {
         return Err(PlanError::Unsupported(
             "a scaled expert down weight beside stored per-expert output scales",
         ));
     }
     scales.experts = ExpertScales {
-        gate: expert_gate.map_or(0, |gate| gate.scale),
-        up: expert_up.scale,
-        down: expert_down.scale,
+        gate: expert_gate.map_or(ExpertScale::default(), ExpertScale::of),
+        up: ExpertScale::of(expert_up),
+        down: ExpertScale::of(expert_down),
     };
     let (expert_gate, expert_up) = (expert_gate.map(|gate| gate.element), expert_up.element);
     let latent = if shape.latent {
@@ -600,20 +1050,82 @@ pub(super) fn binding(
         }
         None => None,
     };
+    let latent_norm = shape
+        .latent_norm_epsilon
+        .map(|_| lookup(WeightKind::LatentNorm))
+        .transpose()?;
+    let shortcut_norm = shape
+        .shortcut_norm_epsilon
+        .map(|_| lookup(WeightKind::ShortcutInputNorm))
+        .transpose()?;
+    let shared_output_norm = shape
+        .shared_output_norm_epsilon
+        .map(|_| lookup(WeightKind::SharedOutputNorm))
+        .transpose()?;
+    let expert_output_norm = shape
+        .expert_output_norm_epsilon
+        .map(|_| lookup(WeightKind::ExpertOutputNorm))
+        .transpose()?;
+    let shared_input_basis = routed
+        .shared
+        .as_ref()
+        .and_then(|s| s.input_basis)
+        .filter(|_| {
+            shared.is_some_and(|(g, u, d)| {
+                g.is_some_and(|e| e.is_trellis()) || u.is_trellis() || d.is_trellis()
+            })
+        });
+    if shared_input_basis.is_some() {
+        match shared {
+            Some((Some(g), u, _)) if g.is_trellis() != u.is_trellis() => {
+                return Err(PlanError::Unsupported(
+                    "mixed trellis and non-trellis shared expert gate/up with input basis",
+                ));
+            }
+            Some((None, u, _)) if u.is_trellis() => {
+                return Err(PlanError::Unsupported(
+                    "plain shared expert up projection with trellis weight and input basis",
+                ));
+            }
+            _ => {}
+        }
+    }
+    let router = lookup(WeightKind::Router)?;
+    if input_basis.is_some()
+        && (router.is_trellis()
+            || (routed
+                .shared
+                .as_ref()
+                .is_some_and(|s| matches!(s.gate, SharedExpertGate::Sigmoid(_)))
+                && lookup(WeightKind::SharedRouter)?.is_trellis())
+            || latent.is_some_and(|(d, u)| d.is_trellis() || u.is_trellis()))
+    {
+        return Err(PlanError::Unsupported(
+            "rotated trellis MoE router or latent weight is unsupported",
+        ));
+    }
+    let tail = super::tail(output, &lookup)?;
     Ok(GeneralRoutedBinding {
         shape,
         norm,
+        plain_input,
         router_norm: if shape.router_norm {
             lookup(WeightKind::RouterInputNorm)?
         } else {
-            norm
+            shortcut_norm.unwrap_or(norm)
         },
-        router: lookup(WeightKind::Router)?,
+        router,
         expert_gate,
         expert_up,
         expert_down: expert_down.element,
         latent,
+        latent_norm,
+        shortcut_norm,
         shared,
+        shared_input_basis,
+        shared_output_norm,
+        expert_output_norm,
+        tail,
         activation,
         scales,
     })
@@ -649,6 +1161,7 @@ mod tests {
                 score: ScoreFunction::SqrtSoftplus,
                 selection: ExpertSelection::TopK {
                     bias: Some(descriptor("exp_probs_b", &[EXPERTS])),
+                    bias_space: RouterBiasSpace::Score,
                 },
                 media_bias: None,
                 normalization: RouteNormalization::SumPlusEpsilon(1e-20),
@@ -660,7 +1173,10 @@ mod tests {
             ),
             expert_down: descriptor("ffn_down_exps", &[EXPERTS, HIDDEN, FEATURES]),
             expert_scale: None,
+            expert_output_norm: None,
+            input_basis: None,
             latent: None,
+            routed_input: None,
             shared: Some(SharedExpert {
                 intermediate: FEATURES,
                 up: silu(
@@ -669,15 +1185,16 @@ mod tests {
                 ),
                 down: descriptor("ffn_down_shexp", &[HIDDEN, FEATURES]),
                 gate: SharedExpertGate::None,
+                output_norm: None,
+                input_basis: None,
             }),
         }
     }
 
-    /// Until a selection reads it, a router's media-row bias admits a
-    /// text-only decoder (its text rows never read it) and refuses one with
-    /// a vision component by name: no media row is ranked on the text bias.
+    /// A general router's media-row bias is admitted both with and without
+    /// vision (active when vision is attached, ignored otherwise).
     #[test]
-    fn a_media_row_bias_is_refused_beside_vision_and_ignored_without_it() {
+    fn a_media_row_bias_is_admitted_on_general_routers() {
         let mut definition = crate::planning::fixtures::sinkhorn_fixture_definition(1);
         let decoder = &mut definition.decoder;
         assert_eq!(admit_media(decoder, true), Ok(()));
@@ -686,12 +1203,7 @@ mod tests {
         };
         routed.router.media_bias = Some(descriptor("exp_probs_b_vl", &[routed.experts]));
         assert_eq!(admit_media(decoder, false), Ok(()));
-        assert_eq!(
-            admit_media(decoder, true),
-            Err(PlanError::Unsupported(
-                "media rows ranked on their own expert selection bias"
-            ))
-        );
+        assert_eq!(admit_media(decoder, true), Ok(()));
     }
 
     #[test]
@@ -708,19 +1220,27 @@ mod tests {
             GeneralRoutedShape {
                 hidden: 5120,
                 experts: 384,
+                local_experts: 384,
                 selected: 6,
                 intermediate: 2304,
                 expert_hidden: 5120,
                 latent: false,
                 experts_expansion: silu_gated,
                 shared: Some((2304, silu_gated)),
+                shared_gate: false,
                 score: 2,
                 normalization: 2,
                 normalization_epsilon: 1e-20_f32.to_bits(),
                 scale: 1.5_f32.to_bits(),
                 bias: true,
+                media_bias: false,
                 expert_scale: false,
                 router_norm: false,
+                shared_output_norm_epsilon: None,
+                expert_output_norm_epsilon: None,
+                latent_norm_epsilon: None,
+                shortcut_norm_epsilon: None,
+                input_basis: false,
             }
         );
     }

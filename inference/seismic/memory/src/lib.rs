@@ -402,6 +402,454 @@ impl Drop for CodePages {
     }
 }
 
+/// An owned transient byte buffer for large host staging, transform, and
+/// quantization buffers that must return physical pages to the OS immediately
+/// on drop rather than lingering in the system `malloc` allocator (for example
+/// macOS 26/27 XZone `libmalloc`, where `free()` and
+/// `malloc_zone_pressure_relief` retain multi-GB freed weight buffers in
+/// `phys_footprint`).
+///
+/// Buffers smaller than [`Self::MMAP_THRESHOLD`] (1 MiB) use a plain `Vec<u8>`
+/// to avoid syscall overhead on tiny tensors; buffers at or above
+/// [`Self::MMAP_THRESHOLD`] allocate anonymous OS pages directly (`mmap` /
+/// `munmap` on Unix, `VirtualAlloc` / `VirtualFree` on Windows) so dropping
+/// immediately releases their physical pages back to the kernel.
+pub struct TransientBuffer {
+    storage: TransientStorage,
+    len: usize,
+}
+
+enum TransientStorage {
+    Heap(Vec<u8>),
+    Mapped { base: NonNull<u8>, mapped_len: usize },
+}
+
+// Plain owned bytes accessed only through `&self` / `&mut self`.
+unsafe impl Send for TransientBuffer {}
+unsafe impl Sync for TransientBuffer {}
+
+impl TransientBuffer {
+    /// Buffers of at least this byte length are backed directly by OS
+    /// anonymous pages rather than the system heap allocator.
+    pub const MMAP_THRESHOLD: usize = 1 << 20;
+
+    /// An empty buffer with zero allocation.
+    pub const fn new() -> Self {
+        Self {
+            storage: TransientStorage::Heap(Vec::new()),
+            len: 0,
+        }
+    }
+
+    /// A zero-initialized buffer of `len` bytes.
+    ///
+    /// For `len >= Self::MMAP_THRESHOLD`, maps anonymous zero pages directly
+    /// from the OS without touching the system `malloc` heap or pre-faulting.
+    pub fn zeroed(len: usize) -> Result<Self, AllocationFailure> {
+        if len < Self::MMAP_THRESHOLD {
+            let mut vec = Vec::new();
+            vec.try_reserve_exact(len)
+                .map_err(|_| AllocationFailure::OutOfMemory)?;
+            vec.resize(len, 0);
+            return Ok(Self {
+                storage: TransientStorage::Heap(vec),
+                len,
+            });
+        }
+        let (base, mapped_len) = Self::map_pages(len)?;
+        Ok(Self {
+            storage: TransientStorage::Mapped { base, mapped_len },
+            len,
+        })
+    }
+
+    /// An empty buffer pre-allocated to hold at least `capacity` bytes without
+    /// reallocating.
+    pub fn with_capacity(capacity: usize) -> Result<Self, AllocationFailure> {
+        if capacity < Self::MMAP_THRESHOLD {
+            let mut vec = Vec::new();
+            vec.try_reserve_exact(capacity)
+                .map_err(|_| AllocationFailure::OutOfMemory)?;
+            return Ok(Self {
+                storage: TransientStorage::Heap(vec),
+                len: 0,
+            });
+        }
+        let (base, mapped_len) = Self::map_pages(capacity)?;
+        Ok(Self {
+            storage: TransientStorage::Mapped { base, mapped_len },
+            len: 0,
+        })
+    }
+
+    /// Copy `src` into a fresh `TransientBuffer`.
+    pub fn from_slice(src: &[u8]) -> Result<Self, AllocationFailure> {
+        let mut buf = Self::zeroed(src.len())?;
+        buf.copy_from_slice(src);
+        Ok(buf)
+    }
+
+    fn map_pages(min_bytes: usize) -> Result<(NonNull<u8>, usize), AllocationFailure> {
+        let page = host::page()?;
+        let mapped_len = min_bytes
+            .max(1)
+            .checked_next_multiple_of(page)
+            .ok_or(AllocationFailure::Unrepresentable)?;
+        let base = host::map(mapped_len, page)?;
+        Ok((base, mapped_len))
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn capacity(&self) -> usize {
+        match &self.storage {
+            TransientStorage::Heap(vec) => vec.capacity(),
+            TransientStorage::Mapped { mapped_len, .. } => *mapped_len,
+        }
+    }
+
+    /// Whether this buffer is currently backed directly by OS anonymous pages
+    /// rather than the system heap allocator.
+    pub fn is_mapped(&self) -> bool {
+        matches!(self.storage, TransientStorage::Mapped { .. })
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        match &self.storage {
+            TransientStorage::Heap(vec) => &vec[..self.len],
+            TransientStorage::Mapped { base, .. } => {
+                // SAFETY: `self.len <= mapped_len` and the mapping is owned by `self`
+                // and zero-initialized by the OS on allocation.
+                unsafe { std::slice::from_raw_parts(base.as_ptr(), self.len) }
+            }
+        }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        match &mut self.storage {
+            TransientStorage::Heap(vec) => &mut vec[..self.len],
+            TransientStorage::Mapped { base, .. } => {
+                // SAFETY: `self.len <= mapped_len` and `&mut self` grants exclusive access.
+                unsafe { std::slice::from_raw_parts_mut(base.as_ptr(), self.len) }
+            }
+        }
+    }
+
+    /// Append `src` to this buffer, seamlessly promoting from heap to OS pages
+    /// if the total length reaches [`Self::MMAP_THRESHOLD`].
+    pub fn extend_from_slice(&mut self, src: &[u8]) -> Result<(), AllocationFailure> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        let next_len = self
+            .len
+            .checked_add(src.len())
+            .ok_or(AllocationFailure::Unrepresentable)?;
+        match &mut self.storage {
+            TransientStorage::Heap(vec) if next_len < Self::MMAP_THRESHOLD => {
+                vec.try_reserve(src.len())
+                    .map_err(|_| AllocationFailure::OutOfMemory)?;
+                vec.extend_from_slice(src);
+                self.len = next_len;
+                return Ok(());
+            }
+            TransientStorage::Mapped { base, mapped_len } if next_len <= *mapped_len => {
+                // SAFETY: `self.len + src.len() <= mapped_len`; `base` is exclusively owned
+                // and disjoint from `src`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.as_ptr(),
+                        base.as_ptr().add(self.len),
+                        src.len(),
+                    );
+                }
+                self.len = next_len;
+                return Ok(());
+            }
+            _ => {}
+        }
+        let target_cap = next_len.max(self.capacity().saturating_mul(2));
+        let (base, mapped_len) = Self::map_pages(target_cap)?;
+        let mut next = Self {
+            storage: TransientStorage::Mapped { base, mapped_len },
+            len: next_len,
+        };
+        let existing = self.as_slice();
+        // SAFETY: `base` is a fresh mapping of `mapped_len >= next_len`, disjoint from
+        // `existing` and `src`.
+        unsafe {
+            if !existing.is_empty() {
+                std::ptr::copy_nonoverlapping(existing.as_ptr(), base.as_ptr(), existing.len());
+            }
+            std::ptr::copy_nonoverlapping(src.as_ptr(), base.as_ptr().add(existing.len()), src.len());
+        }
+        // Swapping drops the previous buffer immediately (unmapping any old `Mapped` storage).
+        std::mem::swap(self, &mut next);
+        Ok(())
+    }
+
+    /// Convert into a heap `Vec<u8>`. Prefer borrowing `&[u8]` where possible
+    /// so large buffers never touch the system heap allocator.
+    pub fn into_vec(mut self) -> Vec<u8> {
+        match &mut self.storage {
+            TransientStorage::Heap(vec) => {
+                self.len = 0;
+                std::mem::take(vec)
+            }
+            TransientStorage::Mapped { .. } => self.as_slice().to_vec(),
+        }
+    }
+}
+
+impl Default for TransientBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::ops::Deref for TransientBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for TransientBuffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+impl AsRef<[u8]> for TransientBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsMut<[u8]> for TransientBuffer {
+    fn as_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+impl Drop for TransientBuffer {
+    fn drop(&mut self) {
+        if let TransientStorage::Mapped { base, mapped_len } = self.storage {
+            // SAFETY: `base` and `mapped_len` came from `host::map` and are unmapped once here.
+            unsafe { host::unmap(base, mapped_len) };
+        }
+    }
+}
+
+impl std::fmt::Debug for TransientBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransientBuffer")
+            .field("len", &self.len)
+            .field("capacity", &self.capacity())
+            .field("mapped", &self.is_mapped())
+            .finish()
+    }
+}
+
+impl PartialEq for TransientBuffer {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for TransientBuffer {}
+
+impl PartialEq<[u8]> for TransientBuffer {
+    fn eq(&self, other: &[u8]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl PartialEq<&[u8]> for TransientBuffer {
+    fn eq(&self, other: &&[u8]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl PartialEq<Vec<u8>> for TransientBuffer {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<TransientBuffer> for Vec<u8> {
+    fn eq(&self, other: &TransientBuffer) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+/// Round `bytes` up to a positive multiple of `page`, returning `None` if
+/// `bytes == 0`, `page == 0`, or the product overflows `usize`.
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+fn align_to_page(bytes: usize, page: usize) -> Option<usize> {
+    if bytes == 0 || page == 0 {
+        return None;
+    }
+    let rem = bytes % page;
+    if rem == 0 {
+        Some(bytes)
+    } else {
+        bytes.checked_add(page - rem)
+    }
+}
+
+/// Page-aligned anonymous host memory bound to a Linux NUMA node via `mbind`.
+///
+/// Dropping unmaps the region; if an external DMA or pinning API fails to
+/// unregister the mapping, call [`Self::quarantine`] so the virtual address
+/// range is permanently retained instead of being unmapped and recycled.
+pub struct NumaAnonymousMapping {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+unsafe impl Send for NumaAnonymousMapping {}
+unsafe impl Sync for NumaAnonymousMapping {}
+
+impl NumaAnonymousMapping {
+    /// Allocate at least `bytes` rounded up to the OS page size, bind to
+    /// `numa_node` (`MPOL_BIND`), and fault every physical page to zero.
+    /// Returns `None` outside supported Linux targets, for out-of-range NUMA
+    /// nodes, or if the kernel refuses the mapping or `mbind`.
+    pub fn allocate_on_node(bytes: usize, numa_node: u32) -> Option<Self> {
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            host::map_numa_bound(bytes, numa_node).map(|(ptr, len)| Self { ptr, len })
+        }
+        #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+        {
+            let _ = (bytes, numa_node);
+            None
+        }
+    }
+
+    /// Host pointer to the start of the zero-faulted mapping.
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
+
+    /// Page-aligned byte length of the mapping.
+    pub fn mapped_len(&self) -> usize {
+        self.len
+    }
+
+/// Permanently retain the mapping without unmapping it.
+    pub fn quarantine(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for NumaAnonymousMapping {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` and `self.len` come from `host::map_numa_bound`
+        // and have not been unmapped or quarantined.
+        unsafe { host::unmap(self.ptr, self.len) };
+    }
+}
+
+/// One virtual address view of a [`SharedHostMapping`].
+///
+/// Multiple views of the same [`SharedHostMapping`] have distinct host virtual
+/// addresses backed by the same physical RAM pages, allowing each GPU context
+/// to register its own local device-mapped host range while sharing physical
+/// storage across contexts.
+pub struct SharedHostView {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+unsafe impl Send for SharedHostView {}
+unsafe impl Sync for SharedHostView {}
+
+impl SharedHostView {
+    /// Host pointer to the start of this virtual mapping.
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
+
+    /// Page-aligned byte length of this virtual mapping.
+    pub fn mapped_len(&self) -> usize {
+        self.len
+    }
+
+    /// Permanently retain the mapping without unmapping it (used if an
+    /// external DMA/pinning API fails to unregister the range).
+    pub fn quarantine(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for SharedHostView {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` and `self.len` come from `host::map_shared_view`
+        // and have not been unmapped or quarantined.
+        unsafe { host::unmap_shared_view(self.ptr, self.len) };
+    }
+}
+
+/// Page-aligned host memory backed by an OS shared memory object (`memfd` on
+/// Linux, pagefile section on Windows) that supports creating distinct virtual
+/// address aliases ([`Self::map_alias`]) over the same physical RAM pages.
+pub struct SharedHostMapping {
+    backing: host::SharedBacking,
+    primary: SharedHostView,
+}
+
+unsafe impl Send for SharedHostMapping {}
+unsafe impl Sync for SharedHostMapping {}
+
+impl SharedHostMapping {
+    /// Allocate at least `bytes` rounded up to the OS page size, bind to
+    /// `numa_node` on a best-effort basis where supported, and zero-fault
+    /// every physical page. Returns `None` if the OS refuses shared mappings.
+    pub fn allocate(bytes: usize, numa_node: Option<u32>) -> Option<Self> {
+        let (backing, ptr, len) = host::allocate_shared(bytes, numa_node)?;
+        Some(Self {
+            backing,
+            primary: SharedHostView { ptr, len },
+        })
+    }
+
+    /// Host pointer to the start of the primary mapping.
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.primary.as_ptr()
+    }
+
+    /// Page-aligned byte length of the mapping.
+    pub fn mapped_len(&self) -> usize {
+        self.primary.mapped_len()
+    }
+
+    /// Map a distinct virtual address alias backed by the exact same physical
+    /// RAM pages as this allocation.
+    pub fn map_alias(&self) -> Option<SharedHostView> {
+        let ptr = host::map_shared_alias(&self.backing, self.primary.len)?;
+        Some(SharedHostView {
+            ptr,
+            len: self.primary.len,
+        })
+    }
+
+    /// Permanently retain the primary virtual mapping without unmapping it.
+    pub fn quarantine(self) {
+        let Self { backing, primary } = self;
+        drop(backing);
+        primary.quarantine();
+    }
+}
+
 /// Back every page of a fresh block of `bytes`, whole pages of `page`
 /// bytes starting at a page, at once: a write to the first byte of each
 /// makes the kernel back it with a zero page, so from a page-aligned start
@@ -638,7 +1086,6 @@ mod host {
         mut reader: impl std::io::BufRead,
         ranges: &[(usize, usize, usize)],
     ) -> super::LargePageBacking {
-        use std::io::BufRead;
         if ranges.is_empty() {
             return super::LargePageBacking::default();
         }
@@ -859,6 +1306,188 @@ mod host {
             true
         }
     }
+
+    #[cfg(target_os = "linux")]
+    pub(super) struct SharedBacking(std::os::fd::OwnedFd);
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) struct SharedBacking(std::convert::Infallible);
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn allocate_shared(
+        bytes: usize,
+        numa_node: Option<u32>,
+    ) -> Option<(SharedBacking, NonNull<u8>, usize)> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        const MFD_CLOEXEC: libc::c_uint = 1;
+        let page = page().ok()?;
+        let map_len = super::align_to_page(bytes, page)?;
+        let len_off = libc::off_t::try_from(map_len).ok()?;
+        let raw_fd = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"seismic-host".as_ptr(),
+                MFD_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            return None;
+        }
+        // SAFETY: `SYS_memfd_create` returned a fresh valid file descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd as libc::c_int) };
+        if unsafe { libc::ftruncate(fd.as_raw_fd(), len_off) } != 0 {
+            return None;
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        let Some(non_null) = NonNull::new(ptr.cast::<u8>()) else {
+            unsafe {
+                libc::munmap(ptr, map_len);
+            }
+            return None;
+        };
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if let Some(node) = numa_node {
+            if node < libc::c_ulong::BITS {
+                const MPOL_BIND: libc::c_int = 2;
+                const MPOL_MF_STRICT_MOVE: libc::c_uint = 1 | 2;
+                let mask: libc::c_ulong = 1 << node;
+                let maxnode: libc::c_ulong = (libc::c_ulong::BITS as libc::c_ulong) + 1;
+                // Best-effort NUMA policy: containers without `CAP_SYS_NICE`
+                // return `EPERM`, which must not disable shared alias mappings.
+                let _ = unsafe {
+                    libc::syscall(
+                        libc::SYS_mbind,
+                        ptr,
+                        map_len,
+                        MPOL_BIND,
+                        &mask as *const libc::c_ulong,
+                        maxnode,
+                        MPOL_MF_STRICT_MOVE,
+                    )
+                };
+            }
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = numa_node;
+        // Fault every physical page before callers pin or alias it.
+        unsafe {
+            std::ptr::write_bytes(non_null.as_ptr(), 0, map_len);
+        }
+        Some((SharedBacking(fd), non_null, map_len))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn allocate_shared(
+        _bytes: usize,
+        _numa_node: Option<u32>,
+    ) -> Option<(SharedBacking, NonNull<u8>, usize)> {
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn map_shared_alias(backing: &SharedBacking, len: usize) -> Option<NonNull<u8>> {
+        use std::os::fd::AsRawFd;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                backing.0.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        let Some(non_null) = NonNull::new(ptr.cast::<u8>()) else {
+            unsafe {
+                libc::munmap(ptr, len);
+            }
+            return None;
+        };
+        Some(non_null)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn map_shared_alias(backing: &SharedBacking, _len: usize) -> Option<NonNull<u8>> {
+        match backing.0 {}
+    }
+
+    pub(super) unsafe fn unmap_shared_view(base: NonNull<u8>, bytes: usize) {
+        unsafe { libc::munmap(base.as_ptr().cast(), bytes) };
+    }
+
+    /// Map at least `bytes` (rounded up to the OS page size via
+    /// `sysconf(_SC_PAGESIZE)`), bind to `numa_node` with `SYS_mbind(MPOL_BIND)`,
+    /// and zero-fault every physical page on that node.
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    pub(super) fn map_numa_bound(bytes: usize, numa_node: u32) -> Option<(NonNull<u8>, usize)> {
+        const MPOL_BIND: libc::c_int = 2;
+        const MPOL_MF_STRICT_MOVE: libc::c_uint = 1 | 2;
+
+        if numa_node >= libc::c_ulong::BITS {
+            return None;
+        }
+        let page = page().ok()?;
+        let map_len = super::align_to_page(bytes, page)?;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        let Some(non_null) = NonNull::new(ptr.cast::<u8>()) else {
+            unsafe {
+                libc::munmap(ptr, map_len);
+            }
+            return None;
+        };
+        let mask: libc::c_ulong = 1 << numa_node;
+        let maxnode: libc::c_ulong = (libc::c_ulong::BITS as libc::c_ulong) + 1;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_mbind,
+                ptr,
+                map_len,
+                MPOL_BIND,
+                &mask as *const libc::c_ulong,
+                maxnode,
+                MPOL_MF_STRICT_MOVE,
+            )
+        };
+        if rc != 0 {
+            unsafe {
+                libc::munmap(ptr, map_len);
+            }
+            return None;
+        }
+        // Fault every physical page on `numa_node` before callers pin it.
+        unsafe {
+            std::ptr::write_bytes(non_null.as_ptr(), 0, map_len);
+        }
+        Some((non_null, map_len))
+    }
 }
 
 /// In a PS5 title, the bytes its blocks of direct memory of their own hold
@@ -920,24 +1549,143 @@ mod host {
     pub(super) unsafe fn unmap(base: NonNull<u8>, _bytes: usize) {
         unsafe { VirtualFree(base.as_ptr().cast(), 0, MEM_RELEASE) };
     }
+
+    pub(super) struct SharedBacking(windows_sys::Win32::Foundation::HANDLE);
+
+    impl Drop for SharedBacking {
+        fn drop(&mut self) {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+
+    pub(super) fn allocate_shared(
+        bytes: usize,
+        _numa_node: Option<u32>,
+    ) -> Option<(SharedBacking, NonNull<u8>, usize)> {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, MEMORY_MAPPED_VIEW_ADDRESS,
+        };
+
+        let page = page().ok()?;
+        let map_len = super::align_to_page(bytes, page)?;
+        let len_u64 = u64::try_from(map_len).ok()?;
+        let hi = (len_u64 >> 32) as u32;
+        let lo = (len_u64 & 0xffff_ffff) as u32;
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                hi,
+                lo,
+                std::ptr::null(),
+            )
+        };
+        if handle.is_null() {
+            return None;
+        }
+        let backing = SharedBacking(handle);
+        let view: MEMORY_MAPPED_VIEW_ADDRESS =
+            unsafe { MapViewOfFile(backing.0, FILE_MAP_ALL_ACCESS, 0, 0, map_len) };
+        let non_null = NonNull::new(view.Value.cast::<u8>())?;
+        unsafe {
+            std::ptr::write_bytes(non_null.as_ptr(), 0, map_len);
+        }
+        Some((backing, non_null, map_len))
+    }
+
+    pub(super) fn map_shared_alias(backing: &SharedBacking, len: usize) -> Option<NonNull<u8>> {
+        use windows_sys::Win32::System::Memory::{
+            FILE_MAP_ALL_ACCESS, MapViewOfFile, MEMORY_MAPPED_VIEW_ADDRESS,
+        };
+        let view: MEMORY_MAPPED_VIEW_ADDRESS =
+            unsafe { MapViewOfFile(backing.0, FILE_MAP_ALL_ACCESS, 0, 0, len) };
+        NonNull::new(view.Value.cast::<u8>())
+    }
+
+    pub(super) unsafe fn unmap_shared_view(base: NonNull<u8>, _bytes: usize) {
+        use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: base.as_ptr().cast(),
+            });
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
-    /// The address-space mapping `[start, end)` of `/proc/self/maps` that
-    /// holds `address`.
-    fn mapping(address: usize) -> (usize, usize) {
-        std::fs::read_to_string("/proc/self/maps")
-            .unwrap()
-            .lines()
-            .filter_map(|line| {
-                let (start, end) = line.split_whitespace().next()?.split_once('-')?;
-                Some((usize::from_str_radix(start, 16).ok()?, usize::from_str_radix(end, 16).ok()?))
-            })
-            .find(|&(start, end)| start <= address && address < end)
-            .expect("a block's address is mapped")
+    /// Environment marker set when this test binary re-executes itself in a
+    /// single-threaded child process to observe `/proc/self/maps` around
+    /// `host::map` with exclusive ownership of the process's virtual address
+    /// space (no concurrent `libtest` workers, thread stacks, glibc arenas, or
+    /// sibling `mmap` tests racing into the freshly unmapped alignment excess).
+    const TRIM_CHECK_CHILD_ENV: &str = "SEISMIC_MEMORY_ISOLATED_MAP_TRIM_CHILD";
+
+    /// Read every mapped `[start, end)` range of `/proc/self/maps` in address
+    /// order into pre-allocated buffers so observing maps while `host::map` is
+    /// live cannot itself trigger heap `mmap`s.
+    fn read_mappings_into(raw: &mut String, out: &mut Vec<(usize, usize)>) {
+        use std::io::Read;
+        raw.clear();
+        let mut file = std::fs::File::open("/proc/self/maps").expect("open /proc/self/maps");
+        file.read_to_string(raw).expect("read /proc/self/maps");
+        out.clear();
+        for line in raw.lines() {
+            if let Some((start, end)) = line.split_whitespace().next().and_then(|r| r.split_once('-')) {
+                if let (Ok(s), Ok(e)) = (usize::from_str_radix(start, 16), usize::from_str_radix(end, 16)) {
+                    out.push((s, e));
+                }
+            }
+        }
+    }
+
+    /// Every mapped `[start, end)` range of `/proc/self/maps`, in address order.
+    fn mappings() -> Vec<(usize, usize)> {
+        let mut raw = String::new();
+        let mut out = Vec::new();
+        read_mappings_into(&mut raw, &mut out);
+        out
+    }
+
+    /// Whether every address in `[lo, hi)` is covered by `maps` (sorted by start).
+    fn covered(lo: usize, hi: usize, maps: &[(usize, usize)]) -> bool {
+        let mut cursor = lo;
+        for &(start, end) in maps {
+            if end <= cursor {
+                continue;
+            }
+            if start > cursor {
+                return false;
+            }
+            cursor = end;
+            if cursor >= hi {
+                return true;
+            }
+        }
+        cursor >= hi
+    }
+
+    /// Whether every address in `[lo, hi)` that is mapped in `after` was already
+    /// mapped in `before`. Unlike asserting exact VMA bounds on `/proc/self/maps`,
+    /// this remains valid when the kernel merges `[base, end)` with an adjacent
+    /// pre-existing anonymous VMA (e.g. a glibc arena when `defrag = madvise`
+    /// leaves `VM_HUGEPAGE` unset) and also catches untrimmed excess even when
+    /// `madvise` splits the block into its own VMA.
+    fn no_new_mapping_in(lo: usize, hi: usize, before: &[(usize, usize)], after: &[(usize, usize)]) -> bool {
+        for &(start, end) in after {
+            let s = start.max(lo);
+            let e = end.min(hi);
+            if s < e && !covered(s, e, before) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Held by each test that reads the process's [`large_page_backing`],
@@ -947,25 +1695,111 @@ mod tests {
         COUNTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Verify `host::map` itself trims the alignment excess on both sides,
+    /// tolerating kernel VMA merging with any pre-existing adjacent anonymous
+    /// mapping. Must run inside an isolated `--test-threads=1` child process
+    /// so no concurrent thread can `mmap` into the freshly unmapped excess VA
+    /// ranges between `host::map`'s `munmap` calls and the `/proc/self/maps`
+    /// snapshot.
+    fn assert_host_map_trims_excess(large: usize) {
+        let page = host::page().unwrap();
+        let pages = 3;
+        let bytes = pages * large;
+        let excess = large - page;
+
+        // Warm up and over-allocate buffers so reading `/proc/self/maps` while
+        // `raw` is live performs zero heap allocations (and therefore zero
+        // glibc `mmap`s).
+        let mut raw_text = String::with_capacity(64 * 1024);
+        let mut before_map = Vec::with_capacity(1024);
+        let mut during_map = Vec::with_capacity(1024);
+        read_mappings_into(&mut raw_text, &mut before_map);
+        raw_text.reserve(16 * 1024);
+        during_map.reserve(before_map.len() + 64);
+
+        // Hold allocations and spacers larger than `span = bytes + excess`
+        // across probes so successive mappings cannot fit in prior trimmed
+        // holes and land at distinct offsets modulo `large`:
+        // - no spacer after an aligned block: `lead = excess`, `tail = 0`
+        // - spacer `span + 3 * page`: `lead = page`, `tail = excess - page`
+        // - spacer `span + 2 * page`: `lead = 0`, `tail = excess`
+        // This deterministically exercises both leading and trailing trimming.
+        let span = bytes + excess;
+        let mut held: Vec<(NonNull<u8>, usize)> = Vec::with_capacity(8);
+        for (probe, spacer_len) in [0, 0, span + 3 * page, span + 2 * page].into_iter().enumerate() {
+            if spacer_len > 0 {
+                let spacer = host::map(spacer_len, page).unwrap();
+                held.push((spacer, spacer_len));
+            }
+            read_mappings_into(&mut raw_text, &mut before_map);
+            let raw = host::map(bytes, large).unwrap();
+            let raw_base = raw.as_ptr() as usize;
+            let raw_end = raw_base + bytes;
+            read_mappings_into(&mut raw_text, &mut during_map);
+
+            assert_eq!(raw_base % large, 0, "probe {probe}: aligned to a large page");
+            assert!(covered(raw_base, raw_end, &during_map), "probe {probe}: the whole mapping is present");
+            assert!(
+                no_new_mapping_in(raw_base.saturating_sub(excess), raw_base, &before_map, &during_map)
+                    && no_new_mapping_in(raw_end, raw_end.saturating_add(excess), &before_map, &during_map),
+                "probe {probe}: the excess is returned on both sides (base={raw_base:#x}, end={raw_end:#x}, excess={excess:#x})"
+            );
+
+            held.push((raw, bytes));
+        }
+        for (ptr, len) in held {
+            unsafe { host::unmap(ptr, len) };
+        }
+    }
+
     /// A block of whole large pages lies at a large page, its excess
-    /// returned on both sides (the mapping is exactly its pages), and each
-    /// of its large pages is counted large or small, uncounted as it drops.
+    /// returned on both sides, and each of its large pages is counted large or
+    /// small, uncounted as it drops.
     #[test]
     fn large_page_blocks_are_aligned_trimmed_and_counted() {
-        let _counting = counting();
         let Some(large) = large_page().unwrap() else {
             eprintln!("no large pages on this host");
             return;
         };
+        if std::env::var_os(TRIM_CHECK_CHILD_ENV).is_some() {
+            assert_host_map_trims_excess(large);
+            return;
+        }
+
+        // Run the `/proc/self/maps` excess-trimming check in an isolated
+        // single-threaded child process so concurrent test threads (`libtest`
+        // workers, thread stacks, allocator arenas, or sibling `mmap` tests)
+        // cannot race into the freshly unmapped alignment excess.
+        let exe = std::env::current_exe().expect("current test binary path");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "tests::large_page_blocks_are_aligned_trimmed_and_counted",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(TRIM_CHECK_CHILD_ENV, "1")
+            .output()
+            .expect("spawn isolated child process for host::map trim check");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated host::map trim verification failed (status={:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+
+        let _counting = counting();
         let pages = 3;
+        let bytes = pages * large;
         let before = large_page_backing();
-        let block = HostBlock::allocate((pages * large) as u64, PageSize::Large).unwrap();
+        let block = HostBlock::allocate(bytes as u64, PageSize::Large).unwrap();
         let base = block.base().as_ptr() as usize;
         assert_eq!(base % large, 0, "aligned to a large page");
-        assert_eq!(mapping(base), (base, base + pages * large), "the excess is returned on both sides");
+        assert!(covered(base, base + bytes, &mappings()), "the whole block is mapped");
         let after = large_page_backing();
         let counted = (after.large_bytes - before.large_bytes) + (after.small_bytes - before.small_bytes);
-        assert_eq!(counted, (pages * large) as u64, "every large page is counted once");
+        assert_eq!(counted, bytes as u64, "every large page is counted once");
         assert_eq!(block.large_pages().unwrap() as u64 * large as u64, after.large_bytes - before.large_bytes);
         // The pages read zero and take writes.
         unsafe {
@@ -974,6 +1808,32 @@ mod tests {
         }
         drop(block);
         assert_eq!(large_page_backing(), before, "a dropped block is uncounted");
+    }
+
+    #[test]
+    fn no_new_mapping_in_tolerates_merged_vmas_and_catches_untrimmed_excess() {
+        let base = 0x1000_0000usize;
+        let bytes = 6usize << 20;
+        let end = base + bytes;
+        let excess = (2usize << 20) - 4096;
+        let pre_right = (end, end + 0x21000);
+        let pre_left = (base - 0x10000, base);
+
+        // Pre-existing right VMA merged with `[base, end)`: no new mapping outside `[base, end)`.
+        assert!(no_new_mapping_in(base - excess, base, &[pre_right], &[(base, pre_right.1)]));
+        assert!(no_new_mapping_in(end, end + excess, &[pre_right], &[(base, pre_right.1)]));
+
+        // Pre-existing left and right VMAs both merged with `[base, end)`.
+        let both_before = [pre_left, pre_right];
+        let both_after = [(pre_left.0, pre_right.1)];
+        assert!(no_new_mapping_in(base - excess, base, &both_before, &both_after));
+        assert!(no_new_mapping_in(end, end + excess, &both_before, &both_after));
+
+        // Untrimmed left excess (merged into block VMA): rejected.
+        assert!(!no_new_mapping_in(base - excess, base, &[], &[(base - 0x4000, end)]));
+
+        // Untrimmed right excess (split into its own VMA by `madvise`): rejected.
+        assert!(!no_new_mapping_in(end, end + excess, &[], &[(base, end), (end, end + 0x4000)]));
     }
 
     /// The transparent huge page size is `hpage_pmd_size`'s; where it is
@@ -1103,5 +1963,158 @@ mod thp_policy_tests {
 
         assert_eq!(ThpDefrag::parse(""), ThpDefrag::Unknown);
         assert_eq!(ThpDefrag::Unknown.advice(), HugePageAdvice::Default);
+    }
+
+    #[test]
+    fn align_to_page_handles_arbitrary_page_sizes_and_overflow() {
+        use super::{align_to_page, NumaAnonymousMapping};
+
+        assert_eq!(align_to_page(0, 4096), None);
+        assert_eq!(align_to_page(4096, 0), None);
+        assert_eq!(align_to_page(1, 4096), Some(4096));
+        assert_eq!(align_to_page(4096, 4096), Some(4096));
+        assert_eq!(align_to_page(4097, 65536), Some(65536));
+        assert_eq!(align_to_page(65536, 65536), Some(65536));
+        assert_eq!(align_to_page(65537, 65536), Some(131072));
+        assert_eq!(align_to_page(usize::MAX, 4096), None);
+        assert_eq!(NumaAnonymousMapping::allocate_on_node(0, 0).map(|_| ()), None);
+        assert_eq!(NumaAnonymousMapping::allocate_on_node(4096, 64).map(|_| ()), None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn shared_host_mapping_aliases_share_physical_pages() {
+        use super::SharedHostMapping;
+
+        assert!(SharedHostMapping::allocate(0, None).is_none());
+        let shared = SharedHostMapping::allocate(512, None).expect("shared host mapping");
+        assert!(shared.mapped_len() >= 4096);
+        let alias = shared.map_alias().expect("shared alias");
+        assert_ne!(shared.as_ptr(), alias.as_ptr(), "alias must have a distinct virtual address");
+        assert_eq!(shared.mapped_len(), alias.mapped_len());
+
+        // Writes through primary are immediately visible through alias and vice versa.
+        unsafe {
+            assert_eq!(std::ptr::read_volatile(shared.as_ptr().cast::<u32>()), 0);
+            assert_eq!(std::ptr::read_volatile(alias.as_ptr().cast::<u32>()), 0);
+            std::ptr::write_volatile(shared.as_ptr().cast::<u32>(), 0xDEAD_BEEF);
+            assert_eq!(std::ptr::read_volatile(alias.as_ptr().cast::<u32>()), 0xDEAD_BEEF);
+            std::ptr::write_volatile(alias.as_ptr().add(64).cast::<u32>(), 0xCAFE_BABE);
+            assert_eq!(std::ptr::read_volatile(shared.as_ptr().add(64).cast::<u32>()), 0xCAFE_BABE);
+        }
+    }
+
+    #[test]
+    fn transient_buffer_uses_heap_below_threshold_and_os_pages_above() {
+        use super::TransientBuffer;
+
+        let empty = TransientBuffer::zeroed(0).unwrap();
+        assert!(empty.is_empty());
+        assert!(!empty.is_mapped());
+
+        let mut small = TransientBuffer::zeroed(64 * 1024).unwrap();
+        assert_eq!(small.len(), 64 * 1024);
+        assert!(!small.is_mapped());
+        assert!(small.iter().all(|&b| b == 0));
+        small[0] = 0x11;
+        small[64 * 1024 - 1] = 0x22;
+        assert_eq!(small[0], 0x11);
+        assert_eq!(small[64 * 1024 - 1], 0x22);
+
+        let large_len = TransientBuffer::MMAP_THRESHOLD + 12345;
+        let mut large = TransientBuffer::zeroed(large_len).unwrap();
+        assert_eq!(large.len(), large_len);
+        assert!(large.is_mapped());
+        assert!(large.capacity() >= large_len);
+        assert_eq!(large[0], 0);
+        assert_eq!(large[large_len - 1], 0);
+        for (i, byte) in large.iter_mut().enumerate() {
+            *byte = (i.wrapping_mul(31).wrapping_add(7)) as u8;
+        }
+        for (i, &byte) in large.iter().enumerate() {
+            assert_eq!(byte, (i.wrapping_mul(31).wrapping_add(7)) as u8);
+        }
+        drop(large);
+    }
+
+    #[test]
+    fn transient_buffer_extend_promotes_and_grows_across_threshold() {
+        use super::TransientBuffer;
+
+        let mut buf = TransientBuffer::with_capacity(1024).unwrap();
+        assert!(!buf.is_mapped());
+
+        let half = TransientBuffer::MMAP_THRESHOLD / 2 + 37;
+        let chunk_a = vec![0xAAu8; half];
+        let chunk_b = vec![0x55u8; half];
+        let chunk_c = vec![0x33u8; TransientBuffer::MMAP_THRESHOLD * 2];
+
+        buf.extend_from_slice(&chunk_a).unwrap();
+        assert!(!buf.is_mapped());
+        assert_eq!(buf.len(), half);
+
+        // Crossing MMAP_THRESHOLD promotes Heap -> Mapped seamlessly.
+        buf.extend_from_slice(&chunk_b).unwrap();
+        assert!(buf.is_mapped());
+        assert_eq!(buf.len(), half * 2);
+        assert!(buf[..half].iter().all(|&b| b == 0xAA));
+        assert!(buf[half..].iter().all(|&b| b == 0x55));
+
+        // Growing a Mapped buffer beyond its current mapping reallocates and unmaps cleanly.
+        buf.extend_from_slice(&chunk_c).unwrap();
+        assert!(buf.is_mapped());
+        assert_eq!(buf.len(), half * 2 + chunk_c.len());
+        assert!(buf[..half].iter().all(|&b| b == 0xAA));
+        assert!(buf[half..half * 2].iter().all(|&b| b == 0x55));
+        assert!(buf[half * 2..].iter().all(|&b| b == 0x33));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn transient_buffer_returns_physical_pages_immediately_on_macos() {
+        use super::TransientBuffer;
+
+        fn phys_footprint() -> u64 {
+            const RUSAGE_INFO_V4: libc::c_int = 4;
+            const PHYS_FOOTPRINT: usize = 2 + 7;
+            unsafe extern "C" {
+                fn proc_pid_rusage(
+                    pid: libc::c_int,
+                    flavor: libc::c_int,
+                    buffer: *mut libc::c_void,
+                ) -> libc::c_int;
+            }
+            let mut usage = [0u64; 2 + 35];
+            let rc = unsafe {
+                proc_pid_rusage(
+                    std::process::id() as libc::c_int,
+                    RUSAGE_INFO_V4,
+                    usage.as_mut_ptr().cast(),
+                )
+            };
+            assert_eq!(rc, 0, "proc_pid_rusage must succeed");
+            usage[PHYS_FOOTPRINT]
+        }
+
+        const SIZE: usize = 64 << 20; // 64 MiB
+        let before = phys_footprint();
+        let mut buf = TransientBuffer::zeroed(SIZE).unwrap();
+        assert!(buf.is_mapped());
+        // Touch every 4 KiB page with non-zero data so XNU physically backs all 64 MiB.
+        for offset in (0..SIZE).step_by(4096) {
+            buf[offset] = ((offset >> 12) as u8).wrapping_add(1);
+        }
+        let during = phys_footprint();
+        assert!(
+            during >= before + (SIZE as u64 / 2),
+            "expected phys_footprint to rise while 64 MiB buffer is live (before={before}, during={during})"
+        );
+        drop(buf);
+        let after = phys_footprint();
+        // Unmapping returns all 64 MiB immediately (allow small slack for parallel test threads).
+        assert!(
+            after + (SIZE as u64 / 2) <= during,
+            "dropping 64 MiB TransientBuffer must return physical pages immediately on macOS (before={before}, during={during}, after={after})"
+        );
     }
 }

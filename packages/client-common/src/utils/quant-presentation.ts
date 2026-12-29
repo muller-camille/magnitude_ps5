@@ -3,12 +3,12 @@ import type { LocalModelFitsAssessment } from "@magnitudedev/sdk"
 import type { ServingMemory } from "./hardware-memory"
 
 /**
- * A quant's weight bit width, read from its quant name: `UD-Q4_K_XL`, `IQ4_XS` and `MXFP4` are 4-bit, `Q8_0` is
- * 8-bit, `BF16` is 16-bit. None when the name doesn't state one.
+ * A quant's weight bit width, read from its quant name: `UD-Q4_K_XL`, `IQ4_XS`, `EQ4` and `MXFP4` are 4-bit,
+ * `Q8_0` is 8-bit, `BF16` is 16-bit. None when the name doesn't state one.
  */
 export const quantBitWidth = (name: string): Option.Option<number> => {
   const upper = name.toUpperCase()
-  const integer = upper.match(/(?:^|[^A-Z])(?:IQ|TQ|Q)(\d+)/)
+  const integer = upper.match(/(?:^|[^A-Z])(?:IQ|TQ|EQ|Q)(\d+)/)
   if (integer !== null) return Option.some(Number(integer[1]))
   const float = upper.match(/(?:^|[^A-Z])(?:MX|NV)?B?FP?(\d+)(?![\d.])/)
   return float === null ? Option.none() : Option.some(Number(float[1]))
@@ -32,7 +32,14 @@ export const formatQuantLabel = (name: string, repository: Option.Option<string>
   name,
 ].join(" ")
 
-export type FitPlacementPhrase = "Fits in GPU" | "GPU and RAM" | "Fits in memory" | "Fits in RAM" | "Streams from RAM" | "Streams from SSD"
+export type FitPlacementPhrase =
+  | "Fits in GPU"
+  | `Fits across ${number} GPUs`
+  | "GPU and RAM"
+  | "Fits in memory"
+  | "Fits in RAM"
+  | "Streams from RAM"
+  | "Streams from SSD"
 
 /**
  * How a fitting quant runs on this machine, from where its weights are held: every weight in a discrete GPU, in unified
@@ -42,6 +49,9 @@ export type FitPlacementPhrase = "Fits in GPU" | "GPU and RAM" | "Fits in memory
 export const fitPlacementPhrase = (assessment: LocalModelFitsAssessment, memory: ServingMemory): FitPlacementPhrase => {
   if (assessment.residency._tag === "Streamed") {
     return assessment.placement.diskBytes > 0 && assessment.residency.bank.coldExperts._tag === "Disk" ? "Streams from SSD" : "Streams from RAM"
+  }
+  if (memory === "Device" && assessment.placement.mesh !== undefined && assessment.placement.mesh.gpuCount > 1) {
+    return `Fits across ${assessment.placement.mesh.gpuCount} GPUs`
   }
   return memory === "Device" ? "Fits in GPU" : memory === "Unified" ? "Fits in memory" : "Fits in RAM"
 }

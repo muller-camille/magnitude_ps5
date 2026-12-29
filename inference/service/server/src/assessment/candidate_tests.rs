@@ -12,7 +12,7 @@ use futures_util::stream::BoxStream;
 use magnitude_artifacts::gguf::Encoding;
 use magnitude_service_contracts::models::{
     CandidateDrafter, CandidateInspectionPhase, CandidateInspectionProgress,
-    CandidateInspectionProgressSink, CandidateInspectionRequest, CandidateSource,
+    CandidateInspectionProgressSink, CandidateInspectionRequest, CandidateSource, ContextChoice,
     DrafterCandidatesRequest, DrafterCategory, DrafterLineage, DrafterReference, DrafterVerdict,
     ExploreCatalog, ExploreModel, ExploreQuant, ExploreResponse, FoundSource,
     HuggingFaceArtifactSelector, HuggingFaceRepositoryId, KnownUnsupportedReason, LocalModel,
@@ -145,7 +145,7 @@ impl Gguf {
             for dimension in shape.iter().rev() {
                 out.extend(dimension.to_le_bytes());
             }
-            out.extend((*encoding as u32).to_le_bytes());
+            out.extend(encoding.ggml_id().to_le_bytes());
             out.extend(offset.to_le_bytes());
             let bytes =
                 shape.iter().product::<u64>() / encoding.block_elements() * encoding.block_bytes();
@@ -1041,7 +1041,7 @@ fn hugging_face_package<'a>(
     })
 }
 
-fn cpu_environment() -> Arc<AssessmentEnvironment> {
+pub(in crate::assessment) fn cpu_environment() -> Arc<AssessmentEnvironment> {
     let catalog = seismic::Devices::discover(&[]).expect("device catalog");
     let structure = magnitude_engine::assessment::AssessmentStructure::discover(
         &catalog,
@@ -1288,6 +1288,7 @@ fn hugging_face_candidate(repository: &str, seed: char, target: &str) -> ModelCa
         target: vec![target.to_owned()],
         projector: None,
         drafter: None,
+        context: ContextChoice::Auto,
     }
 }
 
@@ -1383,10 +1384,9 @@ async fn inspection_groups_versions_and_preserves_presentation_and_engine_verdic
         matches!(drafter("llama-Q4_K_M.gguf"), DrafterVerdict::Bound { .. }),
         "the recommended version is composed with its preselected drafter, as it installs"
     );
-    assert_eq!(
-        drafter("llama-Q8_0.gguf"),
-        DrafterVerdict::None,
-        "another version keeps its plain verdict; its drafters come with its own drafter list"
+    assert!(
+        matches!(drafter("llama-Q8_0.gguf"), DrafterVerdict::Bound { .. }),
+        "other fitting versions sharing the recommended model's fingerprint are composed with the same preselected drafter for like-for-like speed comparison"
     );
     assert_eq!(version(&inspection, "llama-Q4_K_M.gguf").label, "Q4_K_M");
     assert_eq!(
@@ -1860,6 +1860,7 @@ fn custom_model(model_id: ModelId, size_bytes: u64) -> LocalModel {
         profile: ServingProfile {
             context_length: 8192,
         },
+        context_choice: ContextChoice::Auto,
         update_commit: None,
         state: LocalModelState::Unavailable {
             installation:
@@ -2307,6 +2308,7 @@ async fn drafters_in_a_local_model_folder_precede_the_fingerprint_matched_catalo
                 target: vec!["model.gguf".to_owned()],
                 projector: None,
                 drafter: None,
+                context: ContextChoice::Auto,
             },
             other: None,
         })
@@ -2372,6 +2374,7 @@ async fn a_local_file_without_lineage_matches_its_catalog_parent_by_fingerprint(
                 target: vec!["model.gguf".to_owned()],
                 projector: None,
                 drafter: None,
+                context: ContextChoice::Auto,
             },
             other: None,
         })
@@ -2686,6 +2689,7 @@ fn enrichment_for_a_changed_target_keeps_the_models_last_answer_until_it_is_reco
         name: None,
         architecture: Some("llama"),
         base_models: &[],
+        context_choice: ContextChoice::Auto,
     };
     let (package_a, package_b) = (package("package_a"), package("package_b"));
     assert_eq!(enrichment.enrich(&facts(&package_a)), result);
@@ -2765,6 +2769,7 @@ fn a_local_enrichment_answers_until_the_hub_reaching_one_and_never_replaces_it()
         name: None,
         architecture: Some("llama"),
         base_models: &[],
+        context_choice: ContextChoice::Auto,
     };
     let env = magnitude_service_contracts::models::AssessmentEnvironmentId("env-1".to_owned());
     assert!(enrichment.record(key.clone(), 1, env.clone(), Local, local.clone()));
@@ -2946,6 +2951,7 @@ async fn a_local_inspection_reads_each_file_at_most_once() {
                 target: vec!["model.gguf".to_owned()],
                 projector: None,
                 drafter: None,
+                context: ContextChoice::Auto,
             },
             other: None,
         })
@@ -2953,6 +2959,12 @@ async fn a_local_inspection_reads_each_file_at_most_once() {
         .expect("drafter candidates");
     assert_eq!(model_reads.reads().0, 1, "an unchanged model is not read again");
     assert_eq!(drafter_reads.reads().0, 1, "an unchanged drafter is not read again");
+}
+
+pub(crate) fn write_test_dense_llama(path: &std::path::Path) {
+    let mut gguf = llama(7, Encoding::Q8_0);
+    gguf.set("llama.context_length", Meta::U32(65_536));
+    write_complete(path, &gguf);
 }
 
 fn write_complete(path: &std::path::Path, gguf: &Gguf) {
@@ -3030,9 +3042,11 @@ async fn a_flat_llama_cpp_root_offers_only_the_models_own_repository_drafters() 
         .next_to_model(
             &env,
             &target,
+            ContextChoice::Auto,
             &plain.profile,
             None,
             &crate::assessment::inspection_progress::InspectionProgress::silent(),
+            crate::assessment::assessor::AssessmentAdmission::Interactive,
         )
         .await
         .expect("drafters next to the model");
@@ -3065,6 +3079,7 @@ async fn a_drafter_in_a_sibling_subfolder_is_not_in_this_folder() {
                 target: vec!["model.gguf".to_owned()],
                 projector: None,
                 drafter: None,
+                context: ContextChoice::Auto,
             },
             other: None,
         })
@@ -3106,6 +3121,7 @@ fn local_llama_with_base(base: &str) -> (tempfile::TempDir, ModelCandidate) {
         target: vec!["model.gguf".to_owned()],
         projector: None,
         drafter: None,
+        context: ContextChoice::Auto,
     };
     (folder, candidate)
 }
@@ -3540,6 +3556,7 @@ async fn the_shared_real_header_fixtures_get_their_manifest_verdicts_through_the
                         .collect(),
                     projector: None,
                     drafter: None,
+                    context: ContextChoice::Auto,
                 },
                 other: case
                     .draft
@@ -3648,6 +3665,7 @@ async fn a_fastmtp_file_is_a_rejected_drafter_never_a_version() {
                 target: vec![TARGET.to_owned()],
                 projector: None,
                 drafter: None,
+                context: ContextChoice::Auto,
             },
             other: None,
         })
@@ -3750,6 +3768,7 @@ async fn a_head_file_without_blocks_is_a_rejected_drafter_never_a_version() {
                 target: vec![TARGET.to_owned()],
                 projector: None,
                 drafter: None,
+                context: ContextChoice::Auto,
             },
             other: None,
         })
@@ -3800,6 +3819,7 @@ async fn a_head_file_without_blocks_is_a_rejected_drafter_never_a_version() {
                 target: vec![TARGET.to_owned()],
                 projector: None,
                 drafter: None,
+                context: ContextChoice::Auto,
             },
             other: None,
         })
@@ -3880,6 +3900,8 @@ struct LiveFixture {
     _directory: tempfile::TempDir,
     _hub: Arc<StubHub>,
     resolver: Arc<ModelDomainResolver>,
+    assessor: Arc<ModelAssessor>,
+    explore: Arc<dyn ExploreCatalog>,
     configurations: crate::configurations::ResolvedConfigurations,
     local: Arc<magnitude_service_models::ManagedLocalModels>,
     _candidates: Arc<ManagedModelCandidates>,
@@ -3988,7 +4010,7 @@ async fn live_fixture_reaching(
     let release = Arc::new(ReleaseCatalog::without_material(catalog).expect("release catalog"));
     let assessor = Arc::new(ModelAssessor::new(Arc::clone(&models), resolver.clone(), release.clone(), environment));
     let candidates = ManagedModelCandidates::new(
-        assessor,
+        Arc::clone(&assessor),
         lineage,
         super::engine_architectures(),
         services.local.clone(),
@@ -4007,6 +4029,8 @@ async fn live_fixture_reaching(
         _directory: directory,
         _hub: hub,
         resolver,
+        assessor,
+        explore: services.explore,
         configurations,
         local: services.local,
         _candidates: candidates,
@@ -4393,7 +4417,7 @@ async fn a_projector_appearing_beside_a_model_never_shows_its_drafter_as_none() 
         if fixture
             ._candidates
             .enrichment
-            .knows_key(&now.model_id, &target)
+            .knows_key(&now.model_id, &target, ContextChoice::Auto)
         {
             break;
         }
@@ -4702,6 +4726,7 @@ async fn found_variant_and_drafters(
             target: vec![name.to_owned()],
             projector: None,
             drafter: None,
+            context: ContextChoice::Auto,
         },
     )
     .await;
@@ -5043,7 +5068,16 @@ fn budget_environment(budget: u64) -> Arc<AssessmentEnvironment> {
         magnitude_engine::options::standard_service_limits(),
     )
     .expect("the CPU backend is selectable");
-    structure.status.sample.host.total = budget;
+    let host = &mut structure.status.sample.host;
+    host.total = budget;
+    host.reclaim_band = host.reclaim_band.min(budget);
+    // Keep the host sample invariant (`supply.total() <= total`) when capping
+    // `total` below the test host's physical RAM.
+    host.supply = seismic::Supply {
+        free_beyond_target: i64::try_from(budget).unwrap_or(i64::MAX),
+        clean_cache: 0,
+        cold_reclaimable: 0,
+    };
     let selected = &structure.selected;
     structure.selected = magnitude_executor::platform::selected(
         &structure.topology,
@@ -5385,7 +5419,14 @@ async fn explicit_hf_drafter_against_release_bundle_catalog_target_resolves() {
         target.material.target_shards
     );
     let checked = candidates
-        .chosen_candidate(&candidates.assessor.environment(), &target, &dflash_ref, &[])
+        .chosen_candidate(
+            &candidates.assessor.environment(),
+            &target,
+            ContextChoice::Auto,
+            &dflash_ref,
+            &[],
+            crate::assessment::assessor::AssessmentAdmission::Interactive,
+        )
         .await
         .expect("chosen_candidate must assess explicit HF drafter against ReleaseBundleHeaders");
     assert!(
@@ -5398,6 +5439,11 @@ async fn explicit_hf_drafter_against_release_bundle_catalog_target_resolves() {
         ),
         "expected Bound(DFlash), got {:?}",
         checked.verdict
+    );
+    assert_eq!(
+        checked.withheld_reason,
+        Some(magnitude_service_contracts::models::DrafterWithheldReason::DoesNotFit),
+        "explicit HF drafter that exceeds budget must report DoesNotFit"
     );
 
     // 2. `enrich_model` on `Reach::Local` reuses the already-assessed non-automatic DFlash
@@ -5421,6 +5467,79 @@ async fn explicit_hf_drafter_against_release_bundle_catalog_target_resolves() {
         "expected Bound(DFlash), got {:?}",
         chosen.verdict
     );
+}
+
+/// Callout 2 regression: an explicit `DrafterReference::Local` evaluated via `other_drafter`
+/// must flow through the single-owner drafter fit verdict, reporting
+/// `withheld_reason == Some(DrafterWithheldReason::DoesNotFit)` when it does not fit and
+/// `None` when it fits.
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_local_drafter_reports_does_not_fit_when_tight_and_none_when_roomy() {
+    use super::Reach;
+    let requirements = Requirements::of(QWEN_FILE).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let local_draft = dir.path().join(QWEN_DRAFT_FILE);
+    write_fixture_sparse(&local_draft, QWEN_DRAFT_FILE);
+    let local_ref = DrafterReference::Local {
+        path: local_draft.clone(),
+    };
+
+    for (label, budget, expected_withheld) in [
+        (
+            "tight (does not fit)",
+            (requirements.heads + requirements.dflash) / 2,
+            Some(magnitude_service_contracts::models::DrafterWithheldReason::DoesNotFit),
+        ),
+        (
+            "roomy (fits)",
+            requirements.dflash.saturating_add(1 << 30),
+            None,
+        ),
+    ] {
+        let fixture = fixture_from(
+            Vec::new(),
+            LocalModelsConfiguration::default(),
+            false,
+            BTreeMap::new(),
+            true,
+            requirements.with_budget(budget),
+        )
+        .await;
+        let target = fixture
+            .candidates
+            .model_target(&qwen_catalog_id(), Reach::Local)
+            .await
+            .expect("catalog target");
+        let checked = fixture
+            .candidates
+            .chosen_candidate(
+                &fixture.candidates.assessor.environment(),
+                &target,
+                ContextChoice::Auto,
+                &local_ref,
+                &[],
+                crate::assessment::assessor::AssessmentAdmission::Interactive,
+            )
+            .await
+            .expect("chosen_candidate must assess explicit local drafter");
+        assert_eq!(checked.reference, local_ref, "{label}");
+        assert!(!checked.automatic, "{label}: explicit Other drafter is never automatic");
+        assert!(
+            matches!(
+                checked.verdict,
+                DrafterVerdict::Bound {
+                    method: SpeculativeMethod::DFlash,
+                    ..
+                }
+            ),
+            "{label}: expected Bound(DFlash), got {:?}",
+            checked.verdict
+        );
+        assert_eq!(
+            checked.withheld_reason, expected_withheld,
+            "{label}: DrafterReference::Local withheld_reason mismatch"
+        );
+    }
 }
 
 /// When a catalog/curated DFlash drafter doesn't fit on this computer (`automatic == false`) but
@@ -5771,6 +5890,7 @@ impl magnitude_service_models::RecommendedVersions for NoCatalogFingerprints {
         &self,
         _: String,
         _: String,
+        _: bool,
     ) -> BoxFuture<'_, magnitude_service_models::SearchRecommendation> {
         Box::pin(async { magnitude_service_models::SearchRecommendation::Unknown })
     }
@@ -5859,6 +5979,7 @@ async fn a_check_refuses_a_repository_whose_header_the_engine_refuses() {
                 commit: result.commit,
                 architecture: result.architecture,
                 restricted: result.gated || result.private,
+                background: false,
             },
         )
         .await
@@ -5885,6 +6006,147 @@ async fn a_check_refuses_a_repository_whose_header_the_engine_refuses() {
         )]
     );
     assert_eq!(unsupported("someone/Q2-GGUF"), []);
+}
+
+/// A split GGUF whose first shard carries metadata after the token list (so search reads the
+/// first shard's full header via the remote header reader) or fits within the initial prefix
+/// never refuses the repository as unreadable for tensors that live in sibling shards.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_does_not_refuse_a_split_gguf_for_tensors_in_sibling_shards() {
+    let split_pair = |mut full: Gguf, pad_prefix: bool| -> (Gguf, Gguf) {
+        if pad_prefix {
+            let block_count = full
+                .metadata
+                .iter()
+                .position(|(key, _)| key == "llama.block_count")
+                .expect("a block count");
+            let block_count = full.metadata.remove(block_count);
+            // Push the token list past SHAPE_PREFIX_BYTES so the 64 KiB prefix never reaches
+            // `llama.block_count`, forcing the remote full-header read on shard 1.
+            let pad = "x".repeat(magnitude_service_models::SHAPE_PREFIX_BYTES);
+            full.set("general.description", Meta::Str(pad));
+            full.metadata.push(block_count);
+        }
+        let total = full.tensors.len() as u32;
+        let last = full.tensors.pop().expect("at least one tensor for shard 2");
+        let mut shard1 = full;
+        shard1.set("split.no", Meta::U32(0));
+        shard1.set("split.count", Meta::U32(2));
+        shard1.set("split.tensors.count", Meta::U32(total));
+        let mut shard2 = Gguf::default();
+        shard2.set("split.no", Meta::U32(1));
+        shard2.set("split.count", Meta::U32(2));
+        shard2.set("split.tensors.count", Meta::U32(total));
+        shard2.tensors.push(last);
+        (shard1, shard2)
+    };
+
+    let (post_tok_1, post_tok_2) = split_pair(llama(7, Encoding::Q8_0), true);
+    let (compact_1, compact_2) = split_pair(llama(7, Encoding::Q8_0), false);
+    let mut bad_tok = llama(7, Encoding::Q8_0);
+    for (key, value) in &mut bad_tok.metadata {
+        if key == "tokenizer.ggml.model" {
+            *value = Meta::Str("llama".into());
+        }
+    }
+    let (bad_tok_1, bad_tok_2) = split_pair(bad_tok, true);
+
+    let mut stub = hub();
+    let mut search = Vec::new();
+    for (id, seed, shard1, shard2) in [
+        ("oracomputing/Split-PostTok-GGUF", 'a', &post_tok_1, &post_tok_2),
+        ("someone/Split-Compact-GGUF", 'b', &compact_1, &compact_2),
+        ("someone/Split-BadTok-GGUF", 'c', &bad_tok_1, &bad_tok_2),
+    ] {
+        stub.repositories.insert(
+            id.to_owned(),
+            repository(
+                seed,
+                vec![
+                    StubFile::new("model-Q8_0-00001-of-00002.gguf", shard1),
+                    StubFile::new("model-Q8_0-00002-of-00002.gguf", shard2),
+                ],
+                &[],
+            ),
+        );
+        search.push(serde_json::json!({
+            "id": id,
+            "sha": commit(seed),
+            "downloads": 10,
+            "tags": ["gguf"],
+            "gguf": { "architecture": "llama" },
+        }));
+    }
+    stub.search = search;
+    let (endpoint, _hub) = stub.serve();
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let mut config = InventoryConfig::with_roots(
+        directory.path().join("models"),
+        directory.path().join("cache"),
+    )
+    .expect("inventory config");
+    config.hub_endpoint = Some(endpoint);
+    config.architectures = super::engine_architectures();
+    let models = Arc::new(
+        ManagedModelStore::open(
+            config,
+            std::sync::Arc::new(|_| Ok::<u64, std::convert::Infallible>(u64::MAX)),
+        )
+        .await
+        .expect("model store"),
+    );
+    let (catalog, _) = llama_test_catalog(&models).await;
+    let discovery = magnitude_service_models::HuggingFaceDiscovery::new(
+        Arc::clone(&models),
+        super::engine_architectures(),
+        Arc::new(crate::assessment::assessor::EngineHeaderVerdicts),
+        CatalogLineage::new(Arc::clone(&models), catalog),
+        Arc::new(NoCatalogFingerprints),
+        Arc::new(NoCatalogFingerprints),
+    );
+    let results = magnitude_service_contracts::HuggingFaceModelCatalog::search(
+        &discovery,
+        magnitude_service_contracts::HuggingFaceModelSearchRequest {
+            query: "llama".to_owned(),
+            limit: 10,
+            cursor: None,
+        },
+    )
+    .await
+    .expect("search");
+    let mut checks = std::collections::BTreeMap::new();
+    for result in results.results {
+        let check = magnitude_service_contracts::HuggingFaceModelCatalog::check(
+            &discovery,
+            magnitude_service_contracts::HuggingFaceRepositoryCheckRequest {
+                repository: result.repository.clone(),
+                commit: result.commit,
+                architecture: result.architecture,
+                restricted: result.gated || result.private,
+                background: false,
+            },
+        )
+        .await
+        .expect("check");
+        checks.insert(result.repository, check);
+    }
+    let unsupported = |id: &str| match checks.get(id).unwrap_or_else(|| panic!("{id} is a result")) {
+        magnitude_service_contracts::HuggingFaceRepositoryCheck::Model { unsupported, .. } => {
+            unsupported.clone()
+        }
+        magnitude_service_contracts::HuggingFaceRepositoryCheck::NotAModel => {
+            panic!("{id} is a model")
+        }
+    };
+    assert_eq!(unsupported("oracomputing/Split-PostTok-GGUF"), []);
+    assert_eq!(unsupported("someone/Split-Compact-GGUF"), []);
+    assert_eq!(
+        unsupported("someone/Split-BadTok-GGUF"),
+        [UnsupportedReason::Known(KnownUnsupportedReason::Tokenizer {
+            model: "llama".to_owned(),
+            pre: Some("llama-bpe".to_owned()),
+        })]
+    );
 }
 
 // Declared Hub lineage -------------------------------------------------------------------------
@@ -6000,6 +6262,7 @@ async fn a_found_lm_studio_model_whose_repository_names_the_catalog_targets_pare
 /// used only the lineage its header declares, and the Hub's answer had not replaced it. Its
 /// repository's lineage and the catalog's upstream, once read, are on this computer, so with the
 /// Hub unreachable that answer already chooses the catalog drafter.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_models_repository_lineage_already_read_chooses_the_catalog_drafter_while_the_hub_is_unreachable()
  {
@@ -6056,6 +6319,7 @@ async fn a_models_repository_lineage_already_read_chooses_the_catalog_drafter_wh
 /// from what is on this computer, never the catalog drafter that isn't here: with the Hub out of
 /// reach, the repository's drafters already downloaded are listed by their Hub reference, so the
 /// model serves with the drafter it was downloaded with and none is shown missing.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_added_models_drafter_downloaded_from_its_repository_serves_while_the_hub_is_unreachable()
  {
@@ -6410,36 +6674,56 @@ fn an_explore_drafter_fit_is_news_once_known_or_unreachable() {
     use magnitude_service_contracts::models::{AssessmentEnvironmentId, DrafterWithheldReason};
     use magnitude_service_models::CustomModelEnrichment;
     let knows = |enrichment: &super::CandidateEnrichment, model: &ModelId| {
-        CustomModelEnrichment::knows_explore_drafter_fit(enrichment, model)
+        CustomModelEnrichment::knows_explore_drafter_fit(enrichment, model, ContextChoice::Auto)
     };
     let enrichment = super::CandidateEnrichment::default();
     let model = qwen_catalog_id();
     let env_pending = AssessmentEnvironmentId("env-pending".to_owned());
     let env_measured = AssessmentEnvironmentId("env-measured".to_owned());
     assert!(!knows(&enrichment, &model));
-    assert!(enrichment.record_explore_drafter_withheld(model.clone(), env_pending.clone(), None));
+    assert!(enrichment.record_explore_drafter_withheld(
+        model.clone(),
+        env_pending.clone(),
+        ContextChoice::Auto,
+        None,
+    ));
     assert!(knows(&enrichment, &model));
-    assert!(enrichment.has_explore_drafter_fit(&model, &env_pending));
-    assert!(!enrichment.has_explore_drafter_fit(&model, &env_measured));
+    assert!(enrichment.has_explore_drafter_fit(&model, &env_pending, ContextChoice::Auto));
+    assert!(!enrichment.has_explore_drafter_fit(&model, &env_measured, ContextChoice::Auto));
     assert!(!enrichment.record_explore_drafter_withheld(
         model.clone(),
         env_pending.clone(),
+        ContextChoice::Auto,
         None
     ));
     assert!(enrichment.record_explore_drafter_withheld(
         model.clone(),
         env_measured.clone(),
-        Some(DrafterWithheldReason::NotFasterOnThisMachine)
+        ContextChoice::Auto,
+        Some(DrafterWithheldReason::DoesNotFit)
     ));
-    assert!(enrichment.has_explore_drafter_fit(&model, &env_measured));
+    assert!(enrichment.has_explore_drafter_fit(&model, &env_measured, ContextChoice::Auto));
     assert!(CustomModelEnrichment::explore_drafter_withheld(
         &enrichment,
-        &model
+        &model,
+        ContextChoice::Auto,
     ));
     assert_eq!(
-        CustomModelEnrichment::explore_drafter_withheld_reason(&enrichment, &model),
-        Some(DrafterWithheldReason::NotFasterOnThisMachine)
+        CustomModelEnrichment::explore_drafter_withheld_reason(
+            &enrichment,
+            &model,
+            ContextChoice::Auto,
+        ),
+        Some(DrafterWithheldReason::DoesNotFit)
     );
+    // Changing context choice invalidates the cached Explore fit until recomputed for that choice.
+    let fixed = ContextChoice::Fixed { tokens: 65_536 };
+    assert!(!CustomModelEnrichment::knows_explore_drafter_fit(
+        &enrichment,
+        &model,
+        fixed,
+    ));
+    assert!(!enrichment.has_explore_drafter_fit(&model, &env_measured, fixed));
 
     let unreachable = super::CandidateEnrichment::default();
     let other = qwen_catalog_id();
@@ -6449,18 +6733,16 @@ fn an_explore_drafter_fit_is_news_once_known_or_unreachable() {
     assert!(knows(&unreachable, &other));
 }
 
-/// Startup `Pending` -> `assessor.adopt(Measured)` re-evaluates Explore drafter admission and
-/// flips the withholding decision automatically when measured speeds show the drafter does not
-/// speed up decoding on this machine (and admits it again if a faster measured environment is
-/// adopted).
+/// Startup `Pending` -> `assessor.adopt(Measured)` never withholds a fitting automatic drafter
+/// based on pre-load decode-speed estimates, even when the measured environment looks compute-bound
+/// under generic priors — runtime adaptive draft control decides whether drafting pays off.
 #[tokio::test(flavor = "multi_thread")]
-async fn explore_drafter_admission_re_evaluates_on_environment_adoption() {
+async fn explore_drafter_admission_keeps_fitting_drafter_after_environment_adoption() {
     use magnitude_engine::assessment::{AssessmentSetup, Measurements};
     use magnitude_executor::assessment::{
         ChainCost, ExecutorCosts, HISTORY_LAYOUTS, HistoryCosts, MatrixCosts, MeasuredCost,
         Placement, Placements, Priced, RouteCosts, WeightRate,
     };
-    use magnitude_service_contracts::models::DrafterWithheldReason;
     use magnitude_service_models::ModelDomainResolver;
 
     let make_costs = |weight_bps: f64, flops: f64| -> ExecutorCosts {
@@ -6570,13 +6852,11 @@ async fn explore_drafter_admission_re_evaluates_on_environment_adoption() {
     assert_eq!(resolver.explore_drafter_withheld_reason(&model_id), None);
     assert!(!resolver.explore_drafter_withheld(&model_id));
 
-    // 2. Adopt a Measured environment whose compute throughput is heavily compute-bound (low
-    //    matrix FLOPs, high memory bandwidth), so batched speculative verification + drafting is
-    //    slower than plain decode. `run_explore_drafter_fits` must wake up and flip withholding
-    //    automatically to `NotFasterOnThisMachine`.
+    // 2. Adopt a compute-bound Measured environment: DFlash still fits, so pre-load admission
+    //    keeps it automatic instead of withholding it on pre-load speed priors.
     let structure = Arc::clone(&fixture.assessor.environment().setup.structure);
     let slow_setup = AssessmentSetup {
-        structure: Arc::clone(&structure),
+        structure,
         measurements: Measurements::Measured {
             costs: Arc::new(make_costs(300e9, 1e9)),
             records: Arc::new(make_record(1)),
@@ -6589,28 +6869,6 @@ async fn explore_drafter_admission_re_evaluates_on_environment_adoption() {
         "adopting measured environment must advance environment ID"
     );
 
-    {
-        let resolver = Arc::clone(&resolver);
-        let model_id = model_id.clone();
-        wait_until(Box::new(move || {
-            resolver.explore_drafter_withheld_reason(&model_id)
-                == Some(DrafterWithheldReason::NotFasterOnThisMachine)
-        }))
-        .await;
-    }
-    assert!(resolver.explore_drafter_withheld(&model_id));
-    assert!(matches!(
-        resolver
-            .assessment_configuration(&magnitude_service_contracts::models::ModelAssessmentSubject {
-                model_id: model_id.clone(),
-            })
-            .expect("assessment configuration")
-            .bundle,
-        ServableModelBundle::Standalone { .. }
-    ));
-
-    // Drafter listing also reflects the speed-based withholding while keeping the candidate bound
-    // so manual override remains available.
     let listed = fixture
         .candidates
         .drafters(DrafterCandidatesRequest::Model {
@@ -6625,33 +6883,18 @@ async fn explore_drafter_admission_re_evaluates_on_environment_adoption() {
         .find(|candidate| candidate.category == DrafterCategory::CuratedDrafter)
         .expect("curated DFlash candidate listed");
     assert!(is_bound(&curated.verdict));
-    assert!(!curated.automatic);
-    assert_eq!(
-        curated.withheld_reason,
-        Some(DrafterWithheldReason::NotFasterOnThisMachine)
-    );
-
-    // 3. Adopt a fast memory-bound Measured environment: DFlash delivers a clear speedup and is
-    //    automatically re-admitted!
-    let fast_setup = AssessmentSetup {
-        structure,
-        measurements: Measurements::Measured {
-            costs: Arc::new(make_costs(300e9, 20e12)),
-            records: Arc::new(make_record(2)),
-            pending: false,
-            streamed: Priced::Unavailable("resident test".to_owned()),
-        },
-    };
-    assert!(fixture.assessor.adopt(fast_setup).is_some());
-    {
-        let resolver = Arc::clone(&resolver);
-        let model_id = model_id.clone();
-        wait_until(Box::new(move || {
-            resolver.explore_drafter_withheld_reason(&model_id).is_none()
-        }))
-        .await;
-    }
+    assert!(curated.automatic);
+    assert_eq!(curated.withheld_reason, None);
     assert!(!resolver.explore_drafter_withheld(&model_id));
+    assert!(matches!(
+        resolver
+            .assessment_configuration(&magnitude_service_contracts::models::ModelAssessmentSubject {
+                model_id: model_id.clone(),
+            })
+            .expect("assessment configuration")
+            .bundle,
+        ServableModelBundle::SpeculativeDecoding { .. }
+    ));
     fixture.candidates.shutdown();
 }
 
@@ -6739,10 +6982,16 @@ async fn a_damaged_skeleton_payload_is_assessed_from_the_header_s_file() {
     let (_directory, store, path, digest, whole) = damaged_cached_header().await;
     let known = BTreeMap::from([(path.clone(), digest.clone())]);
     let served = std::sync::atomic::AtomicUsize::new(0);
-    let assessed = super::StoredHeaders::read(&store, known, None, |headers| {
-        served.fetch_add(1, Ordering::Relaxed);
-        header_answer(&headers.header(&path).unwrap().directory)
-    });
+    let assessed = super::StoredHeaders::read(
+        &store,
+        known,
+        BTreeMap::new(),
+        Vec::new(),
+        |headers| {
+            served.fetch_add(1, Ordering::Relaxed);
+            header_answer(&headers.header(&path).unwrap().directory)
+        },
+    );
     assert_eq!(assessed, whole);
     assert_eq!(
         served.load(Ordering::Relaxed),
@@ -6776,14 +7025,20 @@ async fn a_lost_skeleton_is_not_served_again_when_its_discard_fails() {
         .collect::<Vec<_>>();
     let known = BTreeMap::from([(path.clone(), digest)]);
     let passes = std::sync::atomic::AtomicUsize::new(0);
-    let assessed = super::StoredHeaders::read(&store, known, None, |headers| {
-        let pass = passes.fetch_add(1, Ordering::Relaxed) + 1;
-        assert!(pass <= 2, "a skeleton found lost is served again");
-        for (file, bytes) in &cache {
-            std::fs::write(file, bytes).unwrap();
-        }
-        header_answer(&headers.header(&path).unwrap().directory)
-    });
+    let assessed = super::StoredHeaders::read(
+        &store,
+        known,
+        BTreeMap::new(),
+        Vec::new(),
+        |headers| {
+            let pass = passes.fetch_add(1, Ordering::Relaxed) + 1;
+            assert!(pass <= 2, "a skeleton found lost is served again");
+            for (file, bytes) in &cache {
+                std::fs::write(file, bytes).unwrap();
+            }
+            header_answer(&headers.header(&path).unwrap().directory)
+        },
+    );
     assert_eq!(assessed, whole);
     assert_eq!(passes.load(Ordering::Relaxed), 2);
 }
@@ -6803,6 +7058,599 @@ fn walk_files(root: &std::path::Path) -> Vec<PathBuf> {
             }
         })
         .collect()
+}
+
+/// Regression test (BUG-054): when `target + auto_drafter` fits at 32K (`Auto`) and only `target`
+/// plain fits at 64K (`Fits · Without DFlash`), `context_candidates`, local model projection,
+/// `ManagedModelAssessments`, drafter candidates, and live load resolution MUST all agree via the
+/// single-owner admission rule:
+/// - Setting explicit context `64K` with `drafter = Auto` sheds the drafter cleanly so assessment
+///   reports `Fits` at `64K` (`DrafterVerdict::None`) and load resolution omits the drafter.
+/// - Resetting context back to `Auto` restores the drafter (`SpeculativeDecoding` at `32K`).
+/// - Explicitly pinning the drafter (`DrafterChoice::Reference`) honestly refuses `64K` across
+///   BOTH `context_candidates` (`fits: false`, no `Withholds`) AND assessment (`DoesNotFit`).
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_context_sheds_auto_drafter_consistently_across_candidates_assessment_and_load() {
+    Box::pin(explicit_context_sheds_auto_drafter_consistently_body()).await;
+}
+
+async fn probe_explicit_context_budget(
+    base_root: magnitude_service_contracts::models::ModelRoot,
+    target_path: &std::path::Path,
+    draft_path: &std::path::Path,
+) -> (ModelId, u32, u64) {
+    let probe_config = LocalModelsConfiguration {
+        roots: vec![base_root],
+        ..LocalModelsConfiguration::default()
+    };
+    let probe = Box::pin(live_fixture_from(
+        probe_config,
+        false,
+        budget_environment(64 * 1024 * 1024 * 1024),
+    ))
+    .await;
+    let probe_listed = probe.local.list_local().await.expect("probe list");
+    let model_id = probe_listed
+        .models
+        .iter()
+        .find(|m| m.files.first().is_some_and(|f| f.path == target_path))
+        .expect("target model discovered")
+        .model_id
+        .clone();
+    let target_mat = Box::pin(probe._candidates.model_target(&model_id, super::Reach::Local))
+        .await
+        .expect("target material")
+        .material;
+    let draft_mat = probe
+        ._candidates
+        .local_drafter(draft_path.to_path_buf())
+        .expect("draft material");
+    let plain_64k_bytes = match probe
+        ._candidates
+        .assess_with_context(
+            &target_mat,
+            None,
+            magnitude_engine::options::ModelMethod::Plain,
+            ContextChoice::Fixed { tokens: 65_536 },
+        )
+        .await
+        .expect("plain 64k")
+        .profile
+    {
+        ModelAssessment::Fits { memory, .. } => memory[0].required_bytes,
+        other => panic!("plain 64K should fit in 64 GB probe: {other:?}"),
+    };
+    let drafted_32k_bytes = match probe
+        ._candidates
+        .assess_with_context(
+            &target_mat,
+            Some(&draft_mat),
+            magnitude_engine::options::ModelMethod::Auto,
+            ContextChoice::Fixed { tokens: 32_768 },
+        )
+        .await
+        .expect("drafted 32k")
+        .profile
+    {
+        ModelAssessment::Fits { memory, .. } => memory[0].required_bytes,
+        other => panic!("drafted 32K should fit in 64 GB probe: {other:?}"),
+    };
+    let drafted_48k_bytes = match probe
+        ._candidates
+        .assess_with_context(
+            &target_mat,
+            Some(&draft_mat),
+            magnitude_engine::options::ModelMethod::Auto,
+            ContextChoice::Fixed { tokens: 49_152 },
+        )
+        .await
+        .expect("drafted 48k")
+        .profile
+    {
+        ModelAssessment::Fits { memory, .. } => memory[0].required_bytes,
+        other => panic!("drafted 48K should fit in 64 GB probe: {other:?}"),
+    };
+    let drafted_64k_bytes = match probe
+        ._candidates
+        .assess_with_context(
+            &target_mat,
+            Some(&draft_mat),
+            magnitude_engine::options::ModelMethod::Auto,
+            ContextChoice::Fixed { tokens: 65_536 },
+        )
+        .await
+        .expect("drafted 64k")
+        .profile
+    {
+        ModelAssessment::Fits { memory, .. } => memory[0].required_bytes,
+        other => panic!("drafted 64K should fit in 64 GB probe: {other:?}"),
+    };
+    probe._candidates.shutdown();
+
+    let (expected_auto_rung, lower, upper) = if drafted_32k_bytes.max(plain_64k_bytes) < drafted_48k_bytes {
+        (32_768_u32, drafted_32k_bytes.max(plain_64k_bytes), drafted_48k_bytes)
+    } else {
+        (49_152_u32, drafted_48k_bytes.max(plain_64k_bytes), drafted_64k_bytes)
+    };
+    assert!(
+        lower < upper,
+        "expected lower={lower} < upper={upper} (32K={drafted_32k_bytes}, 48K={drafted_48k_bytes}, 64K={drafted_64k_bytes}, plain64K={plain_64k_bytes})"
+    );
+    (model_id, expected_auto_rung, lower + (upper - lower) / 2)
+}
+
+async fn explicit_context_sheds_auto_drafter_consistently_body() {
+    use magnitude_service_contracts::models::{
+        ContextAttachment, ContextCandidatesRequest, ContextDrafterEffect, DrafterAttachment,
+        DrafterChoice, DrafterWithheldReason, ModelAssessmentDomainSnapshot,
+        ModelAssessmentEntryState, ModelAssessments as _, ModelRoot, ModelRootKind,
+    };
+
+    let folder = tempfile::tempdir().expect("model folder");
+    let mut target_gguf = llama(7, Encoding::Q8_0);
+    target_gguf.set("llama.context_length", Meta::U32(65_536));
+    let (target_bytes, target_len) = target_gguf.bytes();
+    let target_path = folder.path().join("llama-64k-Q8_0.gguf");
+    write_complete_bytes(&target_path, &target_bytes, target_len);
+
+    let (draft_bytes, draft_len) = dflash(HIDDEN).bytes();
+    let draft_path = folder.path().join("llama-dflash.gguf");
+    write_complete_bytes(&draft_path, &draft_bytes, draft_len);
+
+    let base_root = ModelRoot {
+        kind: ModelRootKind::Folder,
+        path: folder.path().to_path_buf(),
+        enabled: true,
+    };
+    let (model_id, expected_auto_rung, budget) =
+        Box::pin(probe_explicit_context_budget(base_root.clone(), &target_path, &draft_path)).await;
+
+    let initial_config = LocalModelsConfiguration {
+        roots: vec![base_root.clone()],
+        ..LocalModelsConfiguration::default()
+    };
+    let fixture = Box::pin(live_fixture_from(
+        initial_config.clone(),
+        false,
+        budget_environment(budget),
+    ))
+    .await;
+    let (_measurement_tx, measurement_rx) = tokio::sync::watch::channel(
+        crate::assessment::measurement::MeasurementStatus::stored(
+            fixture.assessor.environment().setup.clone(),
+        ),
+    );
+    let assessments = crate::assessment::ManagedModelAssessments::start(
+        Arc::clone(&fixture.assessor),
+        Arc::clone(&fixture.explore),
+        fixture.local.clone(),
+        measurement_rx,
+        crate::assessment::HostDevice::new(&crate::device_lock::DeviceLock::default(), false),
+    );
+
+    let wait_assessed = |expected_choice: ContextChoice| {
+        let assessments = Arc::clone(&assessments);
+        let model_id = model_id.clone();
+        async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let snapshot = assessments.snapshot().await.expect("snapshot");
+                if let ModelAssessmentDomainSnapshot::Available { entries, .. } = &snapshot.models
+                    && let Some(entry) = entries.iter().find(|e| e.subject.model_id() == &model_id)
+                    && let ModelAssessmentEntryState::Assessed {
+                        context_choice,
+                        drafter_withheld,
+                        drafter_withheld_reason,
+                        profiles,
+                        ..
+                    } = &entry.state
+                    && *context_choice == expected_choice
+                    && !profiles.is_empty()
+                {
+                    return (
+                        *drafter_withheld,
+                        *drafter_withheld_reason,
+                        profiles[0].clone(),
+                    );
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for assessment at {expected_choice:?}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    };
+
+    // 1. At Auto + Auto: `expected_auto_rung` fits with DFlash (`Auto`), 64K fits without DFlash (`Withholds`).
+    let contexts = fixture
+        ._candidates
+        .contexts(ContextCandidatesRequest::Model {
+            model_id: model_id.clone(),
+        })
+        .await
+        .expect("context candidates");
+    assert_eq!(
+        contexts.auto_rung,
+        Some(expected_auto_rung),
+        "Auto chooses {expected_auto_rung} with DFlash: {contexts:#?}"
+    );
+    let rung_auto = contexts
+        .rungs
+        .iter()
+        .find(|r| r.tokens == expected_auto_rung)
+        .expect("auto rung");
+    assert!(rung_auto.fits);
+    assert_eq!(rung_auto.drafter_effect, None);
+    let rung_64k = contexts.rungs.iter().find(|r| r.tokens == 65_536).expect("64K rung");
+    assert!(rung_64k.fits, "64K rung fits without DFlash: {rung_64k:#?}");
+    assert_eq!(
+        rung_64k.drafter_effect,
+        Some(ContextDrafterEffect::Withholds {
+            method: SpeculativeMethod::DFlash,
+        })
+    );
+
+    let (withheld_auto, _, assessment_auto) = wait_assessed(ContextChoice::Auto).await;
+    assert!(!withheld_auto);
+    assert!(
+        matches!(
+            assessment_auto,
+            ModelAssessment::Fits {
+                served: ServingProfile {
+                    context_length
+                },
+                drafter: DrafterVerdict::Bound {
+                    method: SpeculativeMethod::DFlash,
+                    ..
+                },
+                ..
+            } if context_length == expected_auto_rung
+        ),
+        "Auto assessment fits at {expected_auto_rung} with bound DFlash: {assessment_auto:#?}"
+    );
+    let (_, draft_at_auto) = fixture.load_files(&model_id).await;
+    assert_eq!(draft_at_auto.as_deref(), Some(draft_path.as_path()));
+
+    // 2. User sets explicit context 64K with drafter = Auto:
+    //    Auto drafter MUST be shed consistently across projection, assessment, drafters, and load!
+    let fixed_64k = ContextChoice::Fixed { tokens: 65_536 };
+    let mut cfg_64k = initial_config.clone();
+    cfg_64k.contexts.push(ContextAttachment {
+        model_id: model_id.clone(),
+        context: fixed_64k,
+    });
+    fixture.local.configure(cfg_64k).await.expect("configure 64K");
+    fixture
+        ._candidates
+        .refresh_context_drafter_fit(&model_id)
+        .await
+        .expect("refresh context drafter fit");
+
+    let serving_64k = fixture
+        .resolver
+        .serving_configuration(&model_id)
+        .expect("serving config at 64K");
+    assert!(
+        matches!(serving_64k.bundle, ServableModelBundle::Standalone { .. }),
+        "serving bundle at explicit 64K must shed Auto DFlash: {serving_64k:#?}"
+    );
+    let listed_64k = fixture.local.list_local().await.expect("list at 64K");
+    let row_64k = listed_64k
+        .models
+        .iter()
+        .find(|m| m.model_id == model_id)
+        .expect("row at 64K");
+    assert_eq!(row_64k.drafter, None);
+    assert!(row_64k.drafter_withheld);
+    assert_eq!(
+        row_64k.drafter_withheld_reason,
+        Some(DrafterWithheldReason::DoesNotFit)
+    );
+
+    let (withheld_64k, withheld_reason_64k, assessment_64k) = wait_assessed(fixed_64k).await;
+    assert!(withheld_64k);
+    assert_eq!(withheld_reason_64k, Some(DrafterWithheldReason::DoesNotFit));
+    assert!(
+        matches!(
+            assessment_64k,
+            ModelAssessment::Fits {
+                served: ServingProfile {
+                    context_length: 65_536
+                },
+                drafter: DrafterVerdict::None,
+                ..
+            }
+        ),
+        "explicit 64K assessment must report Fits without drafter (no HTTP 422 DoesNotFit): {assessment_64k:#?}"
+    );
+    let (_, draft_at_64k) = fixture.load_files(&model_id).await;
+    assert_eq!(
+        draft_at_64k, None,
+        "live load resolution at explicit 64K must omit the shed Auto drafter"
+    );
+    let drafters_64k = fixture
+        ._candidates
+        .drafters(DrafterCandidatesRequest::Model {
+            model_id: model_id.clone(),
+            other: None,
+        })
+        .await
+        .expect("drafters at 64K");
+    let dflash_64k = drafters_64k
+        .candidates
+        .iter()
+        .find(|c| c.reference == DrafterReference::Local { path: draft_path.clone() })
+        .expect("DFlash listed at 64K");
+    assert!(is_bound(&dflash_64k.verdict));
+    assert!(!dflash_64k.automatic);
+    assert_eq!(
+        dflash_64k.withheld_reason,
+        Some(DrafterWithheldReason::DoesNotFit)
+    );
+
+    // 3. Resetting context back to Auto cleanly restores the Auto drafter!
+    fixture
+        .local
+        .configure(initial_config.clone())
+        .await
+        .expect("reset context to Auto");
+    fixture
+        ._candidates
+        .refresh_context_drafter_fit(&model_id)
+        .await
+        .expect("refresh back to Auto");
+    let serving_restored = fixture
+        .resolver
+        .serving_configuration(&model_id)
+        .expect("serving config restored");
+    assert!(
+        matches!(
+            serving_restored.bundle,
+            ServableModelBundle::SpeculativeDecoding {
+                method: SpeculativeMethod::DFlash,
+                ..
+            }
+        ),
+        "resetting context to Auto must restore Auto DFlash: {serving_restored:#?}"
+    );
+    let (withheld_restored, _, assessment_restored) = wait_assessed(ContextChoice::Auto).await;
+    assert!(!withheld_restored);
+    assert!(matches!(
+        assessment_restored,
+        ModelAssessment::Fits {
+            served: ServingProfile {
+                context_length
+            },
+            drafter: DrafterVerdict::Bound {
+                method: SpeculativeMethod::DFlash,
+                ..
+            },
+            ..
+        } if context_length == expected_auto_rung
+    ));
+    let (_, draft_restored) = fixture.load_files(&model_id).await;
+    assert_eq!(draft_restored.as_deref(), Some(draft_path.as_path()));
+
+    // 4. Explicitly pinned drafter (`DrafterChoice::Reference`) still refuses 64K honestly across
+    //    BOTH `context_candidates` AND assessment!
+    let mut cfg_pinned_64k = initial_config;
+    cfg_pinned_64k.drafters.push(DrafterAttachment {
+        model_id: model_id.clone(),
+        drafter: DrafterChoice::Reference {
+            reference: DrafterReference::Local {
+                path: draft_path.clone(),
+            },
+        },
+    });
+    cfg_pinned_64k.contexts.push(ContextAttachment {
+        model_id: model_id.clone(),
+        context: fixed_64k,
+    });
+    fixture
+        .local
+        .configure(cfg_pinned_64k)
+        .await
+        .expect("configure pinned drafter + 64K");
+    fixture
+        ._candidates
+        .refresh_context_drafter_fit(&model_id)
+        .await
+        .expect("refresh pinned");
+
+    let pinned_contexts = fixture
+        ._candidates
+        .contexts(ContextCandidatesRequest::Model {
+            model_id: model_id.clone(),
+        })
+        .await
+        .expect("pinned context candidates");
+    let pinned_64k_rung = pinned_contexts
+        .rungs
+        .iter()
+        .find(|r| r.tokens == 65_536)
+        .expect("pinned 64K rung");
+    assert!(
+        !pinned_64k_rung.fits,
+        "pinned drafter must honestly refuse 64K in context_candidates: {pinned_64k_rung:#?}"
+    );
+    assert_eq!(pinned_64k_rung.drafter_effect, None);
+
+    let (withheld_pinned, _, assessment_pinned) = wait_assessed(fixed_64k).await;
+    assert!(!withheld_pinned);
+    assert!(
+        matches!(
+            assessment_pinned,
+            ModelAssessment::DoesNotFit {
+                drafter: DrafterVerdict::Bound {
+                    method: SpeculativeMethod::DFlash,
+                    ..
+                },
+                ..
+            }
+        ),
+        "pinned drafter at 64K must report DoesNotFit: {assessment_pinned:#?}"
+    );
+
+    assessments.shutdown();
+    fixture._candidates.shutdown();
+}
+
+/// Regression test (BUG-054): an uninstalled Explore model's drafter withholding also updates
+/// whenever its configured context choice transitions between `Auto` (fits with DFlash) and an
+/// explicit `Fixed` rung (fits only plain), and back to `Auto`.
+#[tokio::test(flavor = "multi_thread")]
+async fn explore_model_drafter_withholding_updates_on_context_choice_change() {
+    Box::pin(explore_model_drafter_withholding_updates_body()).await;
+}
+
+async fn explore_model_drafter_withholding_updates_body() {
+    use magnitude_service_contracts::models::{ContextAttachment, DrafterWithheldReason};
+
+    let model_id = qwen_catalog_id();
+    let probe = live_fixture_from(
+        LocalModelsConfiguration::default(),
+        true,
+        budget_environment(64 * 1024 * 1024 * 1024),
+    )
+    .await;
+    let matched = probe
+        ._candidates
+        .lineage
+        .variant(&model_id)
+        .expect("Qwen catalog model");
+    let (target, drafter) = probe
+        ._candidates
+        .catalog_bundle_materials(&matched.model.configuration.bundle)
+        .await
+        .expect("catalog materials");
+    let high_rung = 262_144_u32;
+    let plain_high = match probe
+        ._candidates
+        .assess_with_context(
+            &target,
+            None,
+            magnitude_engine::options::ModelMethod::Plain,
+            ContextChoice::Fixed { tokens: high_rung },
+        )
+        .await
+        .expect("plain high")
+        .profile
+    {
+        ModelAssessment::Fits { memory, .. } => memory[0].required_bytes,
+        other => panic!("expected plain high fit: {other:?}"),
+    };
+    let drafted_32k = match probe
+        ._candidates
+        .assess_with_context(
+            &target,
+            drafter.as_ref(),
+            magnitude_engine::options::ModelMethod::DFlash,
+            ContextChoice::Fixed { tokens: 32_768 },
+        )
+        .await
+        .expect("drafted 32k")
+        .profile
+    {
+        ModelAssessment::Fits { memory, .. } => memory[0].required_bytes,
+        other => panic!("expected drafted 32K fit: {other:?}"),
+    };
+    let drafted_high = match probe
+        ._candidates
+        .assess_with_context(
+            &target,
+            drafter.as_ref(),
+            magnitude_engine::options::ModelMethod::DFlash,
+            ContextChoice::Fixed { tokens: high_rung },
+        )
+        .await
+        .expect("drafted high")
+        .profile
+    {
+        ModelAssessment::Fits { memory, .. } => memory[0].required_bytes,
+        other => panic!("expected drafted high fit: {other:?}"),
+    };
+    probe._candidates.shutdown();
+
+    let lower = drafted_32k.max(plain_high);
+    assert!(lower < drafted_high);
+    let budget = lower + (drafted_high - lower) / 2;
+
+    let fixture = live_fixture_from(
+        LocalModelsConfiguration::default(),
+        true,
+        budget_environment(budget),
+    )
+    .await;
+    let subject = magnitude_service_contracts::models::ModelAssessmentSubject {
+        model_id: model_id.clone(),
+    };
+
+    // Wait for initial Auto Explore drafter fit to settle (DFlash admitted at Auto).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !fixture.resolver.knows_explore_drafter_fit(&model_id) {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(fixture.resolver.explore_drafter_withheld_reason(&model_id), None);
+    assert!(matches!(
+        fixture
+            .resolver
+            .assessment_configuration(&subject)
+            .expect("config at Auto")
+            .bundle,
+        ServableModelBundle::SpeculativeDecoding { .. }
+    ));
+
+    // Configure Fixed(256K): Explore drafter withholding flips to DoesNotFit and bundle becomes Standalone!
+    let fixed_cfg = LocalModelsConfiguration {
+        contexts: vec![ContextAttachment {
+            model_id: model_id.clone(),
+            context: ContextChoice::Fixed { tokens: high_rung },
+        }],
+        ..LocalModelsConfiguration::default()
+    };
+    fixture.local.configure(fixed_cfg).await.expect("configure fixed");
+    fixture
+        ._candidates
+        .refresh_context_drafter_fit(&model_id)
+        .await
+        .expect("refresh explore fixed");
+    assert_eq!(
+        fixture.resolver.explore_drafter_withheld_reason(&model_id),
+        Some(DrafterWithheldReason::DoesNotFit)
+    );
+    assert!(matches!(
+        fixture
+            .resolver
+            .assessment_configuration(&subject)
+            .expect("config at Fixed")
+            .bundle,
+        ServableModelBundle::Standalone { .. }
+    ));
+
+    // Reset back to Auto: Explore drafter is restored!
+    fixture
+        .local
+        .configure(LocalModelsConfiguration::default())
+        .await
+        .expect("reset Auto");
+    fixture
+        ._candidates
+        .refresh_context_drafter_fit(&model_id)
+        .await
+        .expect("refresh explore Auto");
+    assert_eq!(fixture.resolver.explore_drafter_withheld_reason(&model_id), None);
+    assert!(matches!(
+        fixture
+            .resolver
+            .assessment_configuration(&subject)
+            .expect("config restored Auto")
+            .bundle,
+        ServableModelBundle::SpeculativeDecoding { .. }
+    ));
+
+    fixture._candidates.shutdown();
 }
 
 #[tokio::test]
@@ -6825,4 +7673,1124 @@ async fn model_assessor_release_caches_clears_preparations() {
 
     assessor.release_caches();
     assert_eq!(assessor.preparation_cache_len(), 0);
+}
+
+#[test]
+fn search_recommendation_early_exit_prunes_non_resident_and_probes_smallest_on_does_not_fit() {
+    use crate::assessment::candidates::{
+        prune_search_recommendation_queue, CancelOnDrop, ClassifiedGroup, SearchProgress,
+    };
+    use crate::assessment::CachedModelAssessment;
+    use magnitude_service_contracts::models::{
+        ColdExperts, MemoryBreakdown, ModelAssessmentId, ModelCapabilities, ModelPerformance,
+        ModelPlacement, ModelReasoningCapabilities, ModelResidency, PerformanceEvidence,
+        ProjectorVerdict, StreamedBank, StreamedBankParts,
+    };
+    use magnitude_service_models::candidate_files::{CandidateFileRole, CandidateGguf, GgufGroup};
+    use std::collections::{BTreeSet, VecDeque};
+    use std::num::NonZeroU64;
+
+    const GIB: u64 = 1 << 30;
+    const VRAM_12G: u64 = 12 * GIB;
+
+    let make_group = |name: &str, gib: u64| GgufGroup {
+        files: vec![CandidateGguf {
+            path: PathBuf::from(format!("model-{name}.gguf")),
+            size_bytes: gib * GIB,
+        }],
+    };
+    let make_classified = |name: &str, gib: u64| ClassifiedGroup {
+        group: make_group(name, gib),
+        role: CandidateFileRole::Target {
+            architecture: Some("qwen3moe".to_owned()),
+        },
+        header_digest: format!("digest-{name}"),
+        local_digest: None,
+        local_id: None,
+        quantization: Some(name.to_owned()),
+        embedded_mtp: false,
+        base_repositories: BTreeSet::new(),
+        unreadable: None,
+    };
+    let make_caps = || ModelCapabilities {
+        vision: false,
+        tools: false,
+        structured_output: false,
+        reasoning: ModelReasoningCapabilities {
+            supported: false,
+            efforts: Vec::new(),
+            default_effort: None,
+        },
+    };
+    let make_streamed = |tok_s: f64| CachedModelAssessment {
+        capabilities: make_caps(),
+        template_fingerprint: "tpl".to_owned(),
+        fingerprint: None,
+        profile: ModelAssessment::Fits {
+            profile: ServingProfile { context_length: 131_072 },
+            served: ServingProfile { context_length: 65_536 },
+            assessment_id: ModelAssessmentId("a".to_owned()),
+            memory: Vec::new(),
+            memory_breakdown: MemoryBreakdown {
+                weights_bytes: 20 * GIB,
+                context_bytes: GIB,
+                overhead_bytes: GIB,
+            },
+            placement: ModelPlacement {
+                device_bytes: 8 * GIB,
+                host_bytes: 12 * GIB,
+                disk_bytes: 0,
+                lookup_disk_bytes: 0,
+                mesh: None,
+            },
+            residency: ModelResidency::Streamed {
+                bank: StreamedBank::try_from(StreamedBankParts {
+                    experts: NonZeroU64::new(128).unwrap(),
+                    slots: 64,
+                    floor_slots: 16,
+                    cold_experts: ColdExperts::HostRam {
+                        cache_bytes: 12 * GIB,
+                    },
+                })
+                .unwrap(),
+                performance: ModelPerformance::Estimated {
+                    samples: vec![PerformanceEvidence {
+                        context_tokens: 50_000,
+                        estimated_tokens_per_second: tok_s,
+                    }],
+                },
+                floor_performance: ModelPerformance::Pending,
+            },
+            projector: ProjectorVerdict::None,
+            drafter: DrafterVerdict::None,
+        },
+    };
+    let make_does_not_fit = || CachedModelAssessment {
+        capabilities: make_caps(),
+        template_fingerprint: "tpl".to_owned(),
+        fingerprint: None,
+        profile: ModelAssessment::DoesNotFit {
+            profile: ServingProfile { context_length: 131_072 },
+            shortfall: ServingProfile { context_length: 32_768 },
+            assessment_id: ModelAssessmentId("b".to_owned()),
+            memory: Vec::new(),
+            limiting_resource: "cuda:0".to_owned(),
+            deficit_bytes: 4 * GIB,
+            projector: ProjectorVerdict::None,
+            drafter: DrafterVerdict::None,
+            tight_fit_context: None,
+        },
+    };
+
+    // Case 1: Fast Streamed MoE fit on 12 GB GPU where NO remaining quant fits < 12 GB VRAM
+    // must stop immediately instead of scanning all 20+ intermediate quants.
+    let assessed_streamed = vec![
+        (make_classified("Q8_0", 36), Some(make_streamed(22.0))),
+        (make_classified("Q6_K", 28), Some(make_streamed(24.0))),
+    ];
+    let mut remaining_large = VecDeque::from([
+        make_group("Q5_K_M", 24),
+        make_group("Q4_K_M", 20),
+        make_group("Q3_K_M", 16),
+        make_group("Q2_K", 13),
+    ]);
+    let mut probed = false;
+    assert_eq!(
+        prune_search_recommendation_queue(
+            &assessed_streamed,
+            &mut remaining_large,
+            &mut probed,
+            Some(VRAM_12G),
+        ),
+        SearchProgress::Done
+    );
+    assert!(remaining_large.is_empty());
+
+    // Case 2: Fast Streamed fit on 12 GB GPU WITH a sub-12 GB quant available skips all
+    // intermediate >= 12 GB quants and checks ONLY the sub-12 GB quant(s) for Resident.
+    let mut remaining_mixed = VecDeque::from([
+        make_group("Q5_K_M", 24),
+        make_group("Q4_K_M", 20),
+        make_group("Q3_K_M", 15),
+        make_group("IQ2_XS", 10),
+        make_group("BF16", 70),
+    ]);
+    assert_eq!(
+        prune_search_recommendation_queue(
+            &assessed_streamed,
+            &mut remaining_mixed,
+            &mut probed,
+            Some(VRAM_12G),
+        ),
+        SearchProgress::Continue
+    );
+    assert_eq!(remaining_mixed.len(), 1);
+    assert_eq!(remaining_mixed[0].size_bytes(), 10 * GIB);
+
+    // Case 3: All-DoesNotFit probes the smallest quantized version immediately, then stops
+    // once the smallest quant also returns DoesNotFit (no 25-quant crawl).
+    let mut assessed_dnf = vec![
+        (make_classified("Q8_0", 72), Some(make_does_not_fit())),
+        (make_classified("Q6_K", 58), Some(make_does_not_fit())),
+    ];
+    let mut remaining_dnf = VecDeque::from([
+        make_group("Q5_K_M", 48),
+        make_group("Q4_K_M", 40),
+        make_group("Q3_K_M", 32),
+        make_group("Q2_K", 26),
+        make_group("BF16", 140),
+    ]);
+    let mut probed_smallest = false;
+    assert_eq!(
+        prune_search_recommendation_queue(
+            &assessed_dnf,
+            &mut remaining_dnf,
+            &mut probed_smallest,
+            Some(VRAM_12G),
+        ),
+        SearchProgress::Continue
+    );
+    assert!(probed_smallest);
+    assert_eq!(
+        remaining_dnf.front().unwrap().size_bytes(),
+        26 * GIB,
+        "smallest quantized version must be promoted to front"
+    );
+    // Simulate evaluating that smallest quant as DoesNotFit -> stops immediately!
+    assessed_dnf.push((make_classified("Q2_K", 26), Some(make_does_not_fit())));
+    assert_eq!(
+        prune_search_recommendation_queue(
+            &assessed_dnf,
+            &mut remaining_dnf,
+            &mut probed_smallest,
+            Some(VRAM_12G),
+        ),
+        SearchProgress::Done
+    );
+
+    // Case 4: Slow Streamed fit (< 10 tok/s) on 12 GB GPU where no remaining quant fits < 12 GB
+    // probes only the smallest quant next and then stops (avoiding 8 slow giant-MoE assessments).
+    let mut assessed_slow = vec![
+        (make_classified("Q8_0", 200), Some(make_streamed(2.5))),
+        (make_classified("Q6_K", 160), Some(make_streamed(2.8))),
+    ];
+    let mut remaining_slow = VecDeque::from([
+        make_group("Q5_K_M", 135),
+        make_group("Q4_K_M", 110),
+        make_group("Q3_K_M", 85),
+        make_group("Q2_K", 60),
+    ]);
+    let mut probed_slow = false;
+    assert_eq!(
+        prune_search_recommendation_queue(
+            &assessed_slow,
+            &mut remaining_slow,
+            &mut probed_slow,
+            Some(VRAM_12G),
+        ),
+        SearchProgress::Continue
+    );
+    assert!(probed_slow);
+    assert_eq!(remaining_slow.len(), 1);
+    assert_eq!(remaining_slow[0].size_bytes(), 60 * GIB);
+    assessed_slow.push((make_classified("Q2_K", 60), Some(make_streamed(4.0))));
+    remaining_slow.clear();
+    assert_eq!(
+        prune_search_recommendation_queue(
+            &assessed_slow,
+            &mut remaining_slow,
+            &mut probed_slow,
+            Some(VRAM_12G),
+        ),
+        SearchProgress::Done
+    );
+
+    // Case 5: CancelOnDrop flips cooperative cancellation flag on drop.
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let _guard = CancelOnDrop(Arc::clone(&flag));
+        assert!(!flag.load(std::sync::atomic::Ordering::Relaxed));
+    }
+    assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+/// Regression (#694): assessing HF candidates (`hugging_face_target`, `hugging_face_drafter`,
+/// `search_recommendation`, `inspect_hugging_face`, and pairing a virtual HF target with a
+/// curated `ReleaseBundleHeaders` drafter) must produce accurate results with zero `.work`
+/// materialization and zero orphaned `indexes/inspections/gguf` writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn hf_assessment_and_curated_drafter_pairing_write_zero_work_or_inspection_files() {
+    use magnitude_engine::options::ModelMethod;
+    use magnitude_service_models::RecommendedVersions;
+    use std::path::Path;
+
+    let fixture = fixture(Vec::new()).await;
+    let catalog = fixture.assessor.release_catalog().catalog().clone();
+    let catalog_model = catalog.models[0].clone();
+    let target_bytes = llama(7, Encoding::Q8_0).bytes().0;
+    let draft_bytes = dflash(HIDDEN).bytes().0;
+    let release = Arc::new(
+        ReleaseCatalog::without_material(catalog.clone())
+            .expect("release catalog")
+            .with_bundle_headers(
+                &catalog_model,
+                BTreeMap::from([(PathBuf::from("llama-Q8_0.gguf"), target_bytes)]),
+                BTreeMap::from([(PathBuf::from("dflash.gguf"), draft_bytes)]),
+            )
+            .expect("release bundle headers"),
+    );
+    let resolver = ModelDomainResolver::new(Arc::clone(&fixture.models), catalog);
+    let assessor = Arc::new(ModelAssessor::new(
+        Arc::clone(&fixture.models),
+        resolver,
+        release,
+        cpu_environment(),
+    ));
+    let candidates = ManagedModelCandidates::new(
+        assessor,
+        Arc::clone(&fixture.lineage),
+        super::engine_architectures(),
+        Arc::new(StubLocal(Vec::new(), LocalModelsConfiguration::default())),
+        crate::assessment::HostDevice::new(&crate::device_lock::DeviceLock::default(), false),
+    );
+
+    let cache_root = fixture._directory.path().join("cache");
+    // Fixture setup calls `hugging_face_package` to build the stub catalog; remove any setup
+    // `.work` directory now and verify `build_model` did not leak any orphaned GGUF inspections.
+    let _ = std::fs::remove_dir_all(cache_root.join(".work"));
+    assert!(
+        walk_files(&cache_root.join("indexes/inspections/gguf")).is_empty(),
+        "ephemeral remote_preview build_model must not write orphaned indexes/inspections/gguf"
+    );
+
+    let snapshot = candidates
+        .snapshot(COMMUNITY, &commit('c'))
+        .await
+        .expect("community snapshot");
+
+    // 1. `hugging_face_target` uses virtual paths and matches cached identity.
+    let target_material = candidates
+        .hugging_face_target(&snapshot, vec![PathBuf::from("llama-Q8_0.gguf")], None)
+        .await
+        .expect("virtual hf target");
+    assert!(
+        !target_material.primary().exists(),
+        "virtual HF target path must not exist on disk: {:?}",
+        target_material.primary()
+    );
+    let q8_file = snapshot
+        .gguf_files
+        .iter()
+        .find(|f| f.path == Path::new("llama-Q8_0.gguf"))
+        .expect("q8 snapshot file");
+    let group = magnitude_service_models::candidate_files::GgufGroup {
+        files: vec![magnitude_service_models::candidate_files::CandidateGguf {
+            path: q8_file.path.clone(),
+            size_bytes: q8_file.size_bytes,
+        }],
+    };
+    let cached_id = candidates
+        .cached_hugging_face_identity(&snapshot, &group, None)
+        .await
+        .expect("cached hf identity");
+    assert_eq!(target_material.identity, cached_id);
+    let plain_assessed = candidates
+        .assess(&target_material, None, ModelMethod::Plain)
+        .await
+        .expect("assess virtual hf target");
+    assert!(matches!(plain_assessed.profile, ModelAssessment::Fits { .. }));
+
+    // 2. `hugging_face_drafter` uses virtual paths and pairs with virtual HF target.
+    let hf_drafter = candidates
+        .hugging_face_drafter(&snapshot, Path::new("dflash-draft.gguf"))
+        .await
+        .expect("virtual hf drafter");
+    assert!(
+        !hf_drafter.path.exists(),
+        "virtual HF drafter path must not exist on disk: {:?}",
+        hf_drafter.path
+    );
+    let hf_drafted = candidates
+        .assess(&target_material, Some(&hf_drafter), ModelMethod::DFlash)
+        .await
+        .expect("assess virtual hf target + virtual hf drafter");
+    assert!(matches!(hf_drafted.profile, ModelAssessment::Fits { .. }));
+
+    // 3. `drafter_material` uses in-memory `ReleaseBundleHeaders` (draft-only) when paired with a
+    //    virtual HF target, without materializing sparse files.
+    let curated_drafter = candidates
+        .drafter_material(catalog_model.configuration.bundle.clone())
+        .await
+        .expect("curated drafter material")
+        .expect("separate curated drafter");
+    assert!(
+        !curated_drafter.path.exists(),
+        "curated release drafter path must be virtual, not materialized on disk: {:?}",
+        curated_drafter.path
+    );
+    let curated_drafted = candidates
+        .assess(&target_material, Some(&curated_drafter), ModelMethod::DFlash)
+        .await
+        .expect("assess virtual hf target + in-memory curated drafter");
+    assert!(matches!(curated_drafted.profile, ModelAssessment::Fits { .. }));
+
+    // 4. `search_recommendation` (`recommended_version`) succeeds cleanly in both foreground and
+    // background (`IdleDrip`) modes and shares the same recommendation cache.
+    let recommended = candidates
+        .recommended_version(COMMUNITY.to_owned(), commit('c'), false)
+        .await;
+    assert!(
+        matches!(
+            recommended,
+            magnitude_service_models::SearchRecommendation::Version(_)
+        ),
+        "expected Version from search_recommendation, got {recommended:?}"
+    );
+    let background_recommended = candidates
+        .recommended_version(COMMUNITY.to_owned(), commit('c'), true)
+        .await;
+    assert_eq!(background_recommended, recommended);
+
+    // 5. `inspect_hugging_face` assesses all versions accurately.
+    let inspection = candidates
+        .inspect(CandidateInspectionRequest::HuggingFace {
+            repository: HuggingFaceRepositoryId::new(COMMUNITY.to_owned()).unwrap(),
+            revision: "main".to_owned(),
+        })
+        .await
+        .expect("inspect hugging face");
+    assert_eq!(inspection.versions.len(), 4);
+    assert!(matches!(
+        version(&inspection, "llama-Q8_0.gguf").assessment,
+        Some(ModelAssessment::Fits { .. })
+    ));
+
+    // 6. `drafters` on the HF candidate binds both the curated drafter and the companion HF drafter.
+    let drafter_list = candidates
+        .drafters(DrafterCandidatesRequest::Candidate {
+            candidate: hugging_face_candidate(COMMUNITY, 'c', "llama-Q8_0.gguf"),
+            other: None,
+        })
+        .await
+        .expect("drafter list for hf candidate");
+    assert!(
+        drafter_list.candidates.iter().any(|c| {
+            c.category == DrafterCategory::CuratedDrafter
+                && matches!(c.verdict, DrafterVerdict::Bound { .. })
+        }),
+        "curated drafter must bind against virtual HF target"
+    );
+    assert!(
+        drafter_list.candidates.iter().any(|c| {
+            c.category == DrafterCategory::NextToModel
+                && matches!(c.verdict, DrafterVerdict::Bound { .. })
+        }),
+        "repository HF drafter must bind against virtual HF target"
+    );
+
+    // Final invariant: zero files/directories in cache/.work and zero orphaned GGUF inspections!
+    assert!(
+        !cache_root.join(".work").exists(),
+        "HF candidate assessment must never create cache/.work"
+    );
+    assert!(
+        walk_files(&cache_root.join("indexes/inspections/gguf")).is_empty(),
+        "HF candidate assessment must never write indexes/inspections/gguf"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exact_catalog_target_discovers_local_sibling_drafter_and_explicit_other() {
+    let fixture = fixture(Vec::new()).await;
+    let folder = tempfile::tempdir().expect("local folder");
+    let target_gguf = llama(7, Encoding::Q8_0);
+    write_complete(&folder.path().join("llama-Q8_0.gguf"), &target_gguf);
+    let mut sibling_drafter = dflash(HIDDEN);
+    sibling_drafter.set("general.name", Meta::Str("DFlash-EQ4".into()));
+    write_complete(
+        &folder.path().join("llama-DFlash-EQ4.gguf"),
+        &sibling_drafter,
+    );
+
+    let drafters = fixture
+        .candidates
+        .drafters(DrafterCandidatesRequest::Candidate {
+            candidate: ModelCandidate {
+                source: CandidateSource::Local {
+                    path: folder.path().to_path_buf(),
+                },
+                target: vec!["llama-Q8_0.gguf".to_owned()],
+                projector: None,
+                drafter: None,
+                context: ContextChoice::Auto,
+            },
+            other: None,
+        })
+        .await
+        .expect("drafter candidates")
+        .candidates;
+
+    assert!(
+        drafters.iter().any(|candidate| {
+            candidate.category == DrafterCategory::NextToModel
+                && candidate.name == "llama-DFlash-EQ4.gguf"
+                && matches!(candidate.verdict, DrafterVerdict::Bound { .. })
+        }),
+        "exact catalog target in a local folder must discover sibling drafter next to it: {drafters:#?}"
+    );
+    assert_eq!(
+        drafters[0].name, "llama-DFlash-EQ4.gguf",
+        "local sibling drafter must be preferred ahead of curated remote drafter: {drafters:#?}"
+    );
+
+    let explicit_local = folder.path().join("llama-DFlash-EQ4.gguf");
+    let catalog_with_other = fixture
+        .candidates
+        .drafters(DrafterCandidatesRequest::Model {
+            model_id: fixture.catalog_id.clone(),
+            other: Some(explicit_local.display().to_string()),
+        })
+        .await
+        .expect("explicit local drafter on HF catalog model");
+    assert_eq!(
+        catalog_with_other.entered,
+        Some(DrafterReference::Local {
+            path: explicit_local.clone(),
+        }),
+        "explicit local drafter path on catalog model must resolve to entered=Some(Local): {catalog_with_other:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hub_enrichment_failure_does_not_contaminate_local_fit_state() {
+    Box::pin(async {
+        use magnitude_service_contracts::models::{ModelRoot, ModelRootKind};
+        use magnitude_service_models::CustomModelEnrichment as _;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let hf_cache = directory.path().join("hf-cache");
+        let repo_root = hf_cache.join("models--community--Llama-Finetune-GGUF");
+        let blob_path = repo_root.join("blobs").join("a".repeat(64));
+        write_complete(&blob_path, &llama(7, Encoding::Q8_0));
+        let snapshot_dir = repo_root.join("snapshots").join(commit('c'));
+        std::fs::create_dir_all(&snapshot_dir).expect("snapshot dir");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&blob_path, snapshot_dir.join("llama-Q8_0.gguf"))
+            .expect("symlink");
+        #[cfg(not(unix))]
+        write_complete(&snapshot_dir.join("llama-Q8_0.gguf"), &llama(7, Encoding::Q8_0));
+
+        let closed_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let closed_port = closed_listener.local_addr().expect("addr").port();
+        drop(closed_listener);
+
+        let mut config = InventoryConfig::with_roots(
+            directory.path().join("models"),
+            directory.path().join("cache"),
+        )
+        .expect("inventory config");
+        config.hub_endpoint = Some(format!("http://127.0.0.1:{closed_port}"));
+        config.local_models = LocalModelsConfiguration {
+            roots: vec![ModelRoot {
+                kind: ModelRootKind::HuggingFaceCache,
+                path: hf_cache,
+                enabled: true,
+            }],
+            ..LocalModelsConfiguration::default()
+        };
+        config.architectures = super::engine_architectures();
+        let models = Arc::new(
+            ManagedModelStore::open(
+                config,
+                Arc::new(|_| Ok::<u64, std::convert::Infallible>(u64::MAX)),
+            )
+            .await
+            .expect("open store"),
+        );
+        models.ensure_model_inventory().await.expect("scan");
+        let catalog = RecommendableModelCatalog {
+            models: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        let lineage = CatalogLineage::new(Arc::clone(&models), catalog.clone());
+        let resolver = ModelDomainResolver::new(Arc::clone(&models), catalog.clone());
+        let downloads = Arc::new(
+            magnitude_service_models::ManagedModelDownloads::open(Arc::clone(&models))
+                .await
+                .expect("downloads"),
+        );
+        let services = magnitude_service_models::managed_model_services(
+            resolver.clone(),
+            downloads,
+            Arc::new(NoModelEffects),
+            Arc::new(NoModelEffects),
+        )
+        .expect("services");
+        let release = Arc::new(ReleaseCatalog::without_material(catalog).expect("release"));
+        let assessor = Arc::new(ModelAssessor::new(
+            Arc::clone(&models),
+            resolver.clone(),
+            release,
+            cpu_environment(),
+        ));
+        let candidates = ManagedModelCandidates::new(
+            Arc::clone(&assessor),
+            lineage,
+            super::engine_architectures(),
+            services.local.clone(),
+            crate::assessment::HostDevice::new(&crate::device_lock::DeviceLock::default(), false),
+        );
+        let _ = candidates.resolver.set(resolver.clone());
+        let hf_model = &services.local.list_local().await.expect("list").models[0];
+        let hf_cfg = resolver
+            .serving_configuration(&hf_model.model_id)
+            .expect("hf cfg");
+        let hf_target_id = super::bundle_target(&hf_cfg.bundle).id.0.clone();
+
+        assert!(hf_model.model_id.as_str().starts_with("hf:"));
+        assert!(
+            candidates
+                .enrich_model(&hf_model.model_id, super::Reach::Hub)
+                .await
+                .is_err(),
+            "Reach::Hub enrichment must fail when Hub refuses connections"
+        );
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            candidates.enrich_custom_models(&resolver, super::Reach::Hub),
+        )
+        .await;
+        assert!(
+            !candidates.enrichment.knows_local_drafter_fit(
+                &hf_model.model_id,
+                &hf_target_id,
+                ContextChoice::Auto,
+            ),
+            "Reach::Hub enrichment failure must never call record_local_fit_failed"
+        );
+    })
+    .await;
+}
+
+/// Regression test for the CPU-only load hang where background enrichment
+/// (`AssessmentPriority::BackgroundCatalog`) acquired `self.gates.lock(evidence)` before
+/// awaiting `self.host.share(priority)` (`DeviceLock::share_for_background_host`), while an
+/// interactive load (`EngineResidency::load` -> `refresh_auto_target_if_measured` ->
+/// `settle_model_enrichment` -> `enrich_model_in(..., Interactive)`) held residency's
+/// `DeviceShare` and awaited the same `self.gates.lock(evidence)` — causing an AB-BA deadlock
+/// until the request timed out.
+#[tokio::test(flavor = "multi_thread")]
+async fn background_host_assessment_blocked_by_residency_never_deadlocks_interactive_enrichment() {
+    Box::pin(async {
+        use magnitude_service_contracts::models::{ModelRoot, ModelRootKind};
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let hf_cache = directory.path().join("hf-cache");
+        let repo_root = hf_cache.join("models--community--Llama-Finetune-GGUF");
+        let blob_path = repo_root.join("blobs").join("b".repeat(64));
+        write_complete(&blob_path, &llama(7, Encoding::Q8_0));
+        let snapshot_dir = repo_root.join("snapshots").join(commit('d'));
+        std::fs::create_dir_all(&snapshot_dir).expect("snapshot dir");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&blob_path, snapshot_dir.join("llama-Q8_0.gguf"))
+            .expect("symlink");
+        #[cfg(not(unix))]
+        write_complete(&snapshot_dir.join("llama-Q8_0.gguf"), &llama(7, Encoding::Q8_0));
+
+        let mut config = InventoryConfig::with_roots(
+            directory.path().join("models"),
+            directory.path().join("cache"),
+        )
+        .expect("inventory config");
+        config.local_models = LocalModelsConfiguration {
+            roots: vec![ModelRoot {
+                kind: ModelRootKind::HuggingFaceCache,
+                path: hf_cache,
+                enabled: true,
+            }],
+            ..LocalModelsConfiguration::default()
+        };
+        config.architectures = super::engine_architectures();
+        let models = Arc::new(
+            ManagedModelStore::open(
+                config,
+                Arc::new(|_| Ok::<u64, std::convert::Infallible>(u64::MAX)),
+            )
+            .await
+            .expect("open store"),
+        );
+        models.ensure_model_inventory().await.expect("scan");
+        let catalog = RecommendableModelCatalog {
+            models: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        let lineage = CatalogLineage::new(Arc::clone(&models), catalog.clone());
+        let resolver = ModelDomainResolver::new(Arc::clone(&models), catalog.clone());
+        let downloads = Arc::new(
+            magnitude_service_models::ManagedModelDownloads::open(Arc::clone(&models))
+                .await
+                .expect("downloads"),
+        );
+        let services = magnitude_service_models::managed_model_services(
+            resolver.clone(),
+            downloads,
+            Arc::new(NoModelEffects),
+            Arc::new(NoModelEffects),
+        )
+        .expect("services");
+        let release = Arc::new(ReleaseCatalog::without_material(catalog).expect("release"));
+        let env = cpu_environment();
+        let assessor = Arc::new(ModelAssessor::new(
+            Arc::clone(&models),
+            resolver.clone(),
+            release,
+            Arc::clone(&env),
+        ));
+        let device = crate::device_lock::DeviceLock::default();
+        let candidates = Arc::new(ManagedModelCandidates::new(
+            Arc::clone(&assessor),
+            lineage,
+            super::engine_architectures(),
+            services.local.clone(),
+            crate::assessment::HostDevice::new(&device, true),
+        ));
+        let _ = candidates.resolver.set(resolver.clone());
+        let model_id = services.local.list_local().await.expect("list").models[0]
+            .model_id
+            .clone();
+
+        // Simulate `EngineResidency::load` holding a residency `DeviceShare` (non-idle)
+        // right after `preview()` (`the load's experts are placed`) and before
+        // `refresh_auto_target_if_measured()`.
+        let residency_share = device.try_share().expect("residency share");
+
+        // Concurrent background enrichment for the same model must yield to the loading
+        // residency share without holding `self.gates.lock(evidence)`.
+        let bg_candidates = Arc::clone(&candidates);
+        let bg_env = Arc::clone(&env);
+        let bg_model_id = model_id.clone();
+        let bg_task = tokio::spawn(async move {
+            let permit = bg_candidates
+                .assessor
+                .acquire_background_permit(
+                    crate::assessment::assessor::BackgroundPriority::BackgroundCatalog,
+                )
+                .await;
+            bg_candidates
+                .enrich_model_in(
+                    &bg_env,
+                    &bg_model_id,
+                    super::Reach::Local,
+                    crate::assessment::assessor::AssessmentAdmission::Background(&permit),
+                )
+                .await
+        });
+
+        // Give the background task time to reach `HostDevice::share(Background)`.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !bg_task.is_finished(),
+            "background host enrichment must wait while residency holds an active loading share"
+        );
+
+        // Interactive enrichment called from `EngineResidency::load` while holding
+        // `residency_share` must complete promptly rather than deadlocking on `self.gates`.
+        let interactive = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            candidates.enrich_model_in(
+                &env,
+                &model_id,
+                super::Reach::Local,
+                crate::assessment::assessor::AssessmentAdmission::Interactive,
+            ),
+        )
+        .await
+        .expect("interactive enrichment deadlocked against background host share")
+        .expect("interactive enrichment succeeded");
+        let _ = interactive;
+
+        // Releasing residency unblocks the waiting background task, which hits the cache.
+        drop(residency_share);
+        tokio::time::timeout(std::time::Duration::from_secs(5), bg_task)
+            .await
+            .expect("background enrichment did not resume after residency released")
+            .expect("background task join")
+            .expect("background enrichment succeeded");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn candidate_target_resolves_shared_shard_split_when_caller_passes_naive_split_set() {
+    let mut full = llama(7, Encoding::Q8_0);
+    let total = full.tensors.len() as u32;
+    let last = full.tensors.pop().expect("at least one tensor for shard 2");
+    let mut shard1 = full;
+    shard1.set("split.no", Meta::U32(0));
+    shard1.set("split.count", Meta::U32(2));
+    shard1.set("split.tensors.count", Meta::U32(total));
+    let mut shard2 = Gguf::default();
+    shard2.set("split.no", Meta::U32(1));
+    shard2.set("split.count", Meta::U32(2));
+    shard2.set("split.tensors.count", Meta::U32(total));
+    shard2.tensors.push(last);
+
+    let repo = "magnitudedev/Shared-Shard-Test";
+    let rev = commit('d');
+    let extra = BTreeMap::from([(
+        repo.to_owned(),
+        StubRepository {
+            commit: rev.clone(),
+            files: vec![
+                StubFile::new("EQ4/Model-EQ4-00001-of-00002.gguf", &shard1),
+                StubFile::new("ngram/Model-ngram-IQ4_NL.gguf", &shard2),
+            ],
+            card_base_models: Vec::new(),
+        },
+    )]);
+    let fixture = fixture_with(Vec::new(), LocalModelsConfiguration::default(), false, extra).await;
+
+    // A caller that only knew the primary shard or its naive `split_set` guess (e.g. a NotInstalled
+    // shared-shard Added model) must resolve through `resolve_snapshot_shards` instead of failing
+    // with 422 `integrity_failed: preview GGUF EQ4/Model-EQ4-00002-of-00002.gguf does not exist`.
+    let response = fixture
+        .candidates
+        .drafters(DrafterCandidatesRequest::Candidate {
+            candidate: ModelCandidate {
+                source: CandidateSource::HuggingFace {
+                    repository: HuggingFaceRepositoryId::new(repo).unwrap(),
+                    commit: rev,
+                },
+                target: vec![
+                    "EQ4/Model-EQ4-00001-of-00002.gguf".to_owned(),
+                    "EQ4/Model-EQ4-00002-of-00002.gguf".to_owned(),
+                ],
+                projector: None,
+                drafter: None,
+                context: ContextChoice::Auto,
+            },
+            other: None,
+        })
+        .await
+        .expect("shared-shard candidate drafters must resolve real ngram shard");
+    let _ = response;
+}
+
+/// Regression test 1 (Class A lock-order unification): Warm CPU `IdleDrip` already holding a
+/// `HostDevice` share (`L1`) when `ForegroundLoadGuard` (`L0`) starts must drain cleanly through
+/// the non-pausable `preparation_scheduler` (`L3`) so `DeviceLock::quiet_for_tuning()` never
+/// deadlocks.
+#[tokio::test(flavor = "multi_thread")]
+async fn warm_cpu_idle_drip_foreground_load_guard_quiet_for_tuning_never_deadlocks() {
+    use crate::assessment::HostDevice;
+    use crate::assessment::assessor::{AssessmentAdmission, BackgroundPriority};
+
+    let fixture = fixture(Vec::new()).await;
+    let assessor = Arc::clone(&fixture.assessor);
+    let device = crate::device_lock::DeviceLock::default();
+    let host = HostDevice::new(&device, true);
+
+    let has_share = Arc::new(tokio::sync::Notify::new());
+    let proceed = Arc::new(tokio::sync::Notify::new());
+
+    let drip_assessor = Arc::clone(&assessor);
+    let drip_host = host.clone();
+    let drip_has_share = Arc::clone(&has_share);
+    let drip_proceed = Arc::clone(&proceed);
+    let drip = tokio::spawn(async move {
+        let permit = drip_assessor
+            .acquire_background_permit(BackgroundPriority::IdleDrip)
+            .await;
+        let _share = drip_host
+            .share(AssessmentAdmission::Background(&permit))
+            .await
+            .expect("host CPU share");
+        drip_has_share.notify_one();
+        drip_proceed.notified().await;
+        drip_assessor
+            .run_preparation_with_admission(AssessmentAdmission::Background(&permit), || 42usize)
+            .await
+    });
+
+    has_share.notified().await;
+    let load_guard = assessor.pause_background_for_load();
+    proceed.notify_one();
+
+    let quiet = tokio::time::timeout(std::time::Duration::from_secs(2), device.quiet_for_tuning())
+        .await
+        .expect("quiet_for_tuning deadlocked against IdleDrip under ForegroundLoadGuard");
+    let value = tokio::time::timeout(std::time::Duration::from_secs(2), drip)
+        .await
+        .expect("IdleDrip preparation did not drain under ForegroundLoadGuard")
+        .expect("IdleDrip join");
+    assert_eq!(value, 42);
+    drop(quiet);
+    drop(load_guard);
+}
+
+/// Regression test 2 (Class A lock-order unification): Cold CPU `IdleDrip` × `ForegroundLoadGuard`
+/// × `demand_measurement()` / `device.try_job()` must drain the in-flight `IdleDrip` share and
+/// keep queued `IdleDrip` paused at `background_scheduler` (`L0'`) so the measurement job acquires
+/// the device promptly.
+#[tokio::test(flavor = "multi_thread")]
+async fn cold_cpu_idle_drip_foreground_load_guard_demand_measurement_never_deadlocks() {
+    use crate::assessment::HostDevice;
+    use crate::assessment::assessor::{AssessmentAdmission, BackgroundPriority};
+
+    let fixture = fixture(Vec::new()).await;
+    let assessor = Arc::clone(&fixture.assessor);
+    let device = crate::device_lock::DeviceLock::default();
+    let host = HostDevice::new(&device, true);
+
+    let has_share = Arc::new(tokio::sync::Notify::new());
+    let proceed = Arc::new(tokio::sync::Notify::new());
+
+    let drip1_assessor = Arc::clone(&assessor);
+    let drip1_host = host.clone();
+    let drip1_has_share = Arc::clone(&has_share);
+    let drip1_proceed = Arc::clone(&proceed);
+    let drip1 = tokio::spawn(async move {
+        let permit = drip1_assessor
+            .acquire_background_permit(BackgroundPriority::IdleDrip)
+            .await;
+        let _share = drip1_host
+            .share(AssessmentAdmission::Background(&permit))
+            .await
+            .expect("host CPU share");
+        drip1_has_share.notify_one();
+        drip1_proceed.notified().await;
+        drip1_assessor
+            .run_preparation_with_admission(AssessmentAdmission::Background(&permit), || 7usize)
+            .await
+    });
+
+    has_share.notified().await;
+    let load_guard = assessor.pause_background_for_load();
+    let demand = device.demand_measurement();
+
+    // A second IdleDrip arriving under ForegroundLoadGuard must stay paused at L0'.
+    let drip2_assessor = Arc::clone(&assessor);
+    let drip2_host = host.clone();
+    let drip2 = tokio::spawn(async move {
+        let permit = drip2_assessor
+            .acquire_background_permit(BackgroundPriority::IdleDrip)
+            .await;
+        let _share = drip2_host
+            .share(AssessmentAdmission::Background(&permit))
+            .await;
+    });
+
+    proceed.notify_one();
+
+    // Measurement job waits for the in-flight IdleDrip share to drop and takes the device.
+    let mut changes = device.changes();
+    let job = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if let Some(job) = device.try_job() {
+                return job;
+            }
+            changes.changed().await;
+        }
+    })
+    .await
+    .expect("measurement job deadlocked waiting for IdleDrip under ForegroundLoadGuard");
+
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), drip1)
+            .await
+            .expect("in-flight IdleDrip did not finish")
+            .expect("drip1 join"),
+        7
+    );
+    assert!(
+        !drip2.is_finished(),
+        "queued IdleDrip must remain paused at background_scheduler while ForegroundLoadGuard is held"
+    );
+
+    drop(job);
+    drop(demand);
+    drop(load_guard);
+    tokio::time::timeout(std::time::Duration::from_secs(2), drip2)
+        .await
+        .expect("queued IdleDrip did not resume after ForegroundLoadGuard dropped")
+        .expect("drip2 join");
+}
+
+/// Regression test 3 (Class A lock-order unification): On GPU (`host == false`), an `IdleDrip`
+/// task holding a shared evidence gate and preparation `OnceCell` (`L2`) when
+/// `ForegroundLoadGuard` starts must drain through `preparation_scheduler` (`L3`) so an
+/// `Interactive` request waiting on the same gate/`OnceCell` never deadlocks.
+#[tokio::test(flavor = "multi_thread")]
+async fn gpu_idle_drip_foreground_load_guard_interactive_same_evidence_never_deadlocks() {
+    use crate::assessment::{HostDevice, KeyedGate};
+    use crate::assessment::assessor::{AssessmentAdmission, BackgroundPriority};
+
+    let fixture = fixture(Vec::new()).await;
+    let assessor = Arc::clone(&fixture.assessor);
+    let device = crate::device_lock::DeviceLock::default();
+    let host = HostDevice::new(&device, false);
+    let gates = Arc::new(KeyedGate::<String>::new());
+    let cell = Arc::new(tokio::sync::OnceCell::<usize>::new());
+
+    let in_cell = Arc::new(tokio::sync::Notify::new());
+    let proceed = Arc::new(tokio::sync::Notify::new());
+
+    let drip_assessor = Arc::clone(&assessor);
+    let drip_host = host.clone();
+    let drip_gates = Arc::clone(&gates);
+    let drip_cell = Arc::clone(&cell);
+    let drip_in_cell = Arc::clone(&in_cell);
+    let drip_proceed = Arc::clone(&proceed);
+    let drip = tokio::spawn(async move {
+        let permit = drip_assessor
+            .acquire_background_permit(BackgroundPriority::IdleDrip)
+            .await;
+        assert!(
+            drip_host
+                .share(AssessmentAdmission::Background(&permit))
+                .await
+                .is_none()
+        );
+        let _gate = drip_gates.lock("same-evidence".to_owned()).await;
+        let value = drip_cell
+            .get_or_try_init(|| async {
+                drip_in_cell.notify_one();
+                drip_proceed.notified().await;
+                Ok::<usize, ()>(
+                    drip_assessor
+                        .run_preparation_with_admission(
+                            AssessmentAdmission::Background(&permit),
+                            || 99usize,
+                        )
+                        .await,
+                )
+            })
+            .await
+            .copied()
+            .expect("cell init");
+        value
+    });
+
+    in_cell.notified().await;
+    let load_guard = assessor.pause_background_for_load();
+
+    let inter_assessor = Arc::clone(&assessor);
+    let inter_gates = Arc::clone(&gates);
+    let inter_cell = Arc::clone(&cell);
+    let interactive = tokio::spawn(async move {
+        let _gate = inter_gates.lock("same-evidence".to_owned()).await;
+        inter_cell
+            .get_or_try_init(|| async {
+                Ok::<usize, ()>(
+                    inter_assessor
+                        .run_preparation_with_admission(AssessmentAdmission::Interactive, || 0usize)
+                        .await,
+                )
+            })
+            .await
+            .copied()
+            .expect("interactive cell read")
+    });
+
+    proceed.notify_one();
+
+    let (drip_val, inter_val) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let d = drip.await.expect("drip join");
+        let i = interactive.await.expect("interactive join");
+        (d, i)
+    })
+    .await
+    .expect("GPU Interactive deadlocked on same-evidence gate/OnceCell held by IdleDrip");
+    assert_eq!(drip_val, 99);
+    assert_eq!(inter_val, 99);
+    drop(load_guard);
+}
+
+/// Regression test 4 (Class A lock-order unification): `ForegroundLoadGuard` pauses
+/// `background_scheduler` (`IdleDrip` queued at `L0'`) while already-admitted background work on
+/// the non-pausable `preparation_scheduler` (`L3`) drains unpaused.
+#[tokio::test(flavor = "multi_thread")]
+async fn foreground_load_guard_pauses_background_scheduler_while_preparation_scheduler_drains_unpaused() {
+    use crate::assessment::assessor::{AssessmentAdmission, BackgroundPriority};
+
+    let fixture = fixture(Vec::new()).await;
+    let assessor = Arc::clone(&fixture.assessor);
+
+    let prep_started = Arc::new(tokio::sync::Notify::new());
+    let release_prep = Arc::new(std::sync::Barrier::new(2));
+
+    let pre_permit = assessor
+        .acquire_background_permit(BackgroundPriority::IdleDrip)
+        .await;
+    let in_flight_assessor = Arc::clone(&assessor);
+    let in_flight_started = Arc::clone(&prep_started);
+    let in_flight_release = Arc::clone(&release_prep);
+    let in_flight = tokio::spawn(async move {
+        let val = in_flight_assessor
+            .run_preparation_with_admission(
+                AssessmentAdmission::Background(&pre_permit),
+                move || {
+                    in_flight_started.notify_one();
+                    in_flight_release.wait();
+                    123usize
+                },
+            )
+            .await;
+        // A second leaf preparation under the already-admitted permit must ALSO run unpaused
+        // while `ForegroundLoadGuard` is active.
+        let val2 = in_flight_assessor
+            .run_preparation_with_admission(AssessmentAdmission::Background(&pre_permit), || 456usize)
+            .await;
+        (val, val2)
+    });
+
+    prep_started.notified().await;
+
+    let quiesce_assessor = Arc::clone(&assessor);
+    let quiesce = tokio::spawn(async move {
+        quiesce_assessor.quiesce_and_release_caches_for_load().await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    assert!(
+        !quiesce.is_finished(),
+        "quiesce must wait for the in-flight preparation closure to drain"
+    );
+
+    // New IdleDrip work must pause at background_scheduler (L0').
+    let queued_assessor = Arc::clone(&assessor);
+    let queued_drip = tokio::spawn(async move {
+        let _permit = queued_assessor
+            .acquire_background_permit(BackgroundPriority::IdleDrip)
+            .await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    assert!(
+        !queued_drip.is_finished(),
+        "IdleDrip must pause at background_scheduler while ForegroundLoadGuard is active"
+    );
+
+    // Unblock the in-flight preparation closure: both preparations drain unpaused and quiesce returns.
+    release_prep.wait();
+    let (v1, v2) = tokio::time::timeout(std::time::Duration::from_secs(2), in_flight)
+        .await
+        .expect("already-admitted IdleDrip did not drain unpaused through preparation_scheduler")
+        .expect("in_flight join");
+    assert_eq!((v1, v2), (123, 456));
+
+    let load_guard = tokio::time::timeout(std::time::Duration::from_secs(2), quiesce)
+        .await
+        .expect("quiesce_and_release_caches_for_load timed out")
+        .expect("quiesce join");
+    assert_eq!(assessor.preparation_active_counts(), (0, 0, 0));
+    assert!(
+        !queued_drip.is_finished(),
+        "queued IdleDrip must remain paused until ForegroundLoadGuard drops"
+    );
+
+    drop(load_guard);
+    tokio::time::timeout(std::time::Duration::from_secs(2), queued_drip)
+        .await
+        .expect("queued IdleDrip did not wake after ForegroundLoadGuard dropped")
+        .expect("queued_drip join");
 }

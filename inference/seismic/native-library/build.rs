@@ -26,7 +26,7 @@
 //! tables only where its includer reads them (`Dialect::guarded`), each
 //! under `SEISMIC_TABLES_READ_<TABLE>(ID)`, which the includer defines.
 
-use magnitude_ggml::tables::{CODEBOOKS, GRIDS, GridPoints};
+use magnitude_ggml::tables::{CODEBOOKS, ELASTIC_E2M1_GRID, ELASTIC_OFF8_GRID, GRIDS, GridPoints};
 use seismic_lang::external_tables::RepackTable;
 use seismic_lang::native_name::native_macro;
 use seismic_lang::producer_decl;
@@ -490,7 +490,7 @@ fn producers_header(backend: &str, decl: &producer_decl::Declaration, device: &s
         "// Seismic native library ({backend}): the producer predicates, rendered from\n\
          // `{backend}/producers.decl` by seismic/lang/build.rs.\n\nnamespace producers {{\n\
          {constant} {uint} DIRECT = 0u, PLANE_UNSIGNED = 1u, PLANE = 2u, CARRIED = 3u, PLANE_OFFSET = 4u;\n\
-         {constant} {uint} UNSIGNED = 0u, TWOS = 1u, OFFSET = 2u, ODD = 3u, TABLE = 4u, GRID = 5u, E4M3 = 6u;\n\n"
+         {constant} {uint} UNSIGNED = 0u, TWOS = 1u, OFFSET = 2u, ODD = 3u, TABLE = 4u, GRID = 5u, E4M3 = 6u, TRELLIS = 7u;\n\n"
     );
     for producer in &decl.producers {
         let body = any(producer.patterns.iter().map(&codes).collect());
@@ -552,10 +552,10 @@ fn producers_header(backend: &str, decl: &producer_decl::Declaration, device: &s
 /// hold. GLSL has no templates: the library reaches a bound slot's axes in
 /// `#if` alone, so the predicates are macros, not functions. Its forms
 /// (`DECODED`) are admission's (`forms`), which no library reads. With them,
-/// the NVFP4-operand query `PACKETS_OPERANDS_NVFP4(P)` of an element at
-/// prefix `P`, Metal's and CUDA's `ELEMENT_HAS(P, _OPERANDS_NVFP4)`.
+/// the operand-recipe query `PACKETS_OPERAND_RECIPE(P)` of an element at
+/// prefix `P` (0 rounded, 1 NVFP4 amax/6, 2 NVFP4 four-over-six MAE, 3 MXFP8).
 fn producers_glsl(decl: &producer_decl::Declaration) -> String {
-    const KINDS: [&str; 7] = ["UNSIGNED", "TWOS", "OFFSET", "ODD", "TABLE", "GRID", "E4M3"];
+    const KINDS: [&str; 8] = ["UNSIGNED", "TWOS", "OFFSET", "ODD", "TABLE", "GRID", "E4M3", "TRELLIS"];
     let axis = |name: producer_decl::Axis| format!("AXES(SEISMIC_AXIS_{})", name.name());
     let constant = |domain: producer_decl::Domain, name: &str| format!("SEISMIC_{}_{name}", domain.name());
     let mut text = "// Seismic native library (Vulkan): the producer predicates, rendered from\n\
@@ -602,9 +602,10 @@ fn producers_glsl(decl: &producer_decl::Declaration) -> String {
         let body = std::iter::once(format!("({patterns})")).chain(requires).collect::<Vec<_>>().join(" \\\n    && ");
         writeln!(text, "#define PRODUCERS_{}(AXES) ({body})", producer.name.to_uppercase()).unwrap();
     }
-    text += "\n// Whether products over the element at prefix `P` take NVFP4 activation rows\n\
-             // (the registry's operand recipe): its axes tuple's `OPERANDS_NVFP4`.\n\
-             #define PACKETS_OPERANDS_NVFP4(P) (P(SEISMIC_AXIS_OPERANDS_NVFP4) != 0)\n";
+    text += "\n// The operand recipe of products over the element at prefix `P`\n\
+             // (0 rounded, 1 NVFP4 amax/6, 2 NVFP4 four-over-six MAE, 3 MXFP8):\n\
+             // its axes tuple's `OPERAND_RECIPE`.\n\
+             #define PACKETS_OPERAND_RECIPE(P) P(SEISMIC_AXIS_OPERAND_RECIPE)\n";
     text
 }
 
@@ -685,6 +686,45 @@ fn main() {
                 text += &(dialect.sixteen)(index + 1, codebook.name, values, table_zero);
             }
             text += "\n";
+        }
+        if dialect.file == "tables.cuh" {
+            let e2m1: Vec<String> = ELASTIC_E2M1_GRID.iter().map(|v| format!("0x{v:04x}u")).collect();
+            let mut table = "namespace grids { __device__ const unsigned short elastic_e2m1[1024] = {\n".to_owned();
+            body(&mut table, &e2m1);
+            table += "}; }\n\n";
+            let bf16_of = |v: i32| -> u16 { ((v as f32).to_bits() >> 16) as u16 };
+            let f16_of = |v: i32| -> u16 {
+                if v == 0 {
+                    return 0;
+                }
+                let bits = (v as f32).to_bits();
+                let sign = (bits >> 16) & 0x8000;
+                let exp = (((bits >> 23) & 0xff) as i32 - 127 + 15) as u32;
+                let mant = (bits >> 13) & 0x3ff;
+                (sign | (exp << 10) | mant) as u16
+            };
+            let pack_pairs = |enc: &dyn Fn(i32) -> u16| -> Vec<String> {
+                ELASTIC_OFF8_GRID
+                    .iter()
+                    .map(|&word| {
+                        let b = word.to_le_bytes();
+                        let v0 = enc(i32::from(b[0]) - 8) as u32;
+                        let v1 = enc(i32::from(b[1]) - 8) as u32;
+                        let v2 = enc(i32::from(b[2]) - 8) as u32;
+                        let v3 = enc(i32::from(b[3]) - 8) as u32;
+                        format!("{{0x{:08x}u, 0x{:08x}u}}", v0 | (v1 << 16), v2 | (v3 << 16))
+                    })
+                    .collect()
+            };
+            let bf16 = pack_pairs(&bf16_of);
+            table += "namespace grids { __device__ const uint2 elastic_bf16[1024] = {\n";
+            body(&mut table, &bf16);
+            table += "}; }\n\n";
+            let f16 = pack_pairs(&f16_of);
+            table += "namespace grids { __device__ const uint2 elastic_f16[1024] = {\n";
+            body(&mut table, &f16);
+            table += "}; }\n\n";
+            text += &table;
         }
         text += dialect.end;
         std::fs::write(out.join(dialect.file), text).expect("tables header");

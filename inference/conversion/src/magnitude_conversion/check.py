@@ -26,6 +26,7 @@ import re
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -34,6 +35,15 @@ from conversion.base import LazyTorchTensor, gguf
 from .exact import negative_exp_f32
 from .deepseek41 import DeepseekV41, DeepseekV41DSpark, DeepseekV41Vision
 from .dflash2 import DFlash2Draft, map_dflash2_tensor_name
+from .ergo import (
+    ErgoDSpark,
+    ErgoText,
+    _TRANSPOSE_2D_SUFFIXES,
+    _is_mxfp8_non_routed,
+    map_ergo_dspark_tensor_name,
+    map_ergo_tensor_name,
+    quantize_mxfp8,
+)
 from .glm5next import Glm5Next, Glm5NextVision
 from .inkling2 import (
     Inkling2DSpark,
@@ -44,6 +54,14 @@ from .inkling2 import (
     map_vision_tensor_name,
 )
 from .native import ALIGNMENT, Native, check_operand_recipes, scale_name
+from .nemochonk import (
+    NemoChonkText,
+    NemoChonkVision,
+    fp8_round_bf16,
+    map_vision_tensor_name as map_nemochonk_vision_tensor_name,
+    quantize_with_qscale,
+    reorder_gdp_updates,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -51,8 +69,9 @@ T = gguf.GGMLQuantizationType
 _CHUNK = 1 << 28
 _RAW = {torch.bfloat16: T.BF16, torch.float16: T.F16, torch.float32: T.F32}  # checkpoint types stored as they are
 Model = (
-    DeepseekV41 | DeepseekV41DSpark | DeepseekV41Vision | DFlash2Draft | Glm5Next | Glm5NextVision
-    | Inkling2Text | Inkling2DSpark | Inkling2Vision
+    DeepseekV41 | DeepseekV41DSpark | DeepseekV41Vision | DFlash2Draft | ErgoText | ErgoDSpark
+    | Glm5Next | Glm5NextVision | Inkling2Text | Inkling2DSpark | Inkling2Vision
+    | NemoChonkText | NemoChonkVision
 )
 
 
@@ -391,6 +410,181 @@ def _inkling2_expected(model: Inkling2Text | Inkling2DSpark | Inkling2Vision,
             add(gguf_name, Expected(qtype, ref.shape, _once(lambda r=ref: _raw(r.load()))))
 
 
+def _ergo_expected(model: ErgoText | ErgoDSpark, add: Callable[[str, Expected], None]) -> None:
+    """Independent byte-exact expectations for Ergo text and Ergo DSpark GGUFs."""
+    if isinstance(model, ErgoDSpark):
+        for name, ref in model.tensors.items():
+            add(
+                map_ergo_dspark_tensor_name(name),
+                Expected(_RAW[ref.dtype], ref.shape, _once(lambda r=ref: _raw(r.load()))),
+            )
+        return
+
+    q_rows = model.num_heads * model.head_dim
+    kv_rows = model.num_kv_heads * model.head_dim
+    for orig_name, (new_bid, ref) in model.wqkv_tensors.items():
+        splits = (
+            (f"blk.{new_bid}.attn_q.weight", 0, q_rows),
+            (f"blk.{new_bid}.attn_k.weight", q_rows, q_rows + kv_rows),
+            (f"blk.{new_bid}.attn_v.weight", q_rows + kv_rows, q_rows + 2 * kv_rows),
+        )
+        for gguf_name, start, end in splits:
+            shape = (end - start, model.hidden_size)
+            if model.non_routed_quant == "mxfp8":
+                add(gguf_name, Expected(
+                    T.F8_E4M3, shape, _once(lambda r=ref, s=start, e=end: quantize_mxfp8(r.load()[s:e])[0].reshape(-1))
+                ))
+                add(scale_name(gguf_name), Expected(
+                    T.I8, (shape[0], shape[1] // 32),
+                    _once(lambda r=ref, s=start, e=end: quantize_mxfp8(r.load()[s:e])[1].view(np.uint8).reshape(-1)),
+                ))
+            else:
+                add(gguf_name, Expected(
+                    _RAW[ref.dtype], shape, _once(lambda r=ref, s=start, e=end: _raw(r.load()[s:e]))
+                ))
+
+    for orig_name, (new_bid, ref) in model.dense_tensors.items():
+        gguf_name, _ = map_ergo_tensor_name(orig_name, new_bid)
+        transpose_2d = orig_name.endswith(_TRANSPOSE_2D_SUFFIXES)
+        transpose_3d = orig_name.endswith((".feed_forward.up_proj", ".feed_forward.down_proj")) and len(ref.shape) == 3
+        if transpose_2d:
+            out_shape: tuple[int, ...] = (ref.shape[1], ref.shape[0])
+            load_fn = lambda r=ref: r.load().transpose(0, 1).contiguous()
+        elif transpose_3d:
+            out_shape = (ref.shape[0], ref.shape[2], ref.shape[1])
+            load_fn = lambda r=ref: r.load().transpose(1, 2).contiguous()
+        else:
+            out_shape = ref.shape
+            load_fn = lambda r=ref: r.load()
+
+        if model.non_routed_quant == "mxfp8" and _is_mxfp8_non_routed(gguf_name):
+            add(gguf_name, Expected(
+                T.F8_E4M3, out_shape, _once(lambda fn=load_fn: quantize_mxfp8(fn())[0].reshape(-1))
+            ))
+            add(scale_name(gguf_name), Expected(
+                T.I8, (out_shape[0], out_shape[1] // 32),
+                _once(lambda fn=load_fn: quantize_mxfp8(fn())[1].view(np.uint8).reshape(-1)),
+            ))
+        else:
+            add(gguf_name, Expected(_RAW[ref.dtype], out_shape, _once(lambda fn=load_fn: _raw(fn()))))
+
+    for spec in model.mxfp4_experts.values():
+        experts = spec.shape[0]
+
+        def mxfp4_chunks(s=spec, n_exp=experts) -> Iterator[np.ndarray]:
+            for e in range(n_exp):
+                packed = s.weight.load_expert(e).view(torch.uint8).numpy()
+                scales = s.scale.load_expert(e).view(torch.uint8).numpy()
+                yield mxfp4_blocks(packed, scales)
+
+        add(spec.gguf_name, Expected(T.MXFP4, spec.shape, mxfp4_chunks))
+
+
+def _nemochonk_expected(model: NemoChonkText | NemoChonkVision, add: Callable[[str, Expected], None]) -> None:
+    if isinstance(model, NemoChonkVision):
+        for name, ref in model.vision_tensors.items():
+            add(
+                map_nemochonk_vision_tensor_name(name),
+                Expected(_RAW[ref.dtype], ref.shape, _once(lambda r=ref: _raw(r.load()))),
+            )
+        if model.tok_embd_ref is not None:
+            tok_ref = model.tok_embd_ref
+            for tok_id, gguf_name in (
+                (model.img_break_tok_id, gguf.TENSOR_NAMES[gguf.MODEL_TENSOR.V_TOK_EMBD_IMG_BREAK]),
+                (model.img_end_tok_id, gguf.TENSOR_NAMES[gguf.MODEL_TENSOR.V_TOK_EMBD_IMG_END]),
+            ):
+                if tok_id >= 0:
+                    def _row(r=tok_ref, idx=tok_id) -> np.ndarray:
+                        from safetensors import safe_open
+                        with safe_open(r.file, framework="pt") as f:
+                            return _raw(f.get_slice(r.source_name)[idx].contiguous())
+                    add(gguf_name, Expected(_RAW[tok_ref.dtype], (model.n_embd_text,), _once(_row)))
+        return
+
+    h_qk, n_hh = model.n_qk_heads, model.num_householder
+    qblock = model.qblock_in
+    for spec in model.weight_specs:
+        if spec.qscale is not None and not model.bf16_trunk:
+            rows, cols = spec.ref.shape
+
+            def _qpair(s=spec):
+                assert s.qscale is not None
+                wt = s.ref.load()
+                qs = s.qscale.load()
+                if s.reorder_gdp:
+                    wt = reorder_gdp_updates(wt, h_qk, n_hh)
+                    qs = reorder_gdp_updates(qs, h_qk, n_hh)
+                return quantize_with_qscale(s.source_name, wt, qs, block_size_in=qblock)
+
+            add(spec.gguf_name, Expected(T.F8_E4M3, (rows, cols), _once(lambda fn=_qpair: fn()[0].reshape(-1))))
+            add(
+                scale_name(spec.gguf_name),
+                Expected(T.I8, (rows, cols // qblock), _once(lambda fn=_qpair: fn()[1].view(np.uint8).reshape(-1))),
+            )
+        else:
+            if spec.kind == "retention_logit":
+                s = spec.ref.shape[0]
+                out_shape: tuple[int, ...] = (s, s)
+                qtype = T.F32
+            elif spec.kind in ("read_logit", "write_logit", "a_log", "f32"):
+                out_shape = spec.ref.shape
+                qtype = T.F32
+            else:
+                out_shape = spec.ref.shape
+                qtype = _RAW[spec.ref.dtype]
+
+            def _load_weight(sp=spec) -> np.ndarray:
+                t = sp.ref.load()
+                if sp.kind == "read_logit":
+                    return _raw(torch.sigmoid(t.float()))
+                if sp.kind == "write_logit":
+                    return _raw(2.0 * torch.sigmoid(t.float()))
+                if sp.kind == "retention_logit":
+                    return _raw(torch.diag(1.0 - model.max_forget * torch.sigmoid(-t.float())))
+                if sp.kind == "a_log":
+                    return negative_exp_f32(t.float().numpy()).view(np.uint8).reshape(-1)
+                if sp.kind == "f32":
+                    return _raw(t.float())
+                if sp.qscale is not None and model.bf16_trunk:
+                    t = fp8_round_bf16(sp.source_name, t, sp.qscale.load(), block_size_in=qblock)
+                if sp.reorder_gdp:
+                    t = reorder_gdp_updates(t, h_qk, n_hh)
+                return _raw(t)
+
+            add(spec.gguf_name, Expected(qtype, out_shape, _once(_load_weight)))
+
+    for cspec in model.conv_specs:
+        def _conv(cs=cspec) -> np.ndarray:
+            q = cs.q.load().float()
+            k = reorder_gdp_updates(cs.k.load().float(), h_qk, n_hh)
+            v = reorder_gdp_updates(cs.v.load().float(), h_qk, n_hh)
+            return _raw(torch.cat((q, k, v), dim=0))
+        add(cspec.gguf_name, Expected(T.F32, cspec.shape, _once(_conv)))
+
+    for mspec in model.mxfp4_specs:
+        def _mxfp4_chunks(ms=mspec) -> Iterator[np.ndarray]:
+            from safetensors import safe_open
+            handles: dict[Path, Any] = {}
+            try:
+                for w_ref, s_ref in ms.experts:
+                    wf = handles.get(w_ref.file)
+                    if wf is None:
+                        wf = safe_open(w_ref.file, framework="pt")
+                        handles[w_ref.file] = wf
+                    sf = handles.get(s_ref.file)
+                    if sf is None:
+                        sf = safe_open(s_ref.file, framework="pt")
+                        handles[s_ref.file] = sf
+                    yield mxfp4_blocks(
+                        wf.get_tensor(w_ref.source_name).view(torch.uint8).numpy(),
+                        sf.get_tensor(s_ref.source_name).view(torch.uint8).numpy(),
+                    )
+            finally:
+                for h in handles.values():
+                    h.__exit__(None, None, None)
+        add(mspec.gguf_name, Expected(T.MXFP4, mspec.shape, _mxfp4_chunks))
+
+
 def expected_tensors(model: Model) -> dict[str, Expected]:
     out: dict[str, Expected] = {}
 
@@ -398,6 +592,14 @@ def expected_tensors(model: Model) -> dict[str, Expected]:
         if name in out:
             raise ValueError(f"two sources for {name}")
         out[name] = e
+
+    if isinstance(model, (NemoChonkText, NemoChonkVision)):
+        _nemochonk_expected(model, add)
+        return out
+
+    if isinstance(model, (ErgoText, ErgoDSpark)):
+        _ergo_expected(model, add)
+        return out
 
     if isinstance(model, DFlash2Draft):
         for name, ref in model.tensors.items():
@@ -521,10 +723,10 @@ def check(model: Model, first_shard: Path, only: frozenset[int] | None = None) -
 
     if field(gguf.Keys.General.SOURCE_REPO_URL) != model._source_repo_url:
         raise ValueError(f"general.source.repo_url is {field(gguf.Keys.General.SOURCE_REPO_URL)!r}")
-    if isinstance(model, Inkling2Text):
+    if isinstance(model, (Inkling2Text, ErgoText, NemoChonkText)):
         if field(gguf.Keys.General.FILE_TYPE) != model.file_type:
             raise ValueError(f"general.file_type is {field(gguf.Keys.General.FILE_TYPE)}, {model.file_type!r} expected")
-    elif isinstance(model, (DFlash2Draft, Inkling2DSpark, Inkling2Vision)):
+    elif isinstance(model, (DFlash2Draft, ErgoDSpark, Inkling2DSpark, Inkling2Vision, NemoChonkVision)):
         if field(gguf.Keys.General.FILE_TYPE) != gguf.LlamaFileType.MOSTLY_BF16:
             raise ValueError(f"general.file_type is {field(gguf.Keys.General.FILE_TYPE)}, MOSTLY_BF16 expected")
     elif (file_type := RULES[type(model)].file_type) is not None:

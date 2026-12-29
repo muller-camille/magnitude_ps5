@@ -471,6 +471,8 @@ fn readout_project_rows_parity_all_backends() {
         ("S", 32000),
         ("I", 0),
         ("WS", 0),
+        ("RHT", 0),
+        ("COARSE", 0),
     ];
     assert_contract_parity::<magnitude_kernels::readout_project_rows::Entry>(
         "readout_project_rows/bf16",
@@ -481,6 +483,22 @@ fn readout_project_rows_parity_all_backends() {
         "readout_project_rows/q4k",
         &[("A", bf16), ("OW", q4k)],
         &dims,
+    );
+    let el6 = Element::named("el6").expect("el6 registered");
+    let coarse_dims = [
+        ("O", 4),
+        ("V", 32000),
+        ("D", 2048),
+        ("S", 32000),
+        ("I", 0),
+        ("WS", 0),
+        ("RHT", 1),
+        ("COARSE", 1),
+    ];
+    assert_contract_parity::<magnitude_kernels::readout_project_rows::Entry>(
+        "readout_project_rows/el6_coarse",
+        &[("A", bf16), ("OW", el6)],
+        &coarse_dims,
     );
 }
 
@@ -798,6 +816,13 @@ fn contract_node_shape_presence_matches_native_implementation_all_entries() {
         kimi_delta_rows,
         kimi_delta_step,
         kimi_delta_chunk,
+        delta_product_project,
+        delta_product_advance,
+        delta_product_rows,
+        delta_product_step,
+        delta_product_chunk,
+        delta_product_project_convolved,
+        delta_product_step_convolved,
         post_norm_residual,
         moe_tail,
         per_layer_inputs,
@@ -883,6 +908,7 @@ fn contract_node_shape_presence_matches_native_implementation_all_entries() {
         collapse,
         stream_collapse,
         stream_join,
+        stream_read_static,
         repeat_rows,
         gathered_bucket,
         gathered_row,
@@ -901,6 +927,7 @@ fn contract_node_shape_presence_matches_native_implementation_all_entries() {
         vision_gated_convolution,
         vision_pool,
         vision_position,
+        vision_frame,
         matmul,
         argmax_row,
         attention_update,
@@ -952,12 +979,52 @@ fn contract_node_shape_presence_matches_native_implementation_all_entries() {
         gate_up_choice,
         guess_chain,
         name_entry,
+        owned_expert,
         publish_front,
         routed_gate_up_part,
         routed_stage_host,
         select_route,
         stands,
         weight_word,
+        attention_rel_bias,
+        block_attn_res_mix,
+        block_attn_res_mix_norm,
+        block_fwht_256,
+        causal_short_conv,
+        draft_select_chain,
+        e4m3,
+        gated_post_norm_residual,
+        head_l2_clip,
+        inkling_head_prep,
+        message_gate_mix,
+        message_gate_mix_norm,
+        mxfp8_row,
+        mxfp8_scale,
+        nvfp4_fouroversix_mae_row,
+        nvfp4_global_for,
+        project_segments,
+        rel_bias_project,
+        rht_sign,
+        rht_splitmix64,
+        rms_concat,
+        rms_concat_project,
+        rnn_markov_gate,
+        routed_down_norm_combine,
+        routed_expert_norm,
+        routed_own_routes,
+        routed_own_sources,
+        routed_up_part,
+        select_unit_segments,
+        up_choice,
+        apply_static_rht,
+        gated_delta_project_impl,
+        gated_delta_splice_ab,
+        glu_rows,
+        rht_fixed_mask_word,
+        scale_inject,
+        stream_group_rms,
+        stream_mix_activate,
+        stream_mix_up_collapse,
     );
 
     let module = magnitude_kernels::module().expect("bundle decodes cleanly");
@@ -1027,6 +1094,11 @@ fn canonical_default_gaps_are_closed() {
             ("XS", 0),
             ("TR", 0),
             ("NO", 0),
+            ("DS", 0),
+            ("DR", 0),
+            ("SDS", 0),
+            ("RHT", 0),
+            ("SRHT", 0),
         ],
     )
     .expect("CUDA routed_output defaults resolve");
@@ -1048,6 +1120,8 @@ fn canonical_default_gaps_are_closed() {
             ("F", 2304),
             ("XS", 0),
             ("TR", 0),
+            ("DS", 0),
+            ("DR", 0),
         ],
     )
     .expect("CUDA routed_down wide-SM defaults resolve");
@@ -1210,10 +1284,13 @@ fn canonical_default_gaps_are_closed() {
             ("K", 8),
             ("F", 2048),
             ("GS", 0),
+            ("GR", 0),
             ("US", 0),
+            ("UR", 0),
             ("XS", 0),
             ("TR", 0),
             ("LB", 0),
+            ("RHT", 0),
         ],
     )
     .expect("CUDA routed_gate_up defaults resolve");
@@ -1247,10 +1324,13 @@ fn canonical_default_gaps_are_closed() {
             ("K", 6),
             ("F", 2304),
             ("GS", 0),
+            ("GR", 0),
             ("US", 0),
+            ("UR", 0),
             ("XS", 0),
             ("TR", 0),
             ("LB", 0),
+            ("RHT", 0),
         ],
     )
     .expect("CUDA routed_gate_up H=5120 defaults resolve");
@@ -1267,10 +1347,13 @@ fn canonical_default_gaps_are_closed() {
             ("K", 6),
             ("F", 2304),
             ("GS", 0),
+            ("GR", 0),
             ("US", 0),
+            ("UR", 0),
             ("XS", 0),
             ("TR", 0),
             ("LB", 0),
+            ("RHT", 0),
         ],
     )
     .expect("CUDA routed_gate_up H=5120 wide-SM defaults resolve");
@@ -1287,10 +1370,13 @@ fn canonical_default_gaps_are_closed() {
             ("K", 10),
             ("F", 640),
             ("GS", 0),
+            ("GR", 0),
             ("US", 0),
+            ("UR", 0),
             ("XS", 0),
             ("TR", 0),
             ("LB", 0),
+            ("RHT", 0),
         ],
     )
     .expect("CUDA routed_gate_up H=2560 defaults resolve");
@@ -1308,18 +1394,25 @@ fn canonical_default_gaps_are_closed() {
             ("F", 2304),
             ("XS", 0),
             ("TR", 0),
+            ("DS", 0),
+            ("DR", 0),
         ],
     )
     .expect("CUDA routed_down defaults resolve");
     assert_eq!(param_value(&cuda_down, "KSPLIT"), 1);
 
-    // 5c. CUDA dense single: long-K under-tiled projections (K >= 8192, GEMM_TILES * G < units)
-    //     default to SPLIT=2, and GEMV KSPLIT targets 2 * units blocks.
+    // 5c. CUDA dense: long-K under-tiled single projections (K >= 8192, GEMM_TILES * G < units)
+    //     default to SPLIT=2. GEMV KSPLIT targets 2 * units blocks by default, and for
+    //     non-paired (SERVED == 1) large-K projections raises the target by +2 * units at
+    //     K / P >= KSPLIT * 2048 and another +2 * units at K / P >= KSPLIT * 4096:
+    //     - single K=4096 (G=8, N=1024, 128 blocks at KSPLIT=2 < 4 * 48 = 192) promotes to KSPLIT=4;
+    //     - single K=2048 (same grid, below K >= 4096) stays at KSPLIT=2 (128 >= 2 * 48 = 96);
+    //     - paired K=4096 (dense_expand F=8192, SERVED=2, 128 blocks at KSPLIT=2) stays at KSPLIT=2.
     let cuda_attn_out = magnitude_kernels::attention_output::Entry::contract_default_params(
         BackendName::Cuda,
         Some(&cuda_dev),
         &[("A", bf16), ("OW", bf16)],
-        &[("M", 512), ("D", 5120), ("SN", 4), ("IN", 20), ("Q", 8), ("W", 1024), ("OS", 0), ("OB", 0)],
+        &[("M", 512), ("D", 5120), ("SN", 4), ("IN", 20), ("Q", 8), ("W", 1024), ("OS", 0), ("OB", 0), ("RHT", 0)],
     )
     .expect("CUDA attention_output defaults resolve");
     assert_eq!(param_value(&cuda_attn_out, "SPLIT"), 2);
@@ -1330,9 +1423,40 @@ fn canonical_default_gaps_are_closed() {
         &[("A", bf16), ("W", bf16), ("Y", bf16)],
         &[("M", 4), ("G", 8), ("K", 4096), ("N", 1024), ("WS", 0), ("WB", 0)],
     )
-    .expect("CUDA project_rows G=8 defaults resolve");
-    assert_eq!(param_value(&cuda_proj_g8, "KSPLIT"), 2);
+    .expect("CUDA project_rows G=8 K=4096 defaults resolve");
+    assert_eq!(param_value(&cuda_proj_g8, "KSPLIT"), 4);
     assert_eq!(param_value(&cuda_proj_g8, "SPLIT"), 1);
+
+    let cuda_proj_g8_k2048 = magnitude_kernels::project_rows::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&cuda_dev),
+        &[("A", bf16), ("W", bf16), ("Y", bf16)],
+        &[("M", 4), ("G", 8), ("K", 2048), ("N", 1024), ("WS", 0), ("WB", 0)],
+    )
+    .expect("CUDA project_rows G=8 K=2048 defaults resolve");
+    assert_eq!(param_value(&cuda_proj_g8_k2048, "KSPLIT"), 2);
+    assert_eq!(param_value(&cuda_proj_g8_k2048, "SPLIT"), 1);
+
+    let cuda_dense_expand_k4096 = magnitude_kernels::dense_expand::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&cuda_dev),
+        &[("NW", Element::f32()), ("GW", bf16), ("UW", bf16), ("A", bf16)],
+        &[
+            ("M", 4),
+            ("O", 4),
+            ("H", 4096),
+            ("PT", 1),
+            ("NM", 4096),
+            ("F", 8192),
+            ("GS", 0),
+            ("US", 0),
+            ("GB", 0),
+            ("UB", 0),
+            ("LB", 0),
+        ],
+    )
+    .expect("CUDA dense_expand K=4096 defaults resolve");
+    assert_eq!(param_value(&cuda_dense_expand_k4096, "KSPLIT"), 2);
 
     let metal_down_k8 = magnitude_kernels::routed_down::Entry::contract_default_params(
         BackendName::Metal,
@@ -1346,6 +1470,8 @@ fn canonical_default_gaps_are_closed() {
             ("F", 1536),
             ("XS", 0),
             ("TR", 0),
+            ("DS", 0),
+            ("DR", 0),
         ],
     )
     .expect("Metal routed_down K=8 F=1536 defaults resolve");
@@ -1365,6 +1491,8 @@ fn canonical_default_gaps_are_closed() {
             ("F", 1536),
             ("XS", 0),
             ("TR", 0),
+            ("DS", 0),
+            ("DR", 0),
         ],
     )
     .expect("Metal routed_down K=4 F=1536 defaults resolve");
@@ -1388,6 +1516,11 @@ fn canonical_default_gaps_are_closed() {
             ("XS", 0),
             ("TR", 0),
             ("NO", 0),
+            ("DS", 0),
+            ("DR", 0),
+            ("SDS", 0),
+            ("RHT", 0),
+            ("SRHT", 0),
         ],
     )
     .expect("Metal routed_output defaults resolve");
@@ -1406,10 +1539,13 @@ fn canonical_default_gaps_are_closed() {
             ("K", 8),
             ("F", 1536),
             ("GS", 0),
+            ("GR", 0),
             ("US", 0),
+            ("UR", 0),
             ("XS", 0),
             ("TR", 0),
             ("LB", 0),
+            ("RHT", 0),
         ],
     )
     .expect("Metal routed_gate_up defaults resolve");
@@ -1435,10 +1571,13 @@ fn canonical_default_gaps_are_closed() {
             ("K", 10),
             ("F", 640),
             ("GS", 0),
+            ("GR", 0),
             ("US", 0),
+            ("UR", 0),
             ("XS", 0),
             ("TR", 0),
             ("LB", 0),
+            ("RHT", 0),
         ],
     )
     .expect("Metal M2 routed_gate_up defaults resolve");
@@ -1461,6 +1600,11 @@ fn canonical_default_gaps_are_closed() {
             ("XS", 0),
             ("TR", 0),
             ("NO", 0),
+            ("DS", 0),
+            ("DR", 0),
+            ("SDS", 0),
+            ("RHT", 0),
+            ("SRHT", 0),
         ],
     )
     .expect("Metal M2 routed_output defaults resolve");
@@ -1506,9 +1650,12 @@ fn metal_routed_decode_narrow_vs_gathered_defaults() {
                 ("F", 640),
                 ("GS", 0),
                 ("US", 0),
+                ("GR", 0),
+                ("UR", 0),
                 ("XS", 0),
                 ("TR", 0),
                 ("LB", 0),
+                ("RHT", 0),
             ],
         )
         .expect("Metal q2g64 routed_gate_up defaults resolve");
@@ -1534,6 +1681,11 @@ fn metal_routed_decode_narrow_vs_gathered_defaults() {
                 ("XS", 0),
                 ("TR", 0),
                 ("NO", 0),
+                ("DS", 0),
+                ("DR", 0),
+                ("SDS", 0),
+                ("RHT", 0),
+                ("SRHT", 0),
             ],
         )
         .expect("Metal q2g64/iq4g32s routed_output defaults resolve");
@@ -1559,9 +1711,12 @@ fn metal_routed_decode_narrow_vs_gathered_defaults() {
                     ("F", 1152),
                     ("GS", 0),
                     ("US", 0),
+                    ("GR", 0),
+                    ("UR", 0),
                     ("XS", 0),
                     ("TR", 0),
                     ("LB", 0),
+                    ("RHT", 0),
                 ],
             )
             .unwrap_or_else(|e| panic!("Metal {label} routed_gate_up defaults resolve: {e:?}"));
@@ -1581,6 +1736,8 @@ fn metal_routed_decode_narrow_vs_gathered_defaults() {
                     ("F", 1152),
                     ("XS", 0),
                     ("TR", 0),
+                    ("DS", 0),
+                    ("DR", 0),
                 ],
             )
             .unwrap_or_else(|e| panic!("Metal {label} routed_down defaults resolve: {e:?}"));
@@ -1619,10 +1776,13 @@ fn cuda_routed_gather_ksplit_defaults() {
         ("K", 8),
         ("F", 1152),
         ("GS", 0),
+        ("GR", 0),
         ("US", 0),
+        ("UR", 0),
         ("XS", 0),
         ("TR", 0),
         ("LB", 0),
+        ("RHT", 0),
     ];
     let gate_up_5090 = magnitude_kernels::routed_gate_up::Entry::contract_default_params(
         BackendName::Cuda,
@@ -1651,6 +1811,8 @@ fn cuda_routed_gather_ksplit_defaults() {
         ("F", 1152),
         ("XS", 0),
         ("TR", 0),
+        ("DS", 0),
+        ("DR", 0),
     ];
     let down_5090 = magnitude_kernels::routed_down::Entry::contract_default_params(
         BackendName::Cuda,
@@ -1683,10 +1845,13 @@ fn cuda_routed_gather_ksplit_defaults() {
             ("K", 2),
             ("F", 256),
             ("GS", 0),
+            ("GR", 0),
             ("US", 0),
+            ("UR", 0),
             ("XS", 0),
             ("TR", 0),
             ("LB", 0),
+            ("RHT", 0),
         ],
     )
     .expect("CUDA routed_gate_up small defaults resolve");
@@ -1869,8 +2034,9 @@ fn canonical_decode_defaults_avoid_reg_spill_and_multi_trap() {
     assert_eq!(param_value(&floor_k8v4, "QREG"), 0);
 
     // CUDA dense attention_decode (W=128 DFlash2): uses MATRIX=0 vector form
-    // with 4x-narrower PARTS rather than register-spilling MATRIX=1 defaults;
-    // W=256 dense uses MATRIX=1 with WARPS=2, COLUMNS=4, QREG=0.
+    // rather than register-spilling MATRIX=1 defaults; W=256 dense uses
+    // MATRIX=1 with WARPS=2, COLUMNS=4, QREG=0. Both follow `KV * PARTS >=
+    // 2 * device.units` (`PARTS=192` at `KV=2, units=170`).
     let dflash_dense = magnitude_kernels::attention_decode::Entry::contract_default_params(
         BackendName::Cuda,
         Some(&cuda_100k),
@@ -1899,7 +2065,7 @@ fn canonical_decode_defaults_avoid_reg_spill_and_multi_trap() {
     .expect("CUDA W=128 attention_decode defaults resolve");
     assert_eq!(param_value(&dflash_dense, "MATRIX"), 0);
     assert_eq!(param_value(&dflash_dense, "WARPS"), 4);
-    assert_eq!(param_value(&dflash_dense, "PARTS"), 24);
+    assert_eq!(param_value(&dflash_dense, "PARTS"), 192);
 
     let wide_dense = magnitude_kernels::attention_decode::Entry::contract_default_params(
         BackendName::Cuda,
@@ -1931,7 +2097,7 @@ fn canonical_decode_defaults_avoid_reg_spill_and_multi_trap() {
     assert_eq!(param_value(&wide_dense, "WARPS"), 2);
     assert_eq!(param_value(&wide_dense, "COLUMNS"), 4);
     assert_eq!(param_value(&wide_dense, "QREG"), 0);
-    assert_eq!(param_value(&wide_dense, "PARTS"), 96);
+    assert_eq!(param_value(&wide_dense, "PARTS"), 192);
 
     // Metal k8v4 (G=8, W=256): defaults TOKENS=2 with MATRIX=1 so M>=2 verify
     // skips `partial_multi` and packs 2 rows per TG; wide G=16 keeps TOKENS=1.
@@ -1980,4 +2146,344 @@ fn canonical_decode_defaults_avoid_reg_spill_and_multi_trap() {
     assert_eq!(param_value(&metal_k8v4_g16, "MATRIX"), 1);
     assert_eq!(param_value(&metal_k8v4_g16, "TOKENS"), 1);
     assert_eq!(param_value(&metal_k8v4_g16, "HEAD_BAND"), 0);
+}
+
+#[test]
+fn cuda_shared_row_respects_device_smem_limit() {
+    let bf16 = Element::bf16();
+    let f32_el = Element::f32();
+    let nvfp4a4 = Element::stored("nvfp4g16a4", seismic::Layout::Mma16).unwrap();
+    let iq1s = Element::stored("iq1s", seismic::Layout::Mma16).unwrap();
+
+    let cuda_48k = OverrideDevice {
+        backend: BackendName::Cuda,
+        overrides: &[
+            ("units", 28),
+            ("shared_bytes_per_group", 49152),
+            ("shared_bytes_per_unit", 49152),
+            ("max_group_threads", 1024),
+            ("fp4_mma", 0),
+        ],
+    };
+    let cuda_64k = OverrideDevice {
+        backend: BackendName::Cuda,
+        overrides: &[
+            ("units", 40),
+            ("shared_bytes_per_group", 65536),
+            ("shared_bytes_per_unit", 65536),
+            ("max_group_threads", 1024),
+            ("fp4_mma", 0),
+        ],
+    };
+    let cuda_5090 = OverrideDevice {
+        backend: BackendName::Cuda,
+        overrides: &[
+            ("units", 170),
+            ("shared_bytes_per_group", 101376),
+            ("shared_bytes_per_unit", 102400),
+            ("max_group_threads", 1024),
+            ("fp4_mma", 1),
+        ],
+    };
+
+    fn inspect_launches<E: EntryContract>(
+        device: &OverrideDevice,
+        elements: &[(&str, Element)],
+        dims: &[(&str, u64)],
+    ) -> (Vec<(String, u64)>, u64) {
+        let imp = seismic::generated::native_implementation_at::<E>(BackendName::Cuda, elements)
+            .expect("bundle decodes")
+            .expect("CUDA implementation present");
+        let on_dev = imp.at_device(device);
+        let params = E::contract_default_params(BackendName::Cuda, Some(device), elements, dims)
+            .expect("defaults resolve");
+        let sizing = E::contract_sizing(BackendName::Cuda, Some(device), elements, dims, &params)
+            .expect("sizing resolves");
+        let dim_lookup = |name: &str| dims.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
+        let param_lookup = |name: &str| params.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
+        let mut active = Vec::new();
+        for launch in &on_dev.launches {
+            let is_active = match &launch.when {
+                None => true,
+                Some(cond) => cond.holds(&dim_lookup, &param_lookup).expect("when evaluates"),
+            };
+            if is_active {
+                let shared = launch
+                    .shared_bytes
+                    .evaluate(&dim_lookup, &param_lookup)
+                    .expect("shared_bytes evaluates");
+                active.push((launch.kernel.clone(), shared));
+            }
+        }
+        (active, sizing.active_launches)
+    }
+
+    // 1. Ergo-DSpark-BF16 exact fc.weight shape: K=40960, N=8192, M=1 on RTX 5090 (101376 B)
+    //    and on 48 KiB / 64 KiB GPUs: dynamic shared_bytes MUST be 0, and BF16 plain skips stage.
+    let ergo_dims = [("M", 1), ("G", 1), ("K", 40960), ("N", 8192), ("WS", 0), ("WB", 0), ("RHT", 0)];
+    let bf16_elems = [("A", bf16), ("W", bf16), ("Y", bf16)];
+    for (label, dev) in [("48k", &cuda_48k), ("64k", &cuda_64k), ("5090", &cuda_5090)] {
+        let (launches, count) =
+            inspect_launches::<magnitude_kernels::project_rows::Entry>(dev, &bf16_elems, &ergo_dims);
+        assert_eq!(count, 1, "project_rows BF16 K=40960 M=1 ({label}): plain skips stage");
+        assert_eq!(
+            launches,
+            vec![("project_rows_gemv".to_owned(), 0)],
+            "project_rows BF16 K=40960 M=1 ({label}): zero dynamic SMEM fallback"
+        );
+    }
+
+    // 2. Wide NVFP4 W4A4 weight (OPERANDS=1, unbiased -> 4 B/pair):
+    //    K=40960 fits in shared_row (81920 + 9216 = 91136 <= 101376), while K=49152
+    //    (98304 + 9216 = 107520 > 101376) emits stage + zero-SMEM gemv at M=1.
+    let nvfp4_40k_dims = [("M", 1), ("G", 1), ("K", 40960), ("N", 8192), ("WS", 1), ("WB", 0), ("RHT", 0)];
+    let nvfp4_48k_dims = [("M", 1), ("G", 1), ("K", 49152), ("N", 8192), ("WS", 1), ("WB", 0), ("RHT", 0)];
+    let nvfp4_elems = [("A", bf16), ("W", nvfp4a4), ("Y", bf16)];
+    let (launches_40k, count_40k) =
+        inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &nvfp4_elems, &nvfp4_40k_dims);
+    assert_eq!(count_40k, 1, "project_rows NVFP4 W4A4 K=40960 M=1: unbiased 4 B/pair fits in shared_row");
+    assert_eq!(launches_40k, vec![("project_rows_gemv".to_owned(), 81920)]);
+    let (launches, count) =
+        inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &nvfp4_elems, &nvfp4_48k_dims);
+    assert_eq!(count, 2, "project_rows NVFP4 W4A4 K=49152 M=1: emits stage + gemv");
+    assert_eq!(
+        launches,
+        vec![
+            ("project_rows_stage".to_owned(), 0),
+            ("project_rows_gemv".to_owned(), 0),
+        ]
+    );
+
+    // 3. Moderate K=16384 BF16 (unbiased plain -> 4 B/pair, capped by HALF_SM_SHARED=51200):
+    //    fits on RTX 5090 (shared_row = 32768 B, total 41984 <= 51200), falls back to 0 on 48 KiB GPU
+    //    (41984 > 24576). Biased q4g32 (5 B/pair) keeps 40960 B on RTX 5090.
+    let k16k_dims = [("M", 1), ("G", 1), ("K", 16384), ("N", 8192), ("WS", 0), ("WB", 0), ("RHT", 0)];
+    let (l_5090, _) =
+        inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &bf16_elems, &k16k_dims);
+    assert_eq!(l_5090, vec![("project_rows_gemv".to_owned(), 32768)]);
+    let (l_48k, _) =
+        inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_48k, &bf16_elems, &k16k_dims);
+    assert_eq!(l_48k, vec![("project_rows_gemv".to_owned(), 0)]);
+    let q4g32 = Element::stored("q4g32", seismic::Layout::Mma16).unwrap();
+    let q4g32_elems = [("A", bf16), ("W", q4g32), ("Y", bf16)];
+    let (l_q4g32, _) =
+        inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &q4g32_elems, &k16k_dims);
+    assert_eq!(l_q4g32, vec![("project_rows_gemv".to_owned(), 40960)]);
+
+    // 4. Grid weight (iq1s, 16 KiB static table) at K=32768 on RTX 5090:
+    //    65536 + 9216 + 16384 = 91136 > 51200 -> must fall back to 0 dynamic SMEM!
+    let k32k_dims = [("M", 1), ("G", 1), ("K", 32768), ("N", 8192), ("WS", 0), ("WB", 0), ("RHT", 0)];
+    let iq1s_elems = [("A", bf16), ("W", iq1s), ("Y", bf16)];
+    let (l_iq1s, _) =
+        inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &iq1s_elems, &k32k_dims);
+    assert_eq!(l_iq1s, vec![("project_rows_gemv".to_owned(), 0)]);
+
+    // 5. RMS prologue (dense_up, unbiased -> 4 B/pair): K=40960 fits in shared_row (91136 <= 101376),
+    //    while K=49152 (107520 > 101376) emits stage + zero-SMEM gemv.
+    let up_dims_48k = [
+        ("M", 1),
+        ("O", 1),
+        ("H", 49152),
+        ("PT", 1),
+        ("NM", 49152),
+        ("F", 8192),
+        ("US", 0),
+    ];
+    let up_elems = [("NW", f32_el), ("UW", bf16), ("A", bf16)];
+    let (l_up, up_count) =
+        inspect_launches::<magnitude_kernels::dense_up::Entry>(&cuda_5090, &up_elems, &up_dims_48k);
+    assert_eq!(up_count, 2, "dense_up K=49152 M=1: emits stage + gemv");
+    assert_eq!(
+        l_up,
+        vec![("dense_up_stage".to_owned(), 0), ("dense_up_gemv".to_owned(), 0)]
+    );
+
+    // 6. Muse-Glimmer ffn_down shape (K=19968, N=6656, M=1, unbiased plain Trellis el4p4):
+    //    39936 + 9216 + 8192 = 57344 > 51200 (HALF_SM_SHARED) -> skips shared_row (0 dynamic SMEM)
+    //    so multi-CTA SM occupancy is preserved instead of collapsing to 1 CTA/SM.
+    let el4p4 = Element::stored("el4p4", seismic::Layout::Mma16).unwrap();
+    let glimmer_dims = [("M", 1), ("G", 1), ("K", 19968), ("N", 6656), ("WS", 0), ("WB", 0), ("RHT", 0)];
+    let glimmer_elems = [("A", bf16), ("W", el4p4), ("Y", bf16)];
+    let (l_glimmer, glimmer_count) =
+        inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &glimmer_elems, &glimmer_dims);
+    assert_eq!(glimmer_count, 1, "project_rows el4p4 K=19968 M=1: plain skips stage");
+    assert_eq!(
+        l_glimmer,
+        vec![("project_rows_gemv".to_owned(), 0)],
+        "project_rows el4p4 K=19968 M=1: skips shared_row to keep >=2 CTAs/SM"
+    );
+    let glimmer_rht_dims = [("M", 1), ("G", 1), ("K", 19968), ("N", 6656), ("WS", 0), ("WB", 0), ("RHT", 1)];
+    let (l_glimmer_rht, glimmer_rht_count) =
+        inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &glimmer_elems, &glimmer_rht_dims);
+    assert_eq!(
+        glimmer_rht_count, 2,
+        "project_rows el4p4 K=19968 M=1 RHT=1: emits rht_stage when shared_row is skipped for HALF_SM_SHARED"
+    );
+    assert_eq!(
+        l_glimmer_rht,
+        vec![
+            ("project_rows_rht_stage".to_owned(), 0),
+            ("project_rows_gemv".to_owned(), 0),
+        ],
+        "project_rows el4p4 K=19968 M=1 RHT=1: rht_stage must precede zero-SMEM gemv"
+    );
+
+    // 7. Routed gather_choice (readout_project_rows I=1) at D=40960 on RTX 5090:
+    let gather_dims_40k = [
+        ("O", 1),
+        ("V", 8192),
+        ("D", 40960),
+        ("S", 64),
+        ("I", 1),
+        ("WS", 0),
+        ("RHT", 0),
+        ("COARSE", 0),
+    ];
+    let gather_elems = [("A", bf16), ("OW", bf16)];
+    let (l_gather, _) = inspect_launches::<magnitude_kernels::readout_project_rows::Entry>(
+        &cuda_5090,
+        &gather_elems,
+        &gather_dims_40k,
+    );
+    assert_eq!(l_gather, vec![("readout_project_rows_gather_choice".to_owned(), 0)]);
+}
+
+#[test]
+fn cuda_routed_experts_nvfp4g16_defaults_int8_off_on_fp4_mma_only() {
+    let bf16 = Element::bf16();
+    let nvfp4 = Element::stored("nvfp4g16", seismic::Layout::Mma16).unwrap();
+    let q4k = Element::stored("q4k", seismic::Layout::Mma16).unwrap();
+
+    let sm120 = OverrideDevice {
+        backend: BackendName::Cuda,
+        overrides: &[
+            ("units", 48),
+            ("shared_bytes_per_group", 101376),
+            ("shared_bytes_per_unit", 102400),
+            ("max_group_threads", 1024),
+            ("fp4_mma", 1),
+        ],
+    };
+    let sm89 = OverrideDevice {
+        backend: BackendName::Cuda,
+        overrides: &[
+            ("units", 48),
+            ("shared_bytes_per_group", 101376),
+            ("shared_bytes_per_unit", 102400),
+            ("max_group_threads", 1024),
+            ("fp4_mma", 0),
+        ],
+    };
+
+    let param_of = |params: &[(&str, u64)], name: &str| {
+        params.iter().find(|(k, _)| *k == name).map(|(_, v)| *v)
+    };
+    let experts_dims = [
+        ("H", 2048),
+        ("F", 1024),
+        ("E", 64),
+        ("XS", 0),
+        ("GS", 64),
+        ("GR", 1),
+        ("US", 64),
+        ("UR", 1),
+        ("DS", 0),
+        ("DR", 0),
+        ("LB", 0),
+        ("CD", 1),
+        ("RHT", 0),
+        ("M", 512),
+        ("B", 64),
+        ("T", 64),
+    ];
+
+    // SM120/SM121 (fp4_mma=1): routed_experts [nvfp4g16@mma16] defaults to INT8=0, OPERAND=0.
+    let nvfp4_elems = [("A", bf16), ("EGW", nvfp4), ("EUW", nvfp4), ("EDW", nvfp4)];
+    let sm120_nvfp4 = magnitude_kernels::routed_experts::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&sm120),
+        &nvfp4_elems,
+        &experts_dims,
+    )
+    .expect("SM120 nvfp4g16 defaults");
+    assert_eq!(param_of(&sm120_nvfp4, "INT8"), Some(0), "SM120 nvfp4g16 must default INT8=0");
+    assert_eq!(param_of(&sm120_nvfp4, "OPERAND"), Some(0), "SM120 nvfp4g16 must default OPERAND=0");
+
+    // INT8=1 remains admitted in the search space (not pruned).
+    let imp = seismic::generated::native_implementation_at::<magnitude_kernels::routed_experts::Entry>(
+        BackendName::Cuda,
+        &nvfp4_elems,
+    )
+    .expect("bundle decodes")
+    .expect("CUDA implementation present");
+    let on_sm120 = imp.at_device(&sm120);
+    let static_dims = [("H", 2048), ("F", 1024), ("GS", 64), ("GR", 1), ("US", 64), ("UR", 1), ("DS", 0), ("DR", 0), ("LB", 0), ("CD", 1), ("RHT", 0)];
+    let statics = static_dims
+        .iter()
+        .fold(seismic::NativeSpecialization::new(), |spec, &(k, v)| {
+            spec.with_static(k, v)
+        });
+    let int8_on = on_sm120
+        .default_specialization(&statics)
+        .expect("default spec")
+        .with_param("INT8", 1);
+    assert!(
+        on_sm120.admits(&int8_on).is_ok(),
+        "INT8=1 must remain admitted in the search space for nvfp4g16"
+    );
+
+    // SM86/SM89 (fp4_mma=0): routed_experts [nvfp4g16@mma16] keeps INT8=1 default.
+    let sm89_nvfp4 = magnitude_kernels::routed_experts::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&sm89),
+        &nvfp4_elems,
+        &experts_dims,
+    )
+    .expect("SM89 nvfp4g16 defaults");
+    assert_eq!(param_of(&sm89_nvfp4, "INT8"), Some(1), "SM89 nvfp4g16 must keep INT8=1");
+
+    // Non-direct-scale formats (e.g. q4k@mma16) keep INT8=1 on SM120/SM121.
+    let q4k_elems = [("A", bf16), ("EGW", q4k), ("EUW", q4k), ("EDW", q4k)];
+    let sm120_q4k = magnitude_kernels::routed_experts::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&sm120),
+        &q4k_elems,
+        &experts_dims,
+    )
+    .expect("SM120 q4k defaults");
+    assert_eq!(param_of(&sm120_q4k, "INT8"), Some(1), "SM120 q4k must keep INT8=1");
+
+    // Single-expansion routed_experts_up [nvfp4g16@mma16] follows the same rule.
+    let up_dims = [
+        ("H", 2048),
+        ("F", 1024),
+        ("E", 64),
+        ("XS", 0),
+        ("US", 64),
+        ("UR", 1),
+        ("DS", 0),
+        ("DR", 0),
+        ("CD", 1),
+        ("RHT", 0),
+        ("M", 512),
+        ("B", 64),
+        ("T", 64),
+    ];
+    let up_elems = [("A", bf16), ("EUW", nvfp4), ("EDW", nvfp4)];
+    let sm120_up = magnitude_kernels::routed_experts_up::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&sm120),
+        &up_elems,
+        &up_dims,
+    )
+    .expect("SM120 routed_experts_up defaults");
+    assert_eq!(param_of(&sm120_up, "INT8"), Some(0), "SM120 routed_experts_up nvfp4g16 must default INT8=0");
+    let sm89_up = magnitude_kernels::routed_experts_up::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&sm89),
+        &up_elems,
+        &up_dims,
+    )
+    .expect("SM89 routed_experts_up defaults");
+    assert_eq!(param_of(&sm89_up, "INT8"), Some(1), "SM89 routed_experts_up nvfp4g16 must keep INT8=1");
 }

@@ -7,16 +7,19 @@ use futures_util::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 
 pub use schema::{
-    ContentIdentity, DownloadFailure, DownloadStage, ExecutionBackend, HardwareAccessPath,
-    HardwareBackendDiagnostic, HardwareDeviceId, HardwareDeviceKind, HardwareDeviceMemory,
-    HardwareDiagnosticSource, HardwareExecutor, HardwareExecutorAvailability, HardwareFormFactor,
-    HardwareGrant, HardwareHostRam, HardwareMachineIdentity, HardwarePhysicalDevice, HardwarePhysicalDeviceId, HardwareReportedBy,
-    HardwareSnapshot, HardwareStore, HardwareTransferPath, HardwareVolume, HardwareVolumeRole,
-    HuggingFaceAccess, HuggingFaceBaseRelation, HuggingFaceCredential, HuggingFaceModelBase,
+    ContentIdentity, DeviceSelectionMode, DownloadFailure, DownloadStage, ExecutionBackend,
+    HardwareAccessPath, HardwareBackendDiagnostic, HardwareDeviceId, HardwareDeviceKind,
+    HardwareDeviceMemory, HardwareDeviceSelection, HardwareDiagnosticSource, HardwareExecutor,
+    HardwareExecutorAvailability, HardwareFormFactor, HardwareGrant, HardwareHostRam,
+    HardwareInterconnect, HardwareMachineIdentity, HardwareMemoryLimits, HardwarePhysicalDevice,
+    HardwarePhysicalDeviceId, HardwareReportedBy, HardwareSnapshot, HardwareStore,
+    HardwareStoreMemoryLimit, HardwareTransferPath, HardwareVolume, HardwareVolumeRole,
+    HuggingFaceAccess,
+    HuggingFaceBaseRelation, HuggingFaceCredential, HuggingFaceModelBase,
     HuggingFaceModelSearchRequest, HuggingFaceModelSearchResult, HuggingFaceModelSearchResults,
     HuggingFaceRecommendedVersion, HuggingFaceRepositoryCheck, HuggingFaceRepositoryCheckRequest,
     HuggingFaceRepositoryFile, HuggingFaceRepositoryRequest, HuggingFaceRepositorySnapshot,
-    MemoryDomainId,
+    MemoryDomainId, SetHardwareDevicesRequest,
 };
 
 /// The inventory contract types, in a module of their own for the lint their
@@ -134,6 +137,47 @@ mod schema {
         pub executors: Vec<HardwareExecutor>,
     }
 
+    /// Configured memory limit for one store (host RAM / unified memory, or a GPU's VRAM).
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct HardwareStoreMemoryLimit {
+        /// Hard ceiling on bytes Magnitude itself may hold in this store.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub max_bytes: Option<u64>,
+        /// Minimum bytes kept free in this store for OS / other workloads.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub reserve_bytes: Option<u64>,
+    }
+
+    impl HardwareStoreMemoryLimit {
+        #[must_use]
+        pub const fn is_empty(self) -> bool {
+            self.max_bytes.is_none() && self.reserve_bytes.is_none()
+        }
+    }
+
+    /// Configured RAM and VRAM limits across the inference host's memory stores.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct HardwareMemoryLimits {
+        /// System RAM (or unified memory on Apple Silicon / APUs).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub host: Option<HardwareStoreMemoryLimit>,
+        /// Default limit for discrete GPUs unless overridden in `devices`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub vram: Option<HardwareStoreMemoryLimit>,
+        /// Per-physical-GPU overrides keyed by backend-independent physical ID
+        /// (`uuid:...` / `registry:...`). Replaces `vram` for that GPU.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        pub devices: std::collections::BTreeMap<String, HardwareStoreMemoryLimit>,
+    }
+
     /// A place bytes live, and what the service plans against in it.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,8 +187,21 @@ mod schema {
         pub total_capacity_bytes: u64,
         /// The interface that reported the capacity.
         pub capacity_basis: HardwareReportedBy,
-        /// The capacity within process limits.
+        /// The capacity within OS/cgroup process limits and configured memory limits.
         pub allocation_capacity_bytes: u64,
+        /// True when an OS, cgroup, or job limit caps this store below physical
+        /// `total_capacity_bytes` (independent of user-configured limits).
+        #[serde(default)]
+        pub os_limited: bool,
+        /// OS/cgroup-capped store capacity when `os_limited` is true (before
+        /// applying user-configured memory limits).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub os_capacity_bytes: Option<u64>,
+        /// Active user-configured limit governing this store, when any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub configured_limit: Option<HardwareStoreMemoryLimit>,
     }
 
     /// Host RAM, memory the OS manages, with what the OS reports of it.
@@ -252,6 +309,45 @@ mod schema {
         pub remaining_bytes: Option<u64>,
     }
 
+    /// Physical GPU-to-GPU interconnect fabric.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum HardwareInterconnect {
+        NvLink,
+        PcieP2p,
+        Pcie,
+    }
+
+    /// How the inference service chooses which GPUs to serve models on.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum DeviceSelectionMode {
+        #[default]
+        Automatic,
+        Custom,
+    }
+
+    /// Current active device selection on the inference host.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct HardwareDeviceSelection {
+        pub mode: DeviceSelectionMode,
+        pub device_ids: Vec<HardwareDeviceId>,
+    }
+
+    /// Request to update the inference host's active GPU selection without restarting.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct SetHardwareDevicesRequest {
+        pub mode: DeviceSelectionMode,
+        #[serde(default)]
+        pub device_ids: Vec<HardwareDeviceId>,
+    }
+
     /// Bytes moved between two stores by an executor's copy mechanism.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,6 +356,9 @@ mod schema {
         pub from: MemoryDomainId,
         pub to: MemoryDomainId,
         pub executor: HardwareDeviceId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub interconnect: Option<HardwareInterconnect>,
     }
 
     /// The machine's maker and model, as its firmware names them; a snapshot has none where its
@@ -318,9 +417,19 @@ mod schema {
         pub backend_diagnostics: Vec<HardwareBackendDiagnostic>,
         pub topology_fingerprint: String,
         pub physical_devices: Vec<HardwarePhysicalDevice>,
-        /// The serving device: the executor the service selected once over its topology, which it
-        /// assesses every model on and loads every model on. The service does not run without one.
+        /// The primary serving device (rank 0 for multi-GPU selection).
         pub selected_executor: HardwareDeviceId,
+        /// All active serving devices in rank order (`[selected_executor]` for single-device,
+        /// all participating GPUs for multi-GPU selection).
+        #[serde(default)]
+        pub selected_executors: Vec<HardwareDeviceId>,
+        /// Whether the service automatically pools compatible GPUs or uses a custom subset.
+        #[serde(default)]
+        pub device_selection_mode: DeviceSelectionMode,
+        /// Strongest GPU-to-GPU interconnect across the active GPUs when multiple GPUs are selected.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub interconnect: Option<HardwareInterconnect>,
         /// Memory the OS manages; every machine has it.
         pub host_ram: HardwareHostRam,
         pub device_memory: Vec<HardwareDeviceMemory>,
@@ -436,7 +545,8 @@ mod schema {
 
     /// A listed repository to check: what the search listed it as. `architecture` is the Hub's,
     /// which decides only when the repository's model file can't be read; `restricted` is whether the
-    /// listing is gated or private, so its reads are kept for the credential that made them.
+    /// listing is gated or private, so its reads are kept for the credential that made them;
+    /// `background` marks idle prewarming checks that must yield to interactive and catalog work.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -447,6 +557,8 @@ mod schema {
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
         pub architecture: Option<String>,
         pub restricted: bool,
+        #[serde(default)]
+        pub background: bool,
     }
 
     /// What a listed repository holds on this machine, from its model file's header and the version
@@ -563,11 +675,18 @@ mod schema {
         #[serde(rename_all = "camelCase")]
         SourceUnavailable,
         NetworkUnavailable,
+        ProxyAuthenticationRequired,
         LocalStorageFailure,
         CorruptDownload,
         #[serde(rename_all = "camelCase")]
         HuggingFaceAccessRequired {
             access: HuggingFaceAccess,
+        },
+        /// The model source refused access for a non-gated reason (such as a regional
+        /// restriction), carrying the source's refusal message.
+        #[serde(rename_all = "camelCase")]
+        SourceAccessRefused {
+            message: String,
         },
         #[serde(rename_all = "camelCase")]
         Internal {
@@ -1104,6 +1223,24 @@ pub trait HardwareProvider: Send + Sync + 'static {
     fn snapshot(&self) -> BoxFuture<'_, Result<HardwareSnapshot, InventoryError>>;
 }
 
+/// Manages the active GPU selection of a running inference service.
+pub trait HardwareDeviceController: Send + Sync + 'static {
+    fn current(&self) -> BoxFuture<'_, Result<HardwareDeviceSelection, InventoryError>>;
+    fn set_devices(
+        &self,
+        request: SetHardwareDevicesRequest,
+    ) -> BoxFuture<'_, Result<HardwareDeviceSelection, InventoryError>>;
+}
+
+/// Manages the configured RAM and VRAM limits of a running inference service.
+pub trait HardwareMemoryLimitsController: Send + Sync + 'static {
+    fn current(&self) -> BoxFuture<'_, Result<HardwareMemoryLimits, InventoryError>>;
+    fn set_memory_limits(
+        &self,
+        request: HardwareMemoryLimits,
+    ) -> BoxFuture<'_, Result<HardwareMemoryLimits, InventoryError>>;
+}
+
 /// Active Magnitude-owned model store root directory on the inference host.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1118,6 +1255,28 @@ pub struct ModelStoreLocation {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetModelStoreRequest {
     pub root: String,
+}
+
+/// Active idle-unload timeout for resident models on the inference host.
+/// `None` disables automatic idle unloading.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelIdleTimeout {
+    #[cfg_attr(
+        feature = "openapi",
+        schema(value_type = Option<u16>, minimum = 1, maximum = 65535, required = true)
+    )]
+    pub minutes: Option<std::num::NonZeroU16>,
+}
+
+/// Manages the idle-unload timeout of a running inference service without restarting.
+pub trait ModelIdleTimeoutController: Send + Sync + 'static {
+    fn current(&self) -> BoxFuture<'_, Result<ModelIdleTimeout, InventoryError>>;
+    fn set_idle_timeout(
+        &self,
+        timeout: ModelIdleTimeout,
+    ) -> BoxFuture<'_, Result<ModelIdleTimeout, InventoryError>>;
 }
 
 /// Manages the active model store root of a running inference service.
@@ -1198,6 +1357,23 @@ pub enum InventoryError {
     },
     #[error("internal inventory failure: {0}")]
     Internal(String),
+}
+
+impl InventoryError {
+    /// Whether a failure may not recur: the Hub or the disk failed to answer, or something was busy,
+    /// rather than an answer that something isn't there or can't be used.
+    #[must_use]
+    pub fn transient(&self) -> bool {
+        match self {
+            Self::Upstream(_)
+            | Self::Io(_)
+            | Self::NotReady(_)
+            | Self::Busy(_)
+            | Self::ConcurrentMutation(_) => true,
+            Self::ModelOperation { retryable, .. } => *retryable,
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]

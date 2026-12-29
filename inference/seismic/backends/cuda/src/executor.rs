@@ -16,7 +16,13 @@ use seismic_ir::schedule::{AnyScalarSlot, FillValue};
 use seismic_lang::expr::compiled::InvocationValues;
 use seismic_memory::entry::{Entry, Store};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Exclusive guard proving no host-gated `WAIT_VALUE_32` flight is active on
+/// the CUDA device for its lifetime ([`Device::drain_host_gated_flights`],
+/// [`Device::try_drain_host_gated_flights`]).
+pub struct HostGatedDrainGuard<'a>(#[allow(dead_code)] crate::driver::ChangingMemoryGuard<'a>);
 
 /// Per-device pool of completed CUDA [`Event`] handles, eliminating per-submission
 /// and per-transfer `cuEventCreate`/`cuEventDestroy_v2` driver calls on hot decode
@@ -63,11 +69,33 @@ const PREWARM_SYNC_EVENTS: usize = 256;
 /// `TransferQueue` / `TransferSync` batches and host-gated flight tracking.
 const PREWARM_STREAM_SYNC_EVENTS: usize = 256;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PooledEventKind {
+    Timed,
+    Sync,
+    StreamSync,
+}
+
 /// A pooled CUDA [`Event`] returned automatically to its owning [`EventPool`]
 /// on drop without invoking `cuEventDestroy_v2` on hot or host-gated paths.
+///
+/// Wrapped in `Arc<PooledEvent>` whenever shared across streams via
+/// `cuStreamWaitEvent`, so the underlying `CUevent` handle cannot return to
+/// [`EventPool`] (and be re-recorded by another stream) until BOTH its
+/// producer submission AND every waiting stream submission have completed.
 pub struct PooledEvent {
     event: Option<Event>,
     pool: Arc<EventPool>,
+    kind: PooledEventKind,
+    recycle: AtomicBool,
+}
+
+impl PooledEvent {
+    /// Prevent this event from being returned to the pool on drop (e.g. when
+    /// its producing submission failed to synchronize on drop or faulted).
+    pub(crate) fn disable_recycle(&self) {
+        self.recycle.store(false, Ordering::Relaxed);
+    }
 }
 
 impl std::ops::Deref for PooledEvent {
@@ -83,7 +111,15 @@ impl std::ops::Deref for PooledEvent {
 impl Drop for PooledEvent {
     fn drop(&mut self) {
         if let Some(event) = self.event.take() {
-            self.pool.release_stream_sync(event);
+            if !self.recycle.load(Ordering::Relaxed) {
+                self.pool.defer_or_drop(event);
+                return;
+            }
+            match self.kind {
+                PooledEventKind::Timed => self.pool.release_timed(event),
+                PooledEventKind::Sync => self.pool.release_sync(event),
+                PooledEventKind::StreamSync => self.pool.release_stream_sync(event),
+            }
         }
     }
 }
@@ -163,6 +199,32 @@ impl EventPool {
         Event::blocking_sync_only(context)
     }
 
+    pub(crate) fn acquire_timed_pooled(
+        self: &Arc<Self>,
+        context: &Arc<Context>,
+    ) -> Result<PooledEvent, DriverError> {
+        let event = self.acquire_timed(context)?;
+        Ok(PooledEvent {
+            event: Some(event),
+            pool: Arc::clone(self),
+            kind: PooledEventKind::Timed,
+            recycle: AtomicBool::new(true),
+        })
+    }
+
+    pub(crate) fn acquire_sync_pooled(
+        self: &Arc<Self>,
+        context: &Arc<Context>,
+    ) -> Result<PooledEvent, DriverError> {
+        let event = self.acquire_sync(context)?;
+        Ok(PooledEvent {
+            event: Some(event),
+            pool: Arc::clone(self),
+            kind: PooledEventKind::Sync,
+            recycle: AtomicBool::new(true),
+        })
+    }
+
     pub(crate) fn acquire_stream_sync(
         self: &Arc<Self>,
         context: &Arc<Context>,
@@ -204,10 +266,16 @@ impl EventPool {
         Ok(PooledEvent {
             event: Some(event),
             pool: Arc::clone(self),
+            kind: PooledEventKind::StreamSync,
+            recycle: AtomicBool::new(true),
         })
     }
 
     pub(crate) fn release_timed(&self, event: Event) {
+        if !event.query().unwrap_or(false) {
+            self.defer_or_drop(event);
+            return;
+        }
         let overflow = {
             let mut pool = self.timed.lock().expect("CUDA timed event pool lock");
             if pool.len() < MAX_POOLED_EVENTS {
@@ -223,6 +291,10 @@ impl EventPool {
     }
 
     pub(crate) fn release_sync(&self, event: Event) {
+        if !event.query().unwrap_or(false) {
+            self.defer_or_drop(event);
+            return;
+        }
         let overflow = {
             let mut pool = self.sync.lock().expect("CUDA sync event pool lock");
             if pool.len() < MAX_POOLED_EVENTS {
@@ -304,6 +376,15 @@ pub struct Device {
     /// Whether this device prefers direct stream-ordered launches over CUDA
     /// graph replay for large compute-heavy prefill runs.
     prefers_direct_prefill: bool,
+    /// OS adapter LUID reported by `cuDeviceGetLuid` under Windows WDDM;
+    /// `None` on Linux and Windows TCC.
+    luid: Option<[u8; 8]>,
+    /// Live NVML handle for discrete Windows WDDM devices (`luid.is_some() &&
+    /// !memory_is_host`) so [`Self::memory_info`] sees external processes'
+    /// VRAM allocations immediately while this process is idle (WDDM VidMm
+    /// lazily defers lowering an idle process's DXGI budget / `cuMemGetInfo`
+    /// free figure until it next submits GPU work).
+    nvml: Option<crate::nvml::NvmlDevice>,
 }
 
 /// One `cuMemGetInfo` sample.
@@ -351,19 +432,27 @@ impl Device {
         let stream = Stream::new(&context).map_err(opening_error)?;
         let fill = Stream::new(&context).map_err(opening_error)?;
         let blocks = Arc::new(Blocks::new(context.clone(), stores.device.own()).map_err(opening_error)?);
-        if let Some(memory) = counted_driver_memory(context.ordinal() as u32).map_err(unavailable)? {
+        let descriptor = crate::profile::describe(context.ordinal() as u32)?;
+        if let Some(memory) = counted_driver_memory(&descriptor) {
             assert!(
                 context.driver_memory.set(memory).is_ok(),
                 "a context's driver memory is counted once, at its opening"
             );
         }
         let placeholder = Arc::new(crate::direct::HostWord::on(&context, &stores.host.own()).map_err(unavailable)?);
-        let graphs = Arc::new(crate::graph_cost::GraphPool::new(stores.device.own(), context.clone()));
+        let graphs = Arc::new(crate::graph_cost::GraphPool::new(
+            context.ordinal() as u32,
+            stores.device.own(),
+            context.clone(),
+        ));
         let events = Arc::new(EventPool::new(&context).map_err(opening_error)?);
         let launch_limits = crate::profile::DeviceLaunchLimits::query(&context.driver, context.ordinal())?;
-        let descriptor = crate::profile::describe(context.ordinal() as u32)?;
         let memory_is_host = descriptor.memory_is_host();
         let prefers_direct_prefill = descriptor.prefers_direct_prefill();
+        let luid = descriptor.luid;
+        let nvml = (luid.is_some() && !memory_is_host)
+            .then(|| crate::nvml::NvmlDevice::open(descriptor.uuid))
+            .flatten();
         context.charge_own_to(stores.device.own());
         Ok(Self {
             context,
@@ -377,6 +466,8 @@ impl Device {
             launch_limits,
             memory_is_host,
             prefers_direct_prefill,
+            luid,
+            nvml,
         })
     }
 
@@ -390,6 +481,18 @@ impl Device {
     /// graph replay for large compute-heavy prefill runs (`sm_121` / GB10).
     pub fn prefers_direct_prefill(&self) -> bool {
         self.prefers_direct_prefill
+    }
+
+    /// OS adapter LUID reported by `cuDeviceGetLuid` under Windows WDDM, or
+    /// `None` on Linux and Windows TCC.
+    pub fn luid(&self) -> Option<[u8; 8]> {
+        self.luid
+    }
+
+    /// Live host bytes currently registered with `cuMemHostRegister` on this
+    /// device's context.
+    pub fn registered_host_bytes(&self) -> u64 {
+        self.context.registered_host_bytes()
     }
 
     pub(crate) fn event_pool(&self) -> &Arc<EventPool> {
@@ -413,12 +516,45 @@ impl Device {
         self.context.begin_host_gated_flight()
     }
 
+    /// Whether any compute-stream flight that may park on a host-signaled
+    /// `WAIT_VALUE_32` gate is currently active on this device. Lock-free on
+    /// the idle path; acquires no exclusive guard.
+    pub fn has_active_host_gated_flight(&self) -> bool {
+        self.context.has_active_host_gated_flight()
+    }
+
+    /// Lock-free check for whether any `Context::changing_memory()` call is
+    /// currently waiting or active on this device.
+    pub fn has_changing_memory_pending(&self) -> bool {
+        self.context.has_changing_memory_pending()
+    }
+
+    /// Wait (outside `device.native.order` and allocation permits) until all
+    /// active and waiting `Context::changing_memory()` calls have completed.
+    pub fn wait_for_changing_memory(&self) {
+        self.context.wait_for_changing_memory();
+    }
+
     /// Wait until every active host-gated `WAIT_VALUE_32` flight on the compute
-    /// stream has completed before submitting compute-stream slab moves
-    /// (`Slots::adopt` -> `encode_moves`), so an unordered transfer's
-    /// `wait_adopted()` can never block behind a parked `WAIT_VALUE_32` gate.
-    pub fn drain_host_gated_flights(&self) -> impl Drop + '_ {
-        self.context.changing_memory()
+    /// stream has completed, returning an exclusive [`HostGatedDrainGuard`].
+    ///
+    /// **Lock-ordering invariant**: `device.native.order` strictly precedes
+    /// `StackGrowth::memory_gate`. Callers MUST NEVER acquire
+    /// `device.native.order` while holding [`HostGatedDrainGuard`] (compute
+    /// submissions acquire `device.native.order` before
+    /// `begin_host_gated_flight()`, so reversing that order AB-BA deadlocks).
+    pub fn drain_host_gated_flights(&self) -> HostGatedDrainGuard<'_> {
+        HostGatedDrainGuard(self.context.changing_memory())
+    }
+
+    /// Non-blocking variant of [`Self::drain_host_gated_flights`]: acquires
+    /// the exclusive drain guard iff no host-gated `WAIT_VALUE_32` flight and
+    /// no concurrent memory change is active, otherwise returns `None`
+    /// immediately. Safe to call *inside* `device.native.order` because it
+    /// never blocks; callers MUST drop the returned guard before acquiring
+    /// any outer lock (and never acquire `device.native.order` while holding it).
+    pub fn try_drain_host_gated_flights(&self) -> Option<HostGatedDrainGuard<'_>> {
+        self.context.try_changing_memory().map(HostGatedDrainGuard)
     }
 
     /// The device's memory as a refusal reads it ([`device_free`]).
@@ -426,11 +562,32 @@ impl Device {
         device_free(&self.context)
     }
 
+    /// Classify a submission, copy, or transfer driver failure on this opened
+    /// device, attaching live [`Self::refusal_reading`] on
+    /// `CUDA_ERROR_OUT_OF_MEMORY` so callers treat WDDM/driver OOM during
+    /// stream enqueue as a typed capacity refusal rather than an unrecoverable
+    /// submission error (Issue #634).
+    pub(crate) fn classify_submission(&self, error: DriverError) -> ExecutionError {
+        classify_driver_error(error, 0, || self.refusal_reading())
+    }
+
     /// `cuMemGetInfo` on this opened context: device-wide free memory (other
     /// processes' and this process's allocations already excluded) and the
     /// total memory of the exposed device.
+    ///
+    /// Under Windows WDDM, VidMm lazily defers updating an idle process's
+    /// per-process DXGI budget (and `cuMemGetInfo().free`, which wraps it)
+    /// until the process next submits GPU work. Bounding `free_bytes` by live
+    /// device-wide NVML free VRAM (`nvmlDeviceGetMemoryInfo_v2`) surfaces
+    /// external VRAM contention immediately while idle without lowering
+    /// uncontended WDDM headroom (where `cuMemGetInfo().free < nvml.free`).
+    /// When `cuMemGetInfo` transiently refuses with `CUDA_ERROR_OUT_OF_MEMORY`
+    /// under WDDM/commit pressure (Issue #714), fall back to live NVML memory
+    /// info while preserving fatal errors such as `DeviceLost`.
     pub fn memory_info(&self) -> Result<MemoryInfo, ExecutionError> {
-        memory_info(&self.context)
+        resolve_memory_info(memory_info(&self.context), || {
+            self.nvml.as_ref().and_then(crate::nvml::NvmlDevice::sample)
+        })
     }
 
     /// Device storage of `bytes` as a range of a block, its bytes carved
@@ -453,6 +610,25 @@ impl Device {
     /// ([`crate::graph_cost::GraphPool`]).
     pub(crate) fn graphs(&self) -> &Arc<crate::graph_cost::GraphPool> {
         &self.graphs
+    }
+
+    /// Install the device's resolved [`seismic_compiler::graph_cost::GraphCost`]
+    /// on its retained graph pool so graph instantiation charges at the exact
+    /// same cost as `Device::graph_cost()` even when a cached cost skips
+    /// per-process probing.
+    pub fn set_graph_cost(&self, cost: seismic_compiler::graph_cost::GraphCost) {
+        self.graphs.set_cost(cost);
+    }
+
+    /// The resolved [`seismic_compiler::graph_cost::GraphCost`] recorded on this
+    /// opened device's graph pool, if any.
+    pub(crate) fn resolved_graph_cost(&self) -> Option<seismic_compiler::graph_cost::GraphCost> {
+        self.graphs.resolved_cost()
+    }
+
+    /// Device bytes currently charged to the driver's retained graph pool.
+    pub fn recorded_graph_bytes(&self) -> u64 {
+        self.graphs.peak_bytes()
     }
 
     pub(crate) fn context(&self) -> &Arc<Context> {
@@ -485,6 +661,13 @@ impl Device {
         &self.stream
     }
 
+    /// Raw CUDA driver `CUstream` handle for the compute stream, enabling
+    /// cross-device collectives to enqueue directly in stream order with zero
+    /// host synchronization.
+    pub fn compute_stream_raw(&self) -> *mut std::ffi::c_void {
+        self.stream.raw()
+    }
+
     /// Native stream `which`.
     pub(crate) fn native_stream(&self, which: NativeStream) -> &Arc<Stream> {
         match which {
@@ -494,16 +677,30 @@ impl Device {
     }
 
     /// Wait until every launch queued so far on the device's native streams
-    /// has completed, sleeping ([`crate::driver::Stream::synchronize`]).
+    /// has completed, sleeping ([`crate::driver::Stream::synchronize`]) and
+    /// then retiring stream-level state via `cuStreamSynchronize` so
+    /// [`Self::idle`] (`cuStreamQuery`) observes an idle stream on WDDM.
     pub fn drain(&self) -> Result<(), ExecutionError> {
         self.stream.synchronize().map_err(submission_error)?;
-        self.fill.synchronize().map_err(submission_error)
+        self.stream.synchronize_direct().map_err(submission_error)?;
+        self.fill.synchronize().map_err(submission_error)?;
+        self.fill.synchronize_direct().map_err(submission_error)
+    }
+
+    /// Whether every launch queued on `(compute, fill)` streams has completed,
+    /// as of now: it waits for nothing.
+    pub fn idle_streams(&self) -> Result<(bool, bool), ExecutionError> {
+        Ok((
+            self.stream.query().map_err(submission_error)?,
+            self.fill.query().map_err(submission_error)?,
+        ))
     }
 
     /// Whether every launch queued on the device's native streams has
     /// completed, as of now: it waits for nothing.
     pub fn idle(&self) -> Result<bool, ExecutionError> {
-        Ok(self.stream.query().map_err(submission_error)? && self.fill.query().map_err(submission_error)?)
+        let (compute, fill) = self.idle_streams()?;
+        Ok(compute && fill)
     }
 
     /// Pinned host memory mapped into the device address space, for inputs
@@ -562,12 +759,16 @@ impl DeviceService<Cuda> for Device {
     fn write(&self, buffer: &Buffer, offset: u64, bytes: &[u8]) -> Result<(), ExecutionError> {
         let offset = usize::try_from(offset)
             .unwrap_or_else(|_| panic!("prepared CUDA upload offset exceeds usize"));
-        buffer.upload_at(offset, bytes).map_err(submission_error)
+        buffer
+            .upload_at(offset, bytes)
+            .map_err(|error| transfer_error(error, bytes.len() as u64, || device_free(&self.context)))
     }
     fn read(&self, buffer: &Buffer, offset: u64, into: &mut [u8]) -> Result<(), ExecutionError> {
         let offset = usize::try_from(offset)
             .unwrap_or_else(|_| panic!("prepared CUDA download offset exceeds usize"));
-        buffer.download_at(offset, into).map_err(submission_error)
+        buffer
+            .download_at(offset, into)
+            .map_err(|error| transfer_error(error, into.len() as u64, || device_free(&self.context)))
     }
     fn buffer_len(&self, buffer: &Buffer) -> u64 {
         buffer.len()
@@ -1069,7 +1270,7 @@ impl Submission {
     ) -> Result<(), ExecutionError> {
         let source = env.resolve_view(source)?;
         let destination = env.resolve_view(destination)?;
-        let _current = self.device.context.enter().map_err(submission_error)?;
+        let _current = self.device.context.enter().map_err(|e| self.device.classify_submission(e))?;
         let issue = self.device.context.enqueue();
         let count =
             usize::try_from(bytes).unwrap_or_else(|_| panic!("prepared CUDA copy exceeds usize"));
@@ -1086,7 +1287,7 @@ impl Submission {
                     ),
                     "device copy",
                 )
-                .map_err(submission_error)?;
+                .map_err(|e| self.device.classify_submission(e))?;
         }
         self.in_flight_uploads.mark_enqueued();
         Ok(())
@@ -1248,33 +1449,64 @@ pub(crate) fn allocation_error(
         }
     }
 }
-/// Where device `ordinal`'s memory is the host's, its driver's memory of
-/// this process, counted in the process's footprint while held: what its
-/// context holds, read from NVML once, and every allocation made on it.
-/// Windows reports no footprint at all.
+/// Resolve the initial per-context driver memory baseline for a unified-memory
+/// non-Windows CUDA device from NVML's per-process count: uses NVML's exact
+/// reading when available, and falls back to `0` (with a diagnostic warning
+/// message) when NVML is unavailable or cannot observe this process (for
+/// example Jetson/Tegra SoCs without NVML, or a container PID namespace where
+/// NVML does not list our PID). Subsequent allocations on the context
+/// (`cuMemAlloc`, managed/host-node blocks, modules, stack growth, and graph
+/// pools) are still tracked verbatim in `DriverMemory`.
+#[cfg(any(not(target_os = "windows"), test))]
+fn resolve_context_driver_memory(
+    nvml: Result<u64, crate::nvml::ProcessMemoryError>,
+) -> (u64, Option<String>) {
+    match nvml {
+        Ok(bytes) => (bytes, None),
+        Err(error) => (
+            0,
+            Some(format!(
+                "{error}; tracking CUDA driver allocations without NVML context baseline"
+            )),
+        ),
+    }
+}
+
+/// Where `descriptor`'s memory is the host's, its driver's memory of this
+/// process, counted in the process's footprint while held: what its context
+/// holds (read from NVML once when available, else `0`), and every allocation
+/// made on it. Windows reports no footprint at all.
 #[cfg(not(target_os = "windows"))]
 fn counted_driver_memory(
-    ordinal: u32,
-) -> Result<Option<Arc<seismic_native_target::process::DriverMemory>>, ExecutionError> {
-    let descriptor = crate::profile::describe(ordinal)
-        .map_err(|error| ExecutionError::SubmissionFailed(error.to_string()))?;
+    descriptor: &crate::DeviceDescriptor,
+) -> Option<Arc<seismic_native_target::process::DriverMemory>> {
     if !descriptor.memory_is_host() {
-        return Ok(None);
+        return None;
     }
-    seismic_native_target::process::count_driver_memory(u128::from_le_bytes(descriptor.uuid), || {
-        crate::nvml::context_bytes(descriptor.uuid)
-    })
-    .map(Some)
-    .map_err(|error| {
-        ExecutionError::SubmissionFailed(format!("the context's driver memory is unread: {error}"))
-    })
+    let ordinal = descriptor.ordinal;
+    let uuid = descriptor.uuid;
+    let Ok(memory) = seismic_native_target::process::count_driver_memory(
+        u128::from_le_bytes(uuid),
+        || -> Result<u64, std::convert::Infallible> {
+            let (bytes, fallback) = resolve_context_driver_memory(crate::nvml::context_bytes(uuid));
+            if let Some(reason) = fallback {
+                tracing::warn!(
+                    ordinal,
+                    reason = %reason,
+                    "CUDA unified-memory context baseline unavailable from NVML"
+                );
+            }
+            Ok(bytes)
+        },
+    );
+    Some(memory)
 }
 
 #[cfg(target_os = "windows")]
 fn counted_driver_memory(
-    _ordinal: u32,
-) -> Result<Option<Arc<seismic_native_target::process::DriverMemory>>, ExecutionError> {
-    Ok(None)
+    _descriptor: &crate::DeviceDescriptor,
+) -> Option<Arc<seismic_native_target::process::DriverMemory>> {
+    None
 }
 
 /// Opening the device failed on `error`: busy where the driver is out of
@@ -1282,18 +1514,106 @@ fn counted_driver_memory(
 /// stated as the submission's failure.
 fn opening_error(error: DriverError) -> TargetError {
     let busy = error.is_busy();
-    let reason = submission_error(error).to_string();
+    let reason = if error.is_device_loss() {
+        ExecutionError::DeviceLost(error.to_string())
+    } else {
+        ExecutionError::SubmissionFailed(error.to_string())
+    }
+    .to_string();
     match busy {
         true => TargetError::DeviceBusy(reason),
         false => TargetError::DeviceUnavailable(reason),
     }
 }
 
-fn submission_error(error: DriverError) -> ExecutionError {
+/// Available headroom for additional `cuMemHostRegister(..., DEVICEMAP)` host-tier
+/// pool blocks on a Windows WDDM discrete CUDA adapter, derived from DXGI's
+/// `DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL` (`Budget`, `CurrentUsage`) and live
+/// tracked registered host bytes (`tracked_registered`).
+///
+/// Reserves `(budget / 16).clamp(256 MiB, 1024 MiB).min(budget)` below `budget`
+/// for CUDA command-submission staging, pinned control words, upload buffers,
+/// and WDDM VidMm non-local overhead (continuous and strictly monotone in
+/// `budget`), and floors usage at `tracked_registered` to guard against DXGI
+/// `CurrentUsage` counter lag right after `cuMemHostRegister`.
+///
+/// Returns `None` when `budget == 0` (no non-local cap reported).
+/// Live `(available, excess)` headroom on a Windows WDDM non-local shared GPU
+/// memory segment (`DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`), keeping a bounded
+/// submission reserve free and guarding against lagging `CurrentUsage` via
+/// `tracked_registered`.
+pub fn wddm_non_local_room(
+    budget: u64,
+    current_usage: u64,
+    tracked_registered: u64,
+) -> Option<(u64, u64)> {
+    seismic_topology::wddm_non_local_room(budget, current_usage, tracked_registered)
+}
+
+pub fn wddm_non_local_headroom(
+    budget: u64,
+    current_usage: u64,
+    tracked_registered: u64,
+) -> Option<u64> {
+    seismic_topology::wddm_non_local_headroom(budget, current_usage, tracked_registered)
+}
+
+/// Single-owner CUDA driver error classifier for command, copy, transfer, and
+/// graph submission (matching Vulkan's `Device::classify`):
+/// - device/context loss -> [`ExecutionError::DeviceLost`]
+/// - `CUDA_ERROR_OUT_OF_MEMORY` -> [`ExecutionError::DeviceRefused`] so WDDM /
+///   driver OOM during `cuMemcpyDtoDAsync`, `cuLaunchKernel`, event recording,
+///   or transfer enqueues surfaces as a typed capacity refusal rather than an
+///   unrecoverable submission failure or cache-reclaim invariant panic (#634).
+/// - any other error -> [`ExecutionError::SubmissionFailed`].
+pub(crate) fn classify_driver_error(
+    error: DriverError,
+    required: u64,
+    reading: impl FnOnce() -> RefusalReading,
+) -> ExecutionError {
     if error.is_device_loss() {
         ExecutionError::DeviceLost(error.to_string())
+    } else if error.code == OUT_OF_MEMORY {
+        ExecutionError::DeviceRefused {
+            required,
+            reading: reading(),
+        }
     } else {
         ExecutionError::SubmissionFailed(error.to_string())
+    }
+}
+
+fn transfer_error(
+    error: DriverError,
+    bytes: u64,
+    reading: impl FnOnce() -> RefusalReading,
+) -> ExecutionError {
+    classify_driver_error(error, bytes.max(1), reading)
+}
+
+pub(crate) fn submission_error(error: DriverError) -> ExecutionError {
+    classify_driver_error(error, 0, || RefusalReading::Unread)
+}
+
+fn resolve_memory_info(
+    cuda: Result<MemoryInfo, ExecutionError>,
+    nvml: impl FnOnce() -> Option<crate::nvml::MemorySample>,
+) -> Result<MemoryInfo, ExecutionError> {
+    match cuda {
+        Ok(mut info) => {
+            if let Some(sample) = nvml() {
+                info.free_bytes = info.free_bytes.min(sample.free);
+            }
+            Ok(info)
+        }
+        Err(error @ ExecutionError::DeviceRefused { .. }) => match nvml() {
+            Some(sample) => Ok(MemoryInfo {
+                free_bytes: sample.free,
+                total_bytes: sample.total,
+            }),
+            None => Err(error),
+        },
+        Err(error) => Err(error),
     }
 }
 fn synchronization_error(error: DriverError) -> ExecutionError {
@@ -1407,5 +1727,262 @@ mod tests {
         drop(in_flight);
         assert_eq!(stream.syncs.load(Ordering::SeqCst), 2);
         assert_eq!(drops.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn wddm_non_local_headroom_reserves_submission_margin_and_guards_dxgi_lag() {
+        use super::wddm_non_local_headroom;
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        // Zero budget means DXGI reported no non-local cap.
+        assert_eq!(wddm_non_local_headroom(0, 0, 0), None);
+
+        // 8 GiB shared GPU budget (16 GB RAM laptop): reserve = 512 MiB.
+        assert_eq!(
+            wddm_non_local_headroom(8 * GIB, 512 * MIB, 0),
+            Some(8 * GIB - 512 * MIB - 512 * MIB)
+        );
+        // 16 GiB shared GPU budget (32 GB RAM laptop): reserve = 1 GiB.
+        assert_eq!(
+            wddm_non_local_headroom(16 * GIB, 2 * GIB, 0),
+            Some(16 * GIB - GIB - 2 * GIB)
+        );
+        // 32 GiB shared GPU budget (64 GB RAM workstation): reserve capped at 1 GiB.
+        assert_eq!(
+            wddm_non_local_headroom(32 * GIB, 0, 0),
+            Some(32 * GIB - GIB)
+        );
+        // Tracked registered host bytes guard against lagging DXGI CurrentUsage.
+        assert_eq!(
+            wddm_non_local_headroom(16 * GIB, GIB, 12 * GIB),
+            Some(16 * GIB - GIB - 12 * GIB)
+        );
+        // Exhaustion clamps cleanly to 0 without underflow.
+        assert_eq!(wddm_non_local_headroom(16 * GIB, 15 * GIB + 512 * MIB, 0), Some(0));
+        assert_eq!(wddm_non_local_headroom(16 * GIB, 0, 16 * GIB), Some(0));
+        assert_eq!(wddm_non_local_headroom(128 * MIB, 0, 0), Some(0));
+
+        // Continuous and strictly monotone across the 4 GiB and 16 GiB clamp boundaries.
+        for &(lo, hi) in &[
+            (4 * GIB - 1, 4 * GIB),
+            (4 * GIB, 4 * GIB + 1),
+            (16 * GIB - 1, 16 * GIB),
+            (16 * GIB, 16 * GIB + 1),
+        ] {
+            let lo_room = wddm_non_local_headroom(lo, 0, 0).unwrap();
+            let hi_room = wddm_non_local_headroom(hi, 0, 0).unwrap();
+            assert!(
+                lo_room <= hi_room && hi_room - lo_room <= 1,
+                "wddm_non_local_headroom must be continuous and monotone across {lo} -> {hi}: {lo_room} vs {hi_room}"
+            );
+        }
+    }
+
+    #[test]
+    fn transfer_error_preserves_oom_as_device_refused_and_device_loss() {
+        use super::{transfer_error, OUT_OF_MEMORY};
+        use seismic_compiler::errors::{ExecutionError, RefusalReading};
+
+        let oom = DriverError {
+            operation: "upload",
+            code: OUT_OF_MEMORY,
+            description: "out of memory".into(),
+        };
+        let mapped = transfer_error(oom, 12, || RefusalReading::DeviceFree {
+            free: 4096,
+            total: 8 << 30,
+        });
+        assert!(
+            mapped.capacity_refusal().is_some(),
+            "CUDA upload OOM must produce a typed capacity refusal, got {mapped:?}"
+        );
+        assert!(matches!(
+            mapped,
+            ExecutionError::DeviceRefused {
+                required: 12,
+                reading: RefusalReading::DeviceFree { free: 4096, total },
+            } if total == (8 << 30)
+        ));
+
+        let generic = DriverError {
+            operation: "upload",
+            code: 1, // CUDA_ERROR_INVALID_VALUE
+            description: "invalid argument".into(),
+        };
+        assert!(matches!(
+            transfer_error(generic, 12, || RefusalReading::Unread),
+            ExecutionError::SubmissionFailed(_)
+        ));
+    }
+
+    /// Regression for #634: CUDA stream/copy submission OOM (`CUDA_ERROR_OUT_OF_MEMORY`
+    /// during `cuMemcpyDtoDAsync` in `Pool::vacate_emptiest`, kernel launch, or transfer
+    /// enqueue) must classify as `ExecutionError::DeviceRefused` (never `SubmissionFailed`)
+    /// so `Pool::return_freed_inner` defers block vacation instead of panicking reclaim.
+    #[test]
+    fn submission_error_classifies_device_copy_oom_as_device_refused() {
+        use super::{classify_driver_error, submission_error, OUT_OF_MEMORY};
+        use seismic_compiler::errors::{ExecutionError, RefusalReading};
+
+        let copy_oom = DriverError {
+            operation: "device copy",
+            code: OUT_OF_MEMORY,
+            description: "out of memory".into(),
+        };
+        let unsized_refusal = submission_error(copy_oom.clone());
+        assert_eq!(
+            unsized_refusal.capacity_refusal(),
+            Some((0, 0)),
+            "CUDA device copy OOM must surface as a typed capacity refusal, got {unsized_refusal:?}"
+        );
+        assert!(matches!(
+            unsized_refusal,
+            ExecutionError::DeviceRefused {
+                required: 0,
+                reading: RefusalReading::Unread,
+            }
+        ));
+
+        let with_reading = classify_driver_error(copy_oom, 0, || RefusalReading::DeviceFree {
+            free: 0,
+            total: 32 << 30,
+        });
+        assert_eq!(with_reading.capacity_refusal(), Some((0, 0)));
+        assert!(matches!(
+            with_reading,
+            ExecutionError::DeviceRefused {
+                required: 0,
+                reading: RefusalReading::DeviceFree { free: 0, total },
+            } if total == (32 << 30)
+        ));
+
+        let lost = submission_error(DriverError {
+            operation: "device copy",
+            code: 700, // CUDA_ERROR_ILLEGAL_ADDRESS
+            description: "illegal address".into(),
+        });
+        assert!(matches!(lost, ExecutionError::DeviceLost(_)));
+
+        let invalid = submission_error(DriverError {
+            operation: "device copy",
+            code: 1, // CUDA_ERROR_INVALID_VALUE
+            description: "invalid value".into(),
+        });
+        assert!(matches!(invalid, ExecutionError::SubmissionFailed(_)));
+    }
+
+    #[test]
+    fn small_transfer_staging_threshold_covers_record_tables_and_control_writes() {
+        use crate::driver::{use_pinned_transfer_staging, SMALL_TRANSFER_STAGING_BYTES};
+        assert!(!use_pinned_transfer_staging(0));
+        assert!(use_pinned_transfer_staging(4)); // window index
+        assert!(use_pinned_transfer_staging(8)); // single-matrix record table
+        assert!(use_pinned_transfer_staging(12)); // write_blocks [blocks, 0, 1]
+        assert!(use_pinned_transfer_staging(64)); // 8-matrix record table
+        assert!(use_pinned_transfer_staging(SMALL_TRANSFER_STAGING_BYTES));
+        assert!(!use_pinned_transfer_staging(SMALL_TRANSFER_STAGING_BYTES + 1));
+    }
+
+    #[test]
+    fn resolve_memory_info_falls_back_to_nvml_only_on_transient_device_refused() {
+        use super::{resolve_memory_info, MemoryInfo};
+        use crate::nvml::MemorySample;
+        use seismic_compiler::errors::{ExecutionError, RefusalReading};
+        const GIB: u64 = 1 << 30;
+
+        let cuda_ok = MemoryInfo { free_bytes: 8 * GIB, total_bytes: 12 * GIB };
+        let nvml_tighter = MemorySample { total: 12 * GIB, reserved: 0, free: 6 * GIB };
+        let nvml_looser = MemorySample { total: 12 * GIB, reserved: 0, free: 10 * GIB };
+
+        assert_eq!(
+            resolve_memory_info(Ok(cuda_ok), || Some(nvml_tighter)).unwrap(),
+            MemoryInfo { free_bytes: 6 * GIB, total_bytes: 12 * GIB }
+        );
+        assert_eq!(
+            resolve_memory_info(Ok(cuda_ok), || Some(nvml_looser)).unwrap(),
+            cuda_ok
+        );
+        assert_eq!(resolve_memory_info(Ok(cuda_ok), || None).unwrap(), cuda_ok);
+
+        // Issue #714: transient CUDA_ERROR_OUT_OF_MEMORY from cuMemGetInfo falls
+        // back to live NVML sample when available, or preserves DeviceRefused when absent.
+        let oom = ExecutionError::DeviceRefused {
+            required: 0,
+            reading: RefusalReading::Unread,
+        };
+        assert_eq!(
+            resolve_memory_info(Err(oom), || Some(nvml_tighter)).unwrap(),
+            MemoryInfo { free_bytes: 6 * GIB, total_bytes: 12 * GIB }
+        );
+        let oom2 = ExecutionError::DeviceRefused {
+            required: 0,
+            reading: RefusalReading::Unread,
+        };
+        assert!(matches!(
+            resolve_memory_info(Err(oom2), || None),
+            Err(ExecutionError::DeviceRefused {
+                required: 0,
+                reading: RefusalReading::Unread,
+            })
+        ));
+
+        // Fatal errors (DeviceLost / SubmissionFailed) must NEVER be masked by NVML.
+        let mut nvml_called = false;
+        let lost = resolve_memory_info(Err(ExecutionError::DeviceLost("device lost".into())), || {
+            nvml_called = true;
+            Some(nvml_tighter)
+        });
+        assert!(matches!(lost, Err(ExecutionError::DeviceLost(_))));
+        assert!(!nvml_called, "NVML fallback must not run on fatal DeviceLost");
+    }
+
+    /// Issue #900 (NVIDIA Jetson Orin / NVML-absent unified-memory CUDA):
+    /// when NVML cannot report the context's baseline bytes (`Unavailable` on
+    /// Tegra, `Unlisted` in a container PID namespace, `Unsupported`, etc.),
+    /// `resolve_context_driver_memory` falls back to a `0` baseline with a
+    /// diagnostic reason instead of failing device open, while still preserving
+    /// exact NVML counts when available (e.g. GB10) and continuing to track
+    /// subsequent driver allocations in `DriverMemory`.
+    #[test]
+    fn resolve_context_driver_memory_falls_back_when_nvml_unavailable() {
+        use super::resolve_context_driver_memory;
+        use crate::nvml::ProcessMemoryError;
+
+        // GB10 / bare-metal Linux with NVML: exact baseline, no warning.
+        assert_eq!(resolve_context_driver_memory(Ok(262 << 20)), (262 << 20, None));
+
+        // Jetson Orin (no NVML), container PID namespace, or unsupported query:
+        // zero context baseline + diagnostic warning, never an error.
+        for error in [
+            ProcessMemoryError::Unavailable,
+            ProcessMemoryError::Unsupported,
+            ProcessMemoryError::Query(3),
+            ProcessMemoryError::Unlisted { pid: 42 },
+            ProcessMemoryError::Unreported { pid: 42 },
+        ] {
+            let expected_fragment = error.to_string();
+            let (bytes, warning) = resolve_context_driver_memory(Err(error));
+            assert_eq!(bytes, 0);
+            let warning = warning.expect("missing NVML context baseline must emit diagnostic");
+            assert!(
+                warning.contains(&expected_fragment),
+                "warning `{warning}` should include `{expected_fragment}`"
+            );
+        }
+
+        // Installing DriverMemory with a 0 baseline still tracks allocations verbatim.
+        let key = u128::from_le_bytes(*b"jetson-orin-900!");
+        let Ok(account) = seismic_native_target::process::count_driver_memory(
+            key,
+            || -> Result<u64, std::convert::Infallible> {
+                Ok(resolve_context_driver_memory(Err(ProcessMemoryError::Unavailable)).0)
+            },
+        );
+        assert_eq!(account.held_bytes(), 0);
+        account.allocated(64 << 20);
+        assert_eq!(account.held_bytes(), 64 << 20);
+        account.freed(64 << 20);
+        assert_eq!(account.held_bytes(), 0);
     }
 }

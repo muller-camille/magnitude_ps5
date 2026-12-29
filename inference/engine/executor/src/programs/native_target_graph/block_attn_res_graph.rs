@@ -23,7 +23,7 @@ use crate::operators::routed::{
     fused_graph::decodes,
     split::{Crossing, Merged, SplitPorts, split as split_shape},
 };
-use crate::programs::graph::facts::constant;
+use crate::programs::graph::{SubmissionMode, facts::constant};
 use magnitude_family_contracts::{
     AttentionGate, AttentionSinks, BlockAttentionNorm, BlockAttentionQueries, BlockAttentionStream,
     BlockTransition, CrossPassInput, Decoder, ExitNorm, GateFunction, HeadNorm,
@@ -1601,14 +1601,14 @@ pub(crate) struct BarLayoutKey {
 /// owns its own residual bank; all steps share one `NativeGraphFamilySlot`
 /// because they execute sequentially on the single compute queue; `Exit` writes
 /// directly into `ffn_out_buf` once all FFN layers complete).
-pub(super) struct BarStepBuffers {
-    pub(super) sources_buf: Tensor,
-    pub(super) bank_buf: Option<Tensor>,
-    pub(super) cp_msgs_buf: Option<Tensor>,
-    pub(super) prelude_partial: Option<Tensor>,
-    pub(super) ffn_in_buf: Tensor,
-    pub(super) ffn_in_3d: Tensor,
-    pub(super) ffn_out_buf: Tensor,
+pub(crate) struct BarStepBuffers {
+    pub(crate) sources_buf: Tensor,
+    pub(crate) bank_buf: Option<Tensor>,
+    pub(crate) cp_msgs_buf: Option<Tensor>,
+    pub(crate) prelude_partial: Option<Tensor>,
+    pub(crate) ffn_in_buf: Tensor,
+    pub(crate) ffn_in_3d: Tensor,
+    pub(crate) ffn_out_buf: Tensor,
     /// Reusable pinned/shared `[m, 2]` i32 guess buffer for `TargetTokens::Host`
     /// steps (e.g. DFlash2 verify), avoiding per-step `Tensor::from_host`
     /// allocations, blocking transfer syncs, and CUDA graph address rebinds.
@@ -1885,57 +1885,94 @@ impl BarStepScratch {
     }
 }
 
-struct BoundBarEntry {
-    plan: NativeGraphPlan,
-    bound: BoundNativeGraphPlan,
-    entry_hidden: NativePort,
-    sources_buf: NativePort,
+pub(crate) struct BoundBarEntry {
+    pub(crate) plan: NativeGraphPlan,
+    pub(crate) bound: BoundNativeGraphPlan,
+    pub(crate) entry_hidden: NativePort,
+    pub(crate) sources_buf: NativePort,
 }
 
 pub(super) type GroupedStepBuf = Crossing<Tensor>;
 pub(super) type GroupedMergedBuf = (Tensor, Tensor, Tensor);
 
-struct BoundBarAttnAndMix {
-    plan: NativeGraphPlan,
-    bound: BoundNativeGraphPlan,
-    sources_buf: NativePort,
-    bank_buf: Option<NativePort>,
-    cp_msgs_buf: Option<NativePort>,
-    prelude_partial: Option<NativePort>,
-    prev_ffn_out_buf: Option<NativePort>,
-    prev_ffn_post_conv_window: Option<NativePort>,
-    ffn_in_buf: Option<NativePort>,
-    ffn_in_is_3d: bool,
-    coords: NativePort,
-    visible: NativePort,
-    fresh: NativePort,
-    destinations: NativePort,
-    conv_segments: Option<NativePort>,
-    conv_stop: Option<NativePort>,
-    conv_prev_bank: Option<NativePort>,
-    conv_prev_tape: Option<NativePort>,
-    conv_next_bank: Option<NativePort>,
-    history_key: NativePort,
-    history_value: NativePort,
-    key_conv_window: Option<NativePort>,
-    value_conv_window: Option<NativePort>,
-    attn_post_conv_window: Option<NativePort>,
-    tap_buf: Option<NativePort>,
+pub(crate) struct BoundBarAttnAndMix {
+    pub(crate) plan: NativeGraphPlan,
+    pub(crate) bound: BoundNativeGraphPlan,
+    pub(crate) sources_buf: NativePort,
+    pub(crate) bank_buf: Option<NativePort>,
+    pub(crate) cp_msgs_buf: Option<NativePort>,
+    pub(crate) prelude_partial: Option<NativePort>,
+    pub(crate) prev_ffn_out_buf: Option<NativePort>,
+    pub(crate) prev_ffn_post_conv_window: Option<NativePort>,
+    pub(crate) ffn_in_buf: Option<NativePort>,
+    pub(crate) ffn_in_is_3d: bool,
+    pub(crate) coords: NativePort,
+    pub(crate) visible: NativePort,
+    pub(crate) fresh: NativePort,
+    pub(crate) destinations: NativePort,
+    pub(crate) conv_segments: Option<NativePort>,
+    pub(crate) conv_stop: Option<NativePort>,
+    pub(crate) conv_prev_bank: Option<NativePort>,
+    pub(crate) conv_prev_tape: Option<NativePort>,
+    pub(crate) conv_next_bank: Option<NativePort>,
+    pub(crate) history_key: NativePort,
+    pub(crate) history_value: NativePort,
+    pub(crate) key_conv_window: Option<NativePort>,
+    pub(crate) value_conv_window: Option<NativePort>,
+    pub(crate) attn_post_conv_window: Option<NativePort>,
+    pub(crate) tap_buf: Option<NativePort>,
+    /// Populated only for sharded multi-GPU `ShardedBarFamily` where
+    /// `attn_partial` (`[M, H]` F32) is exported for `AllReduce` before
+    /// `ShardedBarAttnPost` runs `attn_post_conv` + commit + FFN mix.
+    pub(crate) attn_partial_out: Option<WorkflowTensor>,
 }
 
-struct BoundBarExit {
-    plan: NativeGraphPlan,
-    bound: BoundNativeGraphPlan,
-    sources_buf: NativePort,
-    prev_ffn_out_buf: Option<NativePort>,
-    conv_segments: Option<NativePort>,
-    conv_stop: Option<NativePort>,
-    conv_prev_bank: Option<NativePort>,
-    conv_prev_tape: Option<NativePort>,
-    conv_next_bank: Option<NativePort>,
-    prev_ffn_post_conv_window: Option<NativePort>,
-    exit_hidden: NativePort,
-    tap_buf: Option<NativePort>,
+/// Replicated post-AllReduce graph for one `BlockAttnRes` block in
+/// `ShardedMeshExecutor`: takes `attn_reduced_buf` (`[M, H]` F32, overwritten
+/// directly by `ReduceWriteMode::OverwriteDst`), runs `attn_post_conv` /
+/// `stream_join` + commit into `sources_buf`, and runs FFN `block_attn_res_mix`
+/// into `ffn_in_buf`.
+pub(crate) struct ShardedBarAttnPost {
+    pub(crate) plan: NativeGraphPlan,
+    pub(crate) bound: BoundNativeGraphPlan,
+    pub(crate) sources_buf: NativePort,
+    pub(crate) bank_buf: Option<NativePort>,
+    pub(crate) cp_msgs_buf: Option<NativePort>,
+    pub(crate) attn_reduced_buf: NativePort,
+    pub(crate) attn_post_conv_window: Option<NativePort>,
+    pub(crate) conv_segments: Option<NativePort>,
+    pub(crate) conv_stop: Option<NativePort>,
+    pub(crate) conv_prev_bank: Option<NativePort>,
+    pub(crate) conv_prev_tape: Option<NativePort>,
+    pub(crate) conv_next_bank: Option<NativePort>,
+    pub(crate) ffn_in_buf: Option<NativePort>,
+    pub(crate) ffn_in_is_3d: bool,
+}
+
+pub(crate) struct BoundBarExit {
+    pub(crate) plan: NativeGraphPlan,
+    pub(crate) bound: BoundNativeGraphPlan,
+    pub(crate) sources_buf: NativePort,
+    pub(crate) prev_ffn_out_buf: Option<NativePort>,
+    pub(crate) conv_segments: Option<NativePort>,
+    pub(crate) conv_stop: Option<NativePort>,
+    pub(crate) conv_prev_bank: Option<NativePort>,
+    pub(crate) conv_prev_tape: Option<NativePort>,
+    pub(crate) conv_next_bank: Option<NativePort>,
+    pub(crate) prev_ffn_post_conv_window: Option<NativePort>,
+    pub(crate) exit_hidden: NativePort,
+    pub(crate) tap_buf: Option<NativePort>,
+}
+
+/// Complete sharded multi-GPU `BlockAttnRes` graph family for one row class.
+pub(crate) struct ShardedBarFamily {
+    pub(crate) entry: BoundBarEntry,
+    pub(crate) blocks: Vec<(BoundBarAttnAndMix, ShardedBarAttnPost)>,
+    pub(crate) exit: BoundBarExit,
+    pub(crate) bufs: BarStepBuffers,
+    pub(crate) attn_reduced_buf: Tensor,
+    pub(crate) exit_hidden_buf: Tensor,
+    pub(crate) _owned_tensors: Vec<Tensor>,
 }
 
 /// Complete sealed & statically weight-bound family of `NativeGraphPlan`s for
@@ -2055,11 +2092,17 @@ pub(super) fn materialize_fused_weights(
 
 /// Helper for collecting static bindings (`(NativePort, Tensor)`) while building
 /// a single `NativeGraph`.
+#[derive(Default)]
+struct FamilyStatics {
+    owned: Vec<Tensor>,
+    zeros: HashMap<(Element, Vec<u64>), Tensor>,
+}
+
 struct StaticCollector<'a, 'b> {
     charges: &'a Charges,
     fused_proj_cache: &'a Mutex<HashMap<Vec<FusedWeightKey>, Tensor>>,
     empty_tensor_cache: &'a Mutex<HashMap<(Element, Vec<u64>), Tensor>>,
-    owned: &'b mut Vec<Tensor>,
+    statics: &'b mut FamilyStatics,
     pairs: Vec<(NativePort, Tensor)>,
 }
 
@@ -2068,13 +2111,13 @@ impl<'a, 'b> StaticCollector<'a, 'b> {
         charges: &'a Charges,
         fused_proj_cache: &'a Mutex<HashMap<Vec<FusedWeightKey>, Tensor>>,
         empty_tensor_cache: &'a Mutex<HashMap<(Element, Vec<u64>), Tensor>>,
-        owned: &'b mut Vec<Tensor>,
+        statics: &'b mut FamilyStatics,
     ) -> Self {
         Self {
             charges,
             fused_proj_cache,
             empty_tensor_cache,
-            owned,
+            statics,
             pairs: Vec::new(),
         }
     }
@@ -2092,7 +2135,7 @@ impl<'a, 'b> StaticCollector<'a, 'b> {
         let t = Tensor::from_host(self.charges, Element::i32(), shape, &bytes)
             .map_err(|e| e.to_string())?;
         let port = self.bind_tensor(graph, &t)?;
-        self.owned.push(t);
+        self.statics.owned.push(t);
         Ok(port)
     }
 
@@ -2116,10 +2159,17 @@ impl<'a, 'b> StaticCollector<'a, 'b> {
     }
 
     fn bind_zeros(&mut self, graph: &mut NativeGraph, elem: Element, shape: &[u64]) -> Result<NativePort, String> {
-        let t = Tensor::zeros(self.charges, elem, shape).map_err(|e| e.to_string())?;
-        let port = self.bind_tensor(graph, &t)?;
-        self.owned.push(t);
-        Ok(port)
+        let key = (elem, shape.to_vec());
+        let t = match self.statics.zeros.get(&key) {
+            Some(existing) => existing.clone(),
+            None => {
+                let fresh = Tensor::zeros(self.charges, elem, shape).map_err(|e| e.to_string())?;
+                self.statics.owned.push(fresh.clone());
+                self.statics.zeros.insert(key, fresh.clone());
+                fresh
+            }
+        };
+        self.bind_tensor(graph, &t)
     }
 
     fn get_or_fuse_weights(
@@ -2208,6 +2258,7 @@ fn enqueue_project(
         Some(b) => sc.bind_tensor(graph, b)?,
         None => sc.bind_empty(graph, Element::f32(), &[0])?,
     };
+    let rht_port = sc.bind_empty(graph, Element::i32(), &[0, 0])?;
     Ok(graph
         .enqueue(
             kernel,
@@ -2216,6 +2267,7 @@ fn enqueue_project(
                 weight: w_port.tensor().into(),
                 weight_scale: scale_port.tensor().into(),
                 weight_bound: bound_port.tensor().into(),
+                rht: rht_port.tensor().into(),
             },
         )
         .map_err(|e| format!("enqueue project_rows: {e}"))?
@@ -2772,6 +2824,7 @@ fn enqueue_cross_pass_split_qkv(
                         .value;
 
                     let empty_f32 = sc.bind_empty(graph, Element::f32(), &[0])?;
+                    let empty_rht = sc.bind_empty(graph, Element::i32(), &[0, 0])?;
                     graph
                         .enqueue(
                             down_k,
@@ -2780,6 +2833,7 @@ fn enqueue_cross_pass_split_qkv(
                                 weight: down3_port.tensor().into(),
                                 weight_scale: empty_f32.tensor().into(),
                                 weight_bound: empty_f32.tensor().into(),
+                                rht: empty_rht.tensor().into(),
                             },
                         )
                         .map_err(|e| format!("enqueue G=3 W_down project_rows: {e}"))?
@@ -2845,6 +2899,7 @@ fn enqueue_cross_pass_split_qkv(
                 } else {
                     let gf_k = gf_ranged_opt.unwrap().for_static_rows(m);
                     let empty_f32 = sc.bind_empty(graph, Element::f32(), &[0])?;
+                    let empty_rht = sc.bind_empty(graph, Element::i32(), &[0, 0])?;
                     let gf3 = graph
                         .enqueue(
                             gf_k,
@@ -2853,6 +2908,7 @@ fn enqueue_cross_pass_split_qkv(
                                 weight: gf3_port.tensor().into(),
                                 weight_scale: empty_f32.tensor().into(),
                                 weight_bound: empty_f32.tensor().into(),
+                                rht: empty_rht.tensor().into(),
                             },
                         )
                         .map_err(|e| format!("enqueue G=3 gain+forget project_rows: {e}"))?
@@ -3093,7 +3149,8 @@ fn build_bound_entry(
     bound_bar: &BoundBlockAttnRes,
     decoder: &Decoder,
     key: &BarLayoutKey,
-    owned_tensors: &mut Vec<Tensor>,
+    submission_override: Option<SubmissionMode>,
+    statics: &mut FamilyStatics,
     all_plans: &mut Vec<NativeGraphPlan>,
 ) -> Result<BoundBarEntry, String> {
     let prepared = &bound_bar.prepared;
@@ -3108,7 +3165,7 @@ fn build_bound_entry(
         charges,
         &bound_bar.fused_proj_cache,
         &bound_bar.empty_tensor_cache,
-        owned_tensors,
+        statics,
     );
     let entry_hidden = graph
         .port(Element::f32(), &[m, h])
@@ -3126,11 +3183,10 @@ fn build_bound_entry(
             },
         )
         .map_err(|e| format!("enqueue entry feature_copy: {e}"))?;
-    let plan = crate::programs::graph::seal_plan_with_mode(
-        graph,
-        bound_bar.prepared.prefill_submission_for(m),
-    )
-    .map_err(|e| format!("seal entry: {e}"))?;
+    let submission =
+        submission_override.unwrap_or_else(|| bound_bar.prepared.prefill_submission_for(m));
+    let plan = crate::programs::graph::seal_plan_with_mode(graph, submission)
+        .map_err(|e| format!("seal entry: {e}"))?;
     let bound = sc.finish_bind(&plan, "entry")?;
     all_plans.push(plan.clone());
     Ok(BoundBarEntry {
@@ -3255,7 +3311,8 @@ fn build_bound_exit(
         &BlockAttnResLayerState,
         u32,
     )>,
-    owned_tensors: &mut Vec<Tensor>,
+    submission_override: Option<SubmissionMode>,
+    statics: &mut FamilyStatics,
     all_plans: &mut Vec<NativeGraphPlan>,
 ) -> Result<BoundBarExit, String> {
     let prepared = &bound_bar.prepared;
@@ -3278,7 +3335,7 @@ fn build_bound_exit(
         charges,
         &bound_bar.fused_proj_cache,
         &bound_bar.empty_tensor_cache,
-        owned_tensors,
+        statics,
     );
     let mut sources_buf = graph
         .port(Element::f32(), &[schedule.max_sources, m, h])
@@ -3414,11 +3471,10 @@ fn build_bound_exit(
     } else {
         None
     };
-    let plan = crate::programs::graph::seal_plan_with_mode(
-        graph,
-        bound_bar.prepared.prefill_submission_for(m),
-    )
-    .map_err(|e| format!("seal exit: {e}"))?;
+    let submission =
+        submission_override.unwrap_or_else(|| bound_bar.prepared.prefill_submission_for(m));
+    let plan = crate::programs::graph::seal_plan_with_mode(graph, submission)
+        .map_err(|e| format!("seal exit: {e}"))?;
     let bound = sc.finish_bind(&plan, "exit")?;
     all_plans.push(plan.clone());
     Ok(BoundBarExit {
@@ -4366,6 +4422,425 @@ fn enqueue_pass_transition(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
+fn enqueue_bar_rel_bias(
+    prepared: &PreparedBlockAttnRes,
+    weights: &HashMap<WeightRole, BoundWeight>,
+    graph: &mut seismic::NativeGraph,
+    sc: &mut StaticCollector<'_, '_>,
+    attn: &magnitude_family_contracts::Attention,
+    attn_scope: WeightScope,
+    m: u64,
+    xq_norm: &seismic::WorkflowTensorView,
+    fused_r_v: Option<&seismic::WorkflowTensorView>,
+    fused_r_ready: Option<(WorkflowTensor, WorkflowTensor, WorkflowTensor)>,
+    coords: &NativePort,
+    log_floor: f32,
+    log_alpha: f32,
+) -> Result<
+    (
+        WorkflowTensor,
+        Option<WorkflowTensor>,
+        Option<seismic::WorkflowTensorView>,
+        WorkflowTensor,
+    ),
+    String,
+> {
+    let mut r_3d_view: Option<seismic::WorkflowTensorView> = None;
+    let (rel_bias_t, rel_query_opt, rel_proj_t) = if let Some((rb, rq, rp)) = fused_r_ready {
+        (rb, Some(rq), rp)
+    } else if let Some(RelativeBias {
+        d_rel,
+        rel_clip,
+        ..
+    }) = &attn.relative_bias
+    {
+        let w_rb = weights
+            .get(&WeightRole {
+                scope: attn_scope,
+                kind: WeightKind::RelativeBiasProjection,
+            })
+            .ok_or("missing RelativeBiasProjection")?;
+        let r_3d = match fused_r_v {
+            Some(rv) => rv.reshape(&[m, attn.heads, *d_rel]),
+            None => {
+                let w_r = weights
+                    .get(&WeightRole {
+                        scope: attn_scope,
+                        kind: WeightKind::RelativeQuery,
+                    })
+                    .ok_or("missing RelativeQuery")?;
+                enqueue_project(
+                    prepared,
+                    graph,
+                    sc,
+                    m,
+                    xq_norm.into(),
+                    prepared.activation,
+                    w_r,
+                    prepared.activation,
+                )?
+                .reshape(&[m, attn.heads, *d_rel])
+            }
+        };
+        if w_rb.element() == prepared.activation {
+            let r_ready: Option<WorkflowTensor> = match rel_clip {
+                HeadNorm::L2Clip {
+                    threshold,
+                    epsilon,
+                    scale,
+                } => {
+                    let sc_port = if scale.is_some() {
+                        let w = weights
+                            .get(&WeightRole {
+                                scope: attn_scope,
+                                kind: WeightKind::RelativeQueryNorm,
+                            })
+                            .ok_or("missing RelativeQueryNorm")?;
+                        sc.bind_tensor(graph, &w.tensor)?
+                    } else {
+                        sc.bind_empty(graph, Element::f32(), &[0, *d_rel])?
+                    };
+                    Some(
+                        graph
+                            .enqueue(
+                                &prepared.head_l2_clip,
+                                head_l2_clip::WorkflowArgs {
+                                    x: (&r_3d).into(),
+                                    scale: sc_port.tensor().into(),
+                                    coordinates: coords.tensor().into(),
+                                    threshold: (*threshold as f32).into(),
+                                    epsilon: (*epsilon as f32).into(),
+                                    log_floor: log_floor.into(),
+                                    log_alpha: log_alpha.into(),
+                                },
+                            )
+                            .map_err(|e| format!("enqueue R head_l2_clip: {e}"))?
+                            .value,
+                    )
+                }
+                _ => {
+                    r_3d_view = Some(r_3d);
+                    None
+                }
+            };
+            let empty_rb = sc.bind_empty(graph, Element::f32(), &[m, attn.heads, 0])?;
+            let wrb_port = sc.bind_tensor(graph, &w_rb.tensor)?;
+            (empty_rb.tensor().clone(), r_ready, wrb_port.tensor().clone())
+        } else {
+            let (sc_port, r_threshold, r_epsilon, r_log_floor, r_log_alpha) = match rel_clip {
+                HeadNorm::L2Clip {
+                    threshold,
+                    epsilon,
+                    scale,
+                } => {
+                    let port = if scale.is_some() {
+                        let w = weights
+                            .get(&WeightRole {
+                                scope: attn_scope,
+                                kind: WeightKind::RelativeQueryNorm,
+                            })
+                            .ok_or("missing RelativeQueryNorm")?;
+                        sc.bind_tensor(graph, &w.tensor)?
+                    } else {
+                        sc.bind_empty(graph, Element::f32(), &[0, *d_rel])?
+                    };
+                    (port, *threshold as f32, *epsilon as f32, log_floor, log_alpha)
+                }
+                _ => (
+                    sc.bind_empty(graph, Element::f32(), &[0, *d_rel])?,
+                    0.0f32,
+                    0.0f32,
+                    1.0f32,
+                    0.0f32,
+                ),
+            };
+            let rb_kernel = prepared
+                .rel_bias_projects
+                .get(&(prepared.activation, w_rb.element()))
+                .ok_or_else(|| {
+                    format!(
+                        "missing rel_bias_project kernel for ({:?}, {:?})",
+                        prepared.activation,
+                        w_rb.element()
+                    )
+                })?;
+            let wrb_port = sc.bind_tensor(graph, &w_rb.tensor)?;
+            let rb = graph
+                .enqueue(
+                    rb_kernel,
+                    rel_bias_project::WorkflowArgs {
+                        r: (&r_3d).into(),
+                        weight: wrb_port.tensor().into(),
+                        scale: sc_port.tensor().into(),
+                        coordinates: coords.tensor().into(),
+                        threshold: r_threshold.into(),
+                        epsilon: r_epsilon.into(),
+                        log_floor: r_log_floor.into(),
+                        log_alpha: r_log_alpha.into(),
+                    },
+                )
+                .map_err(|e| format!("enqueue rel_bias_project: {e}"))?
+                .value;
+            let empty_rq = sc.bind_empty(graph, prepared.activation, &[m, attn.heads, 0])?;
+            let empty_rp = sc.bind_empty(graph, prepared.activation, &[0, 0])?;
+            (rb, Some(empty_rq.tensor().clone()), empty_rp.tensor().clone())
+        }
+    } else {
+        let empty_rb = sc.bind_empty(graph, Element::f32(), &[m, attn.heads, 0])?;
+        let empty_rq = sc.bind_empty(graph, prepared.activation, &[m, attn.heads, 0])?;
+        let empty_rp = sc.bind_empty(graph, prepared.activation, &[0, 0])?;
+        (
+            empty_rb.tensor().clone(),
+            Some(empty_rq.tensor().clone()),
+            empty_rp.tensor().clone(),
+        )
+    };
+    Ok((rel_bias_t, rel_query_opt, r_3d_view, rel_proj_t))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn build_sharded_bar_attn_post(
+    bound_bar: &BoundBlockAttnRes,
+    b_idx: usize,
+    attn_sub: &magnitude_family_contracts::Sublayer,
+    attn_scope: WeightScope,
+    ffn_sub_opt: Option<&magnitude_family_contracts::Sublayer>,
+    ffn_scope: WeightScope,
+    sched: BarBlockSchedule,
+    layer_state: &BlockAttnResLayerState,
+    slab_banks: u32,
+    slots: u64,
+    m: u64,
+    h: u64,
+    norm_eps: f32,
+    scale_mix: f32,
+    norm_values: i32,
+    needs_bank_port: bool,
+    needs_cp_msgs_port: bool,
+    submission: SubmissionMode,
+    statics: &mut FamilyStatics,
+    all_plans: &mut Vec<NativeGraphPlan>,
+) -> Result<ShardedBarAttnPost, String> {
+    let prepared = &bound_bar.prepared;
+    let charges = &bound_bar.charges;
+    let device = charges.device();
+    let weights = &bound_bar.weights;
+    let schedule = &prepared.schedule;
+
+    // Build the replicated post-AllReduce graph: `attn_post_conv` or
+    // `stream_join` + commit into `sources_buf[attn_partial_out_slot]`
+    // and FFN `block_attn_res_mix`. (`attn_reduced_buf` is overwritten
+    // directly by `ReduceWriteMode::OverwriteDst` on the next step.)
+    let mut post_graph = device.native_graph();
+    let mut post_sc = StaticCollector::new(
+        charges,
+        &bound_bar.fused_proj_cache,
+        &bound_bar.empty_tensor_cache,
+        statics,
+    );
+    let mut post_sources = post_graph
+        .port(Element::f32(), &[schedule.max_sources, m, h])
+        .map_err(|e| e.to_string())?;
+    let post_attn_reduced = post_graph
+        .port(Element::f32(), &[m, h])
+        .map_err(|e| e.to_string())?;
+    let post_bank_buf = if needs_bank_port {
+        Some(
+            post_graph
+                .port(Element::f32(), &[schedule.max_bank, m, h])
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let post_cp_msgs_buf = if needs_cp_msgs_port {
+        Some(
+            post_graph
+                .port(Element::f32(), &[schedule.max_pass_cp_queries, m, h])
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let (p_cs, p_cstop, p_cpb, p_cpt, p_cnb) = if attn_sub.post_conv.is_some() {
+        (
+            Some(
+                post_graph
+                    .port(Element::i32(), &[slots + 1, 2])
+                    .map_err(|e| e.to_string())?,
+            ),
+            Some(
+                post_graph
+                    .port(Element::i32(), &[slots])
+                    .map_err(|e| e.to_string())?,
+            ),
+            Some(
+                post_graph
+                    .port(Element::i32(), &[slots])
+                    .map_err(|e| e.to_string())?,
+            ),
+            Some(
+                post_graph
+                    .port(Element::i32(), &[slots])
+                    .map_err(|e| e.to_string())?,
+            ),
+            Some(
+                post_graph
+                    .port(Element::i32(), &[slots])
+                    .map_err(|e| e.to_string())?,
+            ),
+        )
+    } else {
+        (None, None, None, None, None)
+    };
+    let post_attn_conv_win = if let Some(post_conv) = &attn_sub.post_conv {
+        let accumulate = match attn_sub.output {
+            OutputForm::BlockCommit => false,
+            OutputForm::Residual => {
+                if sched.attn_partial_in_slot != sched.attn_partial_out_slot {
+                    return Err(format!(
+                        "Residual attention partial slot mismatch: in={} out={}",
+                        sched.attn_partial_in_slot, sched.attn_partial_out_slot
+                    ));
+                }
+                true
+            }
+            _ => return Err("unsupported attention OutputForm".into()),
+        };
+        let cw = weights
+            .get(&WeightRole {
+                scope: attn_scope,
+                kind: WeightKind::PostShortConv,
+            })
+            .ok_or("missing attn PostShortConv")?;
+        let win_t = layer_state
+            .attn_post_conv_window
+            .as_ref()
+            .ok_or("missing attn_post_conv_window")?;
+        let mut win = post_graph
+            .port(win_t.element(), win_t.extents())
+            .map_err(|e| e.to_string())?;
+        let mut dst_slot = post_sources
+            .tensor_mut()
+            .slice_leading(sched.attn_partial_out_slot, sched.attn_partial_out_slot + 1)
+            .reshape(&[m, h]);
+        enqueue_conv_into(
+            prepared,
+            &mut post_graph,
+            &mut post_sc,
+            post_attn_reduced.tensor().into(),
+            true,
+            &cw.tensor,
+            None,
+            &mut win,
+            (&mut dst_slot).into(),
+            accumulate,
+            post_conv.residual_scale as f32,
+            slab_banks,
+            p_cs.as_ref().unwrap(),
+            p_cstop.as_ref().unwrap(),
+            p_cpb.as_ref().unwrap(),
+            p_cpt.as_ref().unwrap(),
+            p_cnb.as_ref().unwrap(),
+            m,
+            post_conv.kernel_size,
+            true,
+        )?;
+        Some(win)
+    } else {
+        let prev_p = match attn_sub.output {
+            OutputForm::BlockCommit => None,
+            OutputForm::Residual => Some(
+                post_sources
+                    .tensor()
+                    .slice_leading(sched.attn_partial_in_slot, sched.attn_partial_in_slot + 1)
+                    .reshape(&[m, h]),
+            ),
+            _ => return Err("unsupported attention OutputForm".into()),
+        };
+        let joined = match &prev_p {
+            None => post_attn_reduced.tensor().clone(),
+            Some(prev_p) => {
+                let empty_inj = post_sc.bind_empty(&mut post_graph, Element::f32(), &[m, 0])?;
+                post_graph
+                    .enqueue(
+                        &prepared.stream_join,
+                        stream_join::WorkflowArgs {
+                            residual: prev_p.into(),
+                            y: post_attn_reduced.tensor().into(),
+                            inject: empty_inj.tensor().into(),
+                        },
+                    )
+                    .map_err(|e| format!("enqueue sharded attn stream_join: {e}"))?
+                    .value
+            }
+        };
+        let mut dst_slot = post_sources
+            .tensor_mut()
+            .slice_leading(sched.attn_partial_out_slot, sched.attn_partial_out_slot + 1)
+            .reshape(&[m, h]);
+        post_graph
+            .enqueue(
+                &prepared.f32_copy,
+                feature_copy::WorkflowArgs {
+                    input: (&joined).into(),
+                    out: (&mut dst_slot).into(),
+                },
+            )
+            .map_err(|e| format!("enqueue sharded attn partial store: {e}"))?;
+        None
+    };
+
+    let (post_ffn_in_buf, post_ffn_in_is_3d) = if let Some(ffn_sub) = ffn_sub_opt {
+        let (port, is_3d) = enqueue_ffn_mix_port(
+            prepared,
+            weights,
+            &mut post_graph,
+            &mut post_sc,
+            &post_sources,
+            post_bank_buf.as_ref(),
+            post_cp_msgs_buf.as_ref().map(|p| p.tensor()),
+            None,
+            ffn_sub,
+            ffn_scope,
+            sched,
+            m,
+            h,
+            norm_eps,
+            scale_mix,
+            norm_values,
+        )?;
+        (Some(port), is_3d)
+    } else {
+        (None, false)
+    };
+    let post_plan = crate::programs::graph::seal_plan_with_mode(post_graph, submission)
+        .map_err(|e| format!("seal sharded block {b_idx} attn_post: {e}"))?;
+    let post_bound =
+        post_sc.finish_bind(&post_plan, &format!("sharded block {b_idx} attn_post"))?;
+    all_plans.push(post_plan.clone());
+
+    Ok(ShardedBarAttnPost {
+        plan: post_plan,
+        bound: post_bound,
+        sources_buf: post_sources,
+        bank_buf: post_bank_buf,
+        cp_msgs_buf: post_cp_msgs_buf,
+        attn_reduced_buf: post_attn_reduced,
+        attn_post_conv_window: post_attn_conv_win,
+        conv_segments: p_cs,
+        conv_stop: p_cstop,
+        conv_prev_bank: p_cpb,
+        conv_prev_tape: p_cpt,
+        conv_next_bank: p_cnb,
+        ffn_in_buf: post_ffn_in_buf,
+        ffn_in_is_3d: post_ffn_in_is_3d,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn build_bound_attn_and_mix(
     bound_bar: &BoundBlockAttnRes,
     decoder: &Decoder,
@@ -4385,9 +4860,11 @@ fn build_bound_attn_and_mix(
     )>,
     tap_count: u64,
     is_streamed: bool,
-    owned_tensors: &mut Vec<Tensor>,
+    sharded: bool,
+    submission_override: Option<SubmissionMode>,
+    statics: &mut FamilyStatics,
     all_plans: &mut Vec<NativeGraphPlan>,
-) -> Result<BoundBarAttnAndMix, String> {
+) -> Result<(BoundBarAttnAndMix, Option<ShardedBarAttnPost>), String> {
     let prepared = &bound_bar.prepared;
     let charges = &bound_bar.charges;
     let device = charges.device();
@@ -4400,6 +4877,8 @@ fn build_bound_attn_and_mix(
     let scale_mix = 1.0f32 / (h as f32).sqrt();
     let norm_eps = prepared.plan.norm_epsilon as f32;
     let norm_values = i32::from(prepared.plan.normalize_values);
+    let submission =
+        submission_override.unwrap_or_else(|| bound_bar.prepared.prefill_submission_for(m));
 
     let attn_sub = &block.sublayers[0];
     let attn_scope = WeightScope::TargetSublayer(SublayerIndex {
@@ -4426,7 +4905,7 @@ fn build_bound_attn_and_mix(
         charges,
         &bound_bar.fused_proj_cache,
         &bound_bar.empty_tensor_cache,
-        owned_tensors,
+        statics,
     );
 
             let mut sources_buf = graph
@@ -4596,7 +5075,8 @@ fn build_bound_attn_and_mix(
                 (None, None) => None,
             };
 
-            let ffn_cp_role = if cp_msgs_tensor.is_none()
+            let ffn_cp_role = if !sharded
+                && cp_msgs_tensor.is_none()
                 && bank_buf.is_some()
                 && ffn_sub_opt.is_some_and(|ffn_sub| {
                     matches!(
@@ -5100,145 +5580,21 @@ fn build_bound_attn_and_mix(
             // `attention_rel_bias` whenever `w_rb` is in the activation dtype (32 KB/layer
             // L1/L2-resident, eliminating `rel_bias_project` and `[M, H, 1024]` F32 DRAM
             // materialization); fall back to precomputed `rel_bias_project` otherwise.
-            let mut r_3d_view: Option<seismic::WorkflowTensorView> = None;
-            let (rel_bias_t, rel_query_opt, rel_proj_t): (
-                WorkflowTensor,
-                Option<WorkflowTensor>,
-                WorkflowTensor,
-            ) = if let Some((rb, rq, rp)) = fused_r_ready {
-                (rb, Some(rq), rp)
-            } else if let Some(RelativeBias {
-                d_rel,
-                rel_clip,
-                ..
-            }) = &attn.relative_bias
-            {
-                let w_rb = weights
-                    .get(&WeightRole { scope: attn_scope, kind: WeightKind::RelativeBiasProjection })
-                    .ok_or("missing RelativeBiasProjection")?;
-                let r_3d = match &fused_r_v {
-                    Some(rv) => rv.reshape(&[m, attn.heads, *d_rel]),
-                    None => {
-                        let w_r = weights
-                            .get(&WeightRole { scope: attn_scope, kind: WeightKind::RelativeQuery })
-                            .ok_or("missing RelativeQuery")?;
-                        enqueue_project(
-                            prepared,
-                            &mut graph,
-                            &mut sc,
-                            m,
-                            (&xq_norm).into(),
-                            prepared.activation,
-                            w_r,
-                            prepared.activation,
-                        )?
-                        .reshape(&[m, attn.heads, *d_rel])
-                    }
-                };
-                if w_rb.element() == prepared.activation {
-                    let r_ready: Option<WorkflowTensor> = match rel_clip {
-                        HeadNorm::L2Clip { threshold, epsilon, scale } => {
-                            let sc_port = if scale.is_some() {
-                                let w = weights
-                                    .get(&WeightRole {
-                                        scope: attn_scope,
-                                        kind: WeightKind::RelativeQueryNorm,
-                                    })
-                                    .ok_or("missing RelativeQueryNorm")?;
-                                sc.bind_tensor(&mut graph, &w.tensor)?
-                            } else {
-                                sc.bind_empty(&mut graph, Element::f32(), &[0, *d_rel])?
-                            };
-                            Some(
-                                graph
-                                    .enqueue(
-                                        &prepared.head_l2_clip,
-                                        head_l2_clip::WorkflowArgs {
-                                            x: (&r_3d).into(),
-                                            scale: sc_port.tensor().into(),
-                                            coordinates: coords.tensor().into(),
-                                            threshold: (*threshold as f32).into(),
-                                            epsilon: (*epsilon as f32).into(),
-                                            log_floor: log_floor.into(),
-                                            log_alpha: log_alpha.into(),
-                                        },
-                                    )
-                                    .map_err(|e| format!("enqueue R head_l2_clip: {e}"))?
-                                    .value,
-                            )
-                        }
-                        _ => {
-                            r_3d_view = Some(r_3d);
-                            None
-                        }
-                    };
-                    let empty_rb = sc.bind_empty(&mut graph, Element::f32(), &[m, attn.heads, 0])?;
-                    let wrb_port = sc.bind_tensor(&mut graph, &w_rb.tensor)?;
-                    (empty_rb.tensor().clone(), r_ready, wrb_port.tensor().clone())
-                } else {
-                    let (sc_port, r_threshold, r_epsilon, r_log_floor, r_log_alpha) = match rel_clip {
-                        HeadNorm::L2Clip { threshold, epsilon, scale } => {
-                            let port = if scale.is_some() {
-                                let w = weights
-                                    .get(&WeightRole { scope: attn_scope, kind: WeightKind::RelativeQueryNorm })
-                                    .ok_or("missing RelativeQueryNorm")?;
-                                sc.bind_tensor(&mut graph, &w.tensor)?
-                            } else {
-                                sc.bind_empty(&mut graph, Element::f32(), &[0, *d_rel])?
-                            };
-                            (port, *threshold as f32, *epsilon as f32, log_floor, log_alpha)
-                        }
-                        _ => (
-                            sc.bind_empty(&mut graph, Element::f32(), &[0, *d_rel])?,
-                            0.0f32,
-                            0.0f32,
-                            1.0f32,
-                            0.0f32,
-                        ),
-                    };
-                    let rb_kernel = prepared
-                        .rel_bias_projects
-                        .get(&(prepared.activation, w_rb.element()))
-                        .ok_or_else(|| {
-                            format!(
-                                "missing rel_bias_project kernel for ({:?}, {:?})",
-                                prepared.activation,
-                                w_rb.element()
-                            )
-                        })?;
-                    let wrb_port = sc.bind_tensor(&mut graph, &w_rb.tensor)?;
-                    let rb = graph
-                        .enqueue(
-                            rb_kernel,
-                            rel_bias_project::WorkflowArgs {
-                                r: (&r_3d).into(),
-                                weight: wrb_port.tensor().into(),
-                                scale: sc_port.tensor().into(),
-                                coordinates: coords.tensor().into(),
-                                threshold: r_threshold.into(),
-                                epsilon: r_epsilon.into(),
-                                log_floor: r_log_floor.into(),
-                                log_alpha: r_log_alpha.into(),
-                            },
-                        )
-                        .map_err(|e| format!("enqueue rel_bias_project: {e}"))?
-                        .value;
-                    let empty_rq =
-                        sc.bind_empty(&mut graph, prepared.activation, &[m, attn.heads, 0])?;
-                    let empty_rp = sc.bind_empty(&mut graph, prepared.activation, &[0, 0])?;
-                    (rb, Some(empty_rq.tensor().clone()), empty_rp.tensor().clone())
-                }
-            } else {
-                let empty_rb = sc.bind_empty(&mut graph, Element::f32(), &[m, attn.heads, 0])?;
-                let empty_rq =
-                    sc.bind_empty(&mut graph, prepared.activation, &[m, attn.heads, 0])?;
-                let empty_rp = sc.bind_empty(&mut graph, prepared.activation, &[0, 0])?;
-                (
-                    empty_rb.tensor().clone(),
-                    Some(empty_rq.tensor().clone()),
-                    empty_rp.tensor().clone(),
-                )
-            };
+            let (rel_bias_t, rel_query_opt, r_3d_view, rel_proj_t) = enqueue_bar_rel_bias(
+                prepared,
+                weights,
+                &mut graph,
+                &mut sc,
+                attn,
+                attn_scope,
+                m,
+                &xq_norm,
+                fused_r_v.as_ref(),
+                fused_r_ready,
+                &coords,
+                log_floor,
+                log_alpha,
+            )?;
 
             // Dynamic or static sinks
             let sinks_t: WorkflowTensor = match &attn.sinks {
@@ -5355,6 +5711,79 @@ fn build_bound_attn_and_mix(
                 .value;
 
             let attn_flat = attended.reshape(&[m, attn.heads * attn.width]);
+            if sharded {
+                let attn_partial = enqueue_project(
+                    prepared,
+                    &mut graph,
+                    &mut sc,
+                    m,
+                    (&attn_flat).into(),
+                    prepared.activation,
+                    w_o,
+                    Element::f32(),
+                )?;
+                graph.export(&attn_partial).map_err(|e| e.to_string())?;
+                let _ = (&mut key_conv_window, &mut value_conv_window);
+                let plan = crate::programs::graph::seal_plan_with_mode(graph, submission)
+                    .map_err(|e| format!("seal sharded block {b_idx} attn_partial: {e}"))?;
+                let bound = sc.finish_bind(&plan, &format!("sharded block {b_idx} attn_partial"))?;
+                all_plans.push(plan.clone());
+
+                let post = build_sharded_bar_attn_post(
+                    bound_bar,
+                    b_idx,
+                    attn_sub,
+                    attn_scope,
+                    ffn_sub_opt,
+                    ffn_scope,
+                    sched,
+                    layer_state,
+                    slab_banks,
+                    slots,
+                    m,
+                    h,
+                    norm_eps,
+                    scale_mix,
+                    norm_values,
+                    needs_bank_port,
+                    needs_cp_msgs_port,
+                    submission,
+                    statics,
+                    all_plans,
+                )?;
+
+                return Ok((
+                    BoundBarAttnAndMix {
+                        plan,
+                        bound,
+                        sources_buf,
+                        bank_buf,
+                        cp_msgs_buf,
+                        prelude_partial,
+                        prev_ffn_out_buf,
+                        prev_ffn_post_conv_window,
+                        ffn_in_buf: None,
+                        ffn_in_is_3d: false,
+                        coords,
+                        visible,
+                        fresh,
+                        destinations,
+                        conv_segments,
+                        conv_stop,
+                        conv_prev_bank,
+                        conv_prev_tape,
+                        conv_next_bank,
+                        history_key,
+                        history_value,
+                        key_conv_window,
+                        value_conv_window,
+                        attn_post_conv_window: None,
+                        tap_buf,
+                        attn_partial_out: Some(attn_partial),
+                    },
+                    Some(post),
+                ));
+            }
             // Commit or residual-add `attn_out` directly into `sources_buf[attn_partial_out_slot]`.
             // When `post_conv` is present, `causal_short_conv` writes directly into the target
             // slot (accumulating in-place for `OutputForm::Residual`), eliminating both the
@@ -5501,14 +5930,11 @@ fn build_bound_attn_and_mix(
             };
 
             let _ = (&mut key_conv_window, &mut value_conv_window, &mut attn_post_conv_window);
-            let plan = crate::programs::graph::seal_plan_with_mode(
-                graph,
-                bound_bar.prepared.prefill_submission_for(m),
-            )
-            .map_err(|e| format!("seal block {b_idx} attn_and_mix: {e}"))?;
+            let plan = crate::programs::graph::seal_plan_with_mode(graph, submission)
+                .map_err(|e| format!("seal block {b_idx} attn_and_mix: {e}"))?;
             let bound = sc.finish_bind(&plan, &format!("block {b_idx} attn_and_mix"))?;
             all_plans.push(plan.clone());
-            Ok(BoundBarAttnAndMix {
+            Ok((BoundBarAttnAndMix {
                 plan,
                 bound,
                 sources_buf,
@@ -5534,7 +5960,8 @@ fn build_bound_attn_and_mix(
                 value_conv_window,
                 attn_post_conv_window,
                 tap_buf,
-            })
+                attn_partial_out: None,
+            }, None))
 }
 
 fn build_bound_family(
@@ -5550,12 +5977,12 @@ fn build_bound_family(
     let slots = key.slots;
     let spans = key.spans;
 
-    let mut owned_tensors: Vec<Tensor> = Vec::new();
+    let mut statics = FamilyStatics::default();
     let mut all_plans: Vec<NativeGraphPlan> = Vec::new();
     let is_streamed = bound_bar.streamed_routed.values().any(|b| b.fill.is_some());
 
     // 1. Entry graph: embedding_rows + optional EntryNorm::Rms -> sources_buf[0]
-    let entry = build_bound_entry(bound_bar, decoder, key, &mut owned_tensors, &mut all_plans)?;
+    let entry = build_bound_entry(bound_bar, decoder, key, None, &mut statics, &mut all_plans)?;
 
     // 2. Per-block `attn_and_mix` graphs (each folds the previous block's FFN
     //    post-conv + stream_join at its start; the routed FFN between them is
@@ -5586,7 +6013,7 @@ fn build_bound_family(
             None
         };
 
-        let attn_and_mix = build_bound_attn_and_mix(
+        let (attn_and_mix, _) = build_bound_attn_and_mix(
             bound_bar,
             decoder,
             key,
@@ -5599,7 +6026,9 @@ fn build_bound_family(
             prev_ffn,
             tap_count,
             is_streamed,
-            &mut owned_tensors,
+            false,
+            None,
+            &mut statics,
             &mut all_plans,
         )?;
         blocks.push(attn_and_mix);
@@ -5628,7 +6057,8 @@ fn build_bound_family(
         key,
         tap_count,
         last_ffn,
-        &mut owned_tensors,
+        None,
+        &mut statics,
         &mut all_plans,
     )?;
 
@@ -5675,12 +6105,178 @@ fn build_bound_family(
         entry,
         blocks,
         exit,
-        _owned_tensors: owned_tensors,
+        _owned_tensors: statics.owned,
         decode_ring: Mutex::new(ring),
         prefill_slot: Mutex::new(None),
         prefill_bufs_pool: Mutex::new(Vec::new()),
         prefill_grouped_pool: Mutex::new(HashMap::new()),
         prefill_merged_pool: Mutex::new(HashMap::new()),
+    })
+}
+
+/// Build a complete sharded multi-GPU `BlockAttnRes` graph family for one row
+/// class `(m, slots, spans)` on a single rank, splitting every block's
+/// Attention graph at `project_rows(w_o)` so `ShardedMeshExecutor` can run
+/// `AllReduce(attn_partial)` before the replicated `attn_post_conv` + commit +
+/// FFN mix graph (`ShardedBarAttnPost`) and `AllReduce(ffn_partial)` before the
+/// next block's folded FFN post-conv + commit.
+/// Resolve the effective [`SubmissionMode`] for a sharded BAR row class:
+/// `submission_override` wins when set (e.g. `Some(SubmissionMode::Graphed)` on
+/// the CUDA-graphed Copy-Engine pipelined prefill path); otherwise honors the
+/// load's `PrefillSubmission` policy (`DirectFrom` -> `Direct` for wide steps,
+/// `Graphed` for `m == 1`).
+pub(crate) fn resolve_sharded_bar_submission(
+    prefill_submission: crate::programs::graph::PrefillSubmission,
+    m: u64,
+    limits: crate::ResourceLimits,
+    submission_override: Option<SubmissionMode>,
+) -> SubmissionMode {
+    submission_override.unwrap_or_else(|| prefill_submission.mode_for_target_prefill(m, limits))
+}
+
+pub(crate) fn build_sharded_bar_family(
+    bound_bar: &BoundBlockAttnRes,
+    decoder: &Decoder,
+    layers: &[BlockAttnResLayerState],
+    m: u64,
+    slots: u64,
+    spans: u64,
+    submission_override: Option<SubmissionMode>,
+) -> Result<ShardedBarFamily, String> {
+    let prepared = &bound_bar.prepared;
+    let submission = resolve_sharded_bar_submission(
+        prepared.prefill_submission,
+        m,
+        prepared.limits,
+        submission_override,
+    );
+    let charges = &bound_bar.charges;
+    let schedule = &prepared.schedule;
+    let h = decoder.hidden;
+
+    let layer_shapes: Vec<(u64, u32, u64, u32)> = layers
+        .iter()
+        .map(|ls| {
+            let hist_rows = ls.history_key.extents().first().copied().unwrap_or(0);
+            let conv_banks = ls
+                .key_conv_window
+                .as_ref()
+                .or(ls.attn_post_conv_window.as_ref())
+                .or(ls.ffn_post_conv_window.as_ref())
+                .and_then(|t| t.extents().first().copied())
+                .unwrap_or(0);
+            (hist_rows, ls.slab_rows, conv_banks, ls.slab_banks)
+        })
+        .collect();
+    let key = BarLayoutKey {
+        m,
+        slots,
+        spans,
+        has_taps: false,
+        tap_element: None,
+        layer_shapes,
+    };
+
+    let mut statics = FamilyStatics::default();
+    let mut all_plans: Vec<NativeGraphPlan> = Vec::new();
+    let is_streamed = bound_bar.streamed_routed.values().any(|b| b.fill.is_some());
+
+    let entry = build_bound_entry(
+        bound_bar,
+        decoder,
+        &key,
+        Some(submission),
+        &mut statics,
+        &mut all_plans,
+    )?;
+    let mut blocks = Vec::with_capacity(decoder.blocks.len());
+    for (b_idx, block) in decoder.blocks.iter().enumerate() {
+        let sched = schedule.blocks[b_idx];
+        let layer_state = &layers[b_idx];
+        let (_hist_rows, slab_rows, _conv_banks, slab_banks) = key.layer_shapes[b_idx];
+        let prev_ffn = if b_idx > 0 {
+            decoder.blocks[b_idx - 1].sublayers.get(1).map(|p_sub| {
+                let p_scope = WeightScope::TargetSublayer(SublayerIndex {
+                    block: (b_idx - 1) as u32,
+                    sublayer: 1,
+                });
+                let p_slab_banks = key.layer_shapes[b_idx - 1].3;
+                (
+                    p_sub,
+                    p_scope,
+                    schedule.blocks[b_idx - 1],
+                    &layers[b_idx - 1],
+                    p_slab_banks,
+                )
+            })
+        } else {
+            None
+        };
+        let (attn_partial, attn_post) = build_bound_attn_and_mix(
+            bound_bar,
+            decoder,
+            &key,
+            b_idx,
+            block,
+            sched,
+            layer_state,
+            slab_rows,
+            slab_banks,
+            prev_ffn,
+            0,
+            is_streamed,
+            true,
+            Some(submission),
+            &mut statics,
+            &mut all_plans,
+        )?;
+        blocks.push((
+            attn_partial,
+            attn_post.expect("sharded=true always returns ShardedBarAttnPost"),
+        ));
+    }
+
+    let last_ffn = decoder.blocks.len().checked_sub(1).and_then(|last_idx| {
+        decoder.blocks[last_idx].sublayers.get(1).map(|p_sub| {
+            let p_scope = WeightScope::TargetSublayer(SublayerIndex {
+                block: last_idx as u32,
+                sublayer: 1,
+            });
+            let p_slab_banks = key.layer_shapes[last_idx].3;
+            (
+                p_sub,
+                p_scope,
+                schedule.blocks[last_idx],
+                &layers[last_idx],
+                p_slab_banks,
+            )
+        })
+    });
+    let exit = build_bound_exit(
+        bound_bar,
+        decoder,
+        &key,
+        0,
+        last_ffn,
+        Some(submission),
+        &mut statics,
+        &mut all_plans,
+    )?;
+
+    let bufs = BarStepBuffers::allocate(charges, schedule, m, h)?;
+    let attn_reduced_buf =
+        Tensor::zeros(charges, Element::f32(), &[m, h]).map_err(|e| e.to_string())?;
+    let exit_hidden_buf =
+        Tensor::zeros(charges, Element::f32(), &[1, m, h]).map_err(|e| e.to_string())?;
+
+    Ok(ShardedBarFamily {
+        entry,
+        blocks,
+        exit,
+        bufs,
+        attn_reduced_buf,
+        exit_hidden_buf,
+        _owned_tensors: statics.owned,
     })
 }
 

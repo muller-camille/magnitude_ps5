@@ -14,7 +14,7 @@
 //! ([`Context::enter`]); the context object itself may be shared between
 //! threads, which is why the handles below are `Send + Sync`.
 
-use libloading::Library;
+use seismic_native_target::library::LoadedLibrary;
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_uchar, c_uint, c_void, CStr};
 use std::fmt;
@@ -29,12 +29,6 @@ struct MemoryGateState {
     /// Active compute-stream flights that may park on a host-signaled
     /// `WAIT_VALUE_32` (`DecodeReactor` unified decode flights).
     active_host_gated: u32,
-    /// Threads currently holding an un-deferred [`HostGatedFlightGuard`] (one
-    /// entry per held guard). A thread that already owns an un-deferred guard
-    /// prevents `active_host_gated` from reaching zero while it is blocked, so
-    /// a re-entrant `begin_host_gated_flight()` on that same thread must not
-    /// block behind `changing_memory_waiting > 0` (which would AB-BA deadlock).
-    unreleased_owners: Vec<std::thread::ThreadId>,
     /// Event-backed completion predicates for launched host-gated flights,
     /// drained lock-free via `cuEventQuery` instead of `cuLaunchHostFunc`
     /// (which takes the CUDA driver's context write-lock and can deadlock
@@ -46,23 +40,30 @@ struct MemoryGateState {
     changing_memory_active: bool,
 }
 
-fn remove_unreleased_owner(owners: &mut Vec<std::thread::ThreadId>, owner: std::thread::ThreadId) {
-    if let Some(pos) = owners.iter().position(|&id| id == owner) {
-        owners.swap_remove(pos);
-    }
-}
-
 #[derive(Default)]
 struct MemoryGate {
     state: Mutex<MemoryGateState>,
     changed: Condvar,
     /// Lock-free mirror of `state.active_host_gated` so hot-path callers
-    /// (such as `EventPool` drop/release) can defer `cuEventDestroy_v2`
+    /// (such as `EventPool` drop/release and `moves::try_prepare`) can check
     /// without touching the gate mutex while a host-gated flight is active.
     active_host_gated: AtomicU32,
+    /// Lock-free mirror of `state.changing_memory_waiting + u32::from(state.changing_memory_active)`
+    /// so compute submitters can yield OUTSIDE `device.native.order` whenever
+    /// a background memory operation is waiting or active, with a single atomic
+    /// load on the uncontended hot path.
+    changing_memory_pending: AtomicU32,
 }
 
 impl MemoryGate {
+    fn sync_pending_locked(&self, state: &MemoryGateState) {
+        let pending = state
+            .changing_memory_waiting
+            .saturating_add(u32::from(state.changing_memory_active));
+        self.changing_memory_pending
+            .store(pending, AtomicOrdering::Release);
+    }
+
     /// Pop any completed `deferred_flights`, updating `active_host_gated` and
     /// returning the completed closures so callers drop them OUTSIDE
     /// `self.state` (avoiding re-entering `MemoryGate` from `PooledEvent::drop`).
@@ -104,6 +105,7 @@ impl Drop for ChangingMemoryGuard<'_> {
             .lock()
             .expect("a device's driver memory gate lock is never poisoned");
         state.changing_memory_active = false;
+        self.gate.sync_pending_locked(&state);
         self.gate.changed.notify_all();
     }
 }
@@ -115,7 +117,6 @@ impl Drop for ChangingMemoryGuard<'_> {
 /// signaled or self-gated, preventing `libcuda.so` context-lock deadlocks.
 pub struct HostGatedFlightGuard {
     stack: Arc<StackGrowth>,
-    owner: std::thread::ThreadId,
     released: bool,
 }
 
@@ -131,7 +132,6 @@ impl HostGatedFlightGuard {
                 .state
                 .lock()
                 .expect("a device's driver memory gate lock is never poisoned");
-            remove_unreleased_owner(&mut state.unreleased_owners, self.owner);
             state.deferred_flights.push_back(Box::new(done));
             let retired = gate.prune_deferred_locked(&mut state);
             // Wake any `changing_memory()` waiter that entered indefinite
@@ -156,7 +156,6 @@ impl Drop for HostGatedFlightGuard {
             .state
             .lock()
             .expect("a device's driver memory gate lock is never poisoned");
-        remove_unreleased_owner(&mut state.unreleased_owners, self.owner);
         state.active_host_gated = state.active_host_gated.saturating_sub(1);
         gate.active_host_gated
             .store(state.active_host_gated, AtomicOrdering::Release);
@@ -186,7 +185,7 @@ macro_rules! driver {
             $(pub $optional: Option<$optional_ty>,)*
             /// The enqueue calls ([`crate::enqueue`]).
             pub enqueue: crate::enqueue::Enqueue,
-            _library: Library,
+            _library: LoadedLibrary,
         }
         impl Driver {
             fn load_library() -> Result<Self, String> {
@@ -198,13 +197,20 @@ macro_rules! driver {
                 for name in names {
                     // CUDA driver symbols have the documented C ABI. Keeping the
                     // library in `Driver` preserves every copied function pointer.
-                    let library = match unsafe { Library::new(name) } {
+                    // On Windows, `open_system` pins loading to
+                    // `%SystemRoot%\System32\nvcuda.dll` with
+                    // `LOAD_LIBRARY_SEARCH_SYSTEM32`.
+                    let library = match unsafe { LoadedLibrary::open_system(name) } {
                         Ok(library) => library,
                         Err(error) => {
                             errors.push(error.to_string());
                             continue;
                         }
                     };
+                    tracing::debug!(
+                        path = %library.path().display(),
+                        "loaded CUDA driver library"
+                    );
                     unsafe {
                         $(let $field: $ty = *library
                             .get(concat!($symbol, "\0").as_bytes())
@@ -231,6 +237,8 @@ driver! {
     device_get: unsafe extern "system" fn(*mut c_int, c_int) -> ResultCode => "cuDeviceGet",
     device_name: unsafe extern "system" fn(*mut c_char, c_int, c_int) -> ResultCode => "cuDeviceGetName",
     device_attribute: unsafe extern "system" fn(*mut c_int, c_int, c_int) -> ResultCode => "cuDeviceGetAttribute",
+    device_can_access_peer: unsafe extern "system" fn(*mut c_int, c_int, c_int) -> ResultCode => "cuDeviceCanAccessPeer",
+    ctx_enable_peer_access: unsafe extern "system" fn(Handle, c_uint) -> ResultCode => "cuCtxEnablePeerAccess",
     device_total_memory: unsafe extern "system" fn(*mut usize, c_int) -> ResultCode => "cuDeviceTotalMem_v2",
     memory_info: unsafe extern "system" fn(*mut usize, *mut usize) -> ResultCode => "cuMemGetInfo_v2",
     driver_version: unsafe extern "system" fn(*mut c_int) -> ResultCode => "cuDriverGetVersion",
@@ -281,6 +289,12 @@ driver! {
         // its word and value set on an executable graph.
         graph_add_batch_mem_op_node: unsafe extern "system" fn(*mut Handle, Handle, *const Handle, usize, *const BatchMemOpNodeParams) -> ResultCode => "cuGraphAddBatchMemOpNode",
         graph_exec_batch_mem_op_node_set_params: unsafe extern "system" fn(Handle, Handle, *const BatchMemOpNodeParams) -> ResultCode => "cuGraphExecBatchMemOpNodeSetParams",
+        // Driver API 11.7+: batched stream memory operations on a stream.
+        stream_batch_mem_op: unsafe extern "system" fn(Handle, c_uint, *mut StreamMemOp, c_uint) -> ResultCode => "cuStreamBatchMemOp_v2",
+        // Driver API 8.0+: peer-to-peer link capability attributes.
+        device_get_p2p_attribute: unsafe extern "system" fn(*mut c_int, c_int, c_int, c_int) -> ResultCode => "cuDeviceGetP2PAttribute",
+        // Driver API 11.1+: event wait node in a graph.
+        graph_add_event_wait_node: unsafe extern "system" fn(*mut Handle, Handle, *const Handle, usize, Handle) -> ResultCode => "cuGraphAddEventWaitNode",
         // Driver API 11.4+: identifies the exposed device, including a MIG
         // partition, rather than its parent GPU.
         device_uuid_v2: unsafe extern "system" fn(*mut [u8; 16], c_int) -> ResultCode => "cuDeviceGetUuid_v2",
@@ -395,6 +409,37 @@ impl Driver {
         }
         Ok(value)
     }
+
+    /// `cuDeviceCanAccessPeer`: whether `device` can directly access `peer`'s
+    /// memory over PCIe P2P or NVLink.
+    pub fn can_access_peer(&self, device: c_int, peer: c_int) -> Result<bool, DriverError> {
+        let mut can_access = 0;
+        unsafe {
+            self.check(
+                (self.device_can_access_peer)(&mut can_access, device, peer),
+                "peer access query",
+            )?;
+        }
+        Ok(can_access != 0)
+    }
+
+    /// `cuDeviceGetP2PAttribute`: query one P2P link attribute between `src`
+    /// and `dst` ordinals. Returns `Ok(None)` if the driver predates CUDA 8.0.
+    pub fn p2p_attribute(
+        &self,
+        attrib: c_int,
+        src: c_int,
+        dst: c_int,
+    ) -> Result<Option<i32>, DriverError> {
+        let Some(query) = self.device_get_p2p_attribute else {
+            return Ok(None);
+        };
+        let mut value = 0;
+        unsafe {
+            self.check(query(&mut value, attrib, src, dst), "P2P attribute query")?;
+        }
+        Ok(Some(value))
+    }
 }
 
 /// One failed driver call.
@@ -439,6 +484,21 @@ impl fmt::Display for DriverError {
 
 impl std::error::Error for DriverError {}
 
+/// Pre-allocated pinned host bounce page owned by a [`Context`] for small
+/// synchronous uploads and downloads on `context.transfer`, avoiding per-call
+/// driver unpinned-staging allocations (especially under Windows WDDM shared-
+/// memory pressure) while keeping every transfer strictly on `context.transfer`
+/// and synchronized to device completion via `cuEventSynchronize`.
+struct SmallTransferStaging {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: Access is serialized by `ContextInner::small_transfer_staging`'s
+// `Mutex`, and the underlying `cuMemAllocHost_v2` buffer remains valid until
+// freed in `ContextInner::before_drop` after `context.transfer` is destroyed.
+unsafe impl Send for SmallTransferStaging {}
+
 pub(crate) struct ContextInner {
     pub driver: Arc<Driver>,
     raw: Handle,
@@ -448,12 +508,15 @@ pub(crate) struct ContextInner {
     /// default stream it would also wait for every later queued launch of
     /// the blocking execution streams (a pipelined next step).
     transfer: Handle,
-    /// Pre-allocated `CU_EVENT_BLOCKING_SYNC` events reused by
-    /// [`Context::synchronize`] and [`transfer_and_sync`] so uploads, downloads,
-    /// and stream waits never call `cuEventCreate` or `cuEventDestroy_v2`
-    /// while a host-gated compute flight is active (avoiding driver context
-    /// lock deadlocks on Windows WDDM).
+    /// Pre-allocated `CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING` events
+    /// reused by [`Context::synchronize`] and [`transfer_and_sync`] so uploads,
+    /// downloads, and stream waits never call `cuEventCreate` or
+    /// `cuEventDestroy_v2` while a host-gated compute flight is active
+    /// (avoiding driver context lock deadlocks on Windows WDDM).
     blocking_events: std::sync::Mutex<Vec<Handle>>,
+    /// Pre-allocated pinned host bounce page (`SMALL_TRANSFER_STAGING_BYTES`)
+    /// for small synchronous uploads/downloads on `context.transfer`.
+    small_transfer_staging: std::sync::Mutex<Option<SmallTransferStaging>>,
     /// Where the device's memory is the host's, what the driver holds for
     /// the process outside its resident set: each allocation below adds
     /// itself as it is made and takes itself off as it is freed (device
@@ -485,6 +548,11 @@ pub(crate) struct ContextInner {
     /// destroyed graph memory until the context is released, so this charge
     /// only grows while the context lives and drops inside `ScopedDrop`.
     graph_charge: std::sync::Mutex<(u64, Option<Charge>)>,
+    /// Live host bytes currently registered with `cuMemHostRegister` on this
+    /// context (`crate::registered::RegisteredBlock`), used alongside DXGI
+    /// `NON_LOCAL` usage to guard against counter lag when sizing WDDM host
+    /// tier headroom.
+    registered_host_bytes: std::sync::atomic::AtomicU64,
 }
 
 /// The retained primary context of one device ordinal.
@@ -525,6 +593,7 @@ impl Context {
             ordinal,
             transfer: std::ptr::null_mut(),
             blocking_events: std::sync::Mutex::new(Vec::new()),
+            small_transfer_staging: std::sync::Mutex::new(None),
             driver_memory: OnceLock::new(),
             own_entry: OnceLock::new(),
             stack: stack_growth(ordinal),
@@ -533,18 +602,24 @@ impl Context {
             limit_calls: std::sync::atomic::AtomicUsize::new(0),
             stack_charges: std::sync::Mutex::new((0, Vec::new())),
             graph_charge: std::sync::Mutex::new((0, None)),
+            registered_host_bytes: std::sync::atomic::AtomicU64::new(0),
         }));
         context.transfer = {
             let _current = context.enter()?;
             let mut stream = std::ptr::null_mut();
             unsafe { context.driver.check((context.driver.stream_create)(&mut stream, CU_STREAM_NON_BLOCKING), "transfer stream creation")? };
-            // Pre-warm blocking sync events while the context is idle so
-            // runtime uploads/downloads/waits never call `cuEventCreate` or
-            // `cuEventDestroy_v2` during host-gated flights.
+            // Pre-warm blocking sync events and one pinned staging page while
+            // the context is idle so runtime uploads/downloads/waits never call
+            // `cuEventCreate` / `cuEventDestroy_v2` or allocate transient
+            // unpinned staging during active flights.
             let mut events = Vec::with_capacity(2);
             for _ in 0..2 {
                 let mut event = std::ptr::null_mut();
-                if unsafe { (context.driver.event_create)(&mut event, EVENT_BLOCKING_SYNC) } == 0 && !event.is_null() {
+                if unsafe {
+                    (context.driver.event_create)(&mut event, EVENT_BLOCKING_SYNC | EVENT_DISABLE_TIMING)
+                } == 0
+                    && !event.is_null()
+                {
                     events.push(event);
                 }
             }
@@ -552,15 +627,33 @@ impl Context {
                 .blocking_events
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = events;
+            let mut staging_ptr = std::ptr::null_mut();
+            let staging = if unsafe {
+                (context.driver.allocate_host)(&mut staging_ptr, SMALL_TRANSFER_STAGING_BYTES)
+            } == 0
+                && !staging_ptr.is_null()
+            {
+                Some(SmallTransferStaging {
+                    ptr: staging_ptr.cast::<u8>(),
+                    len: SMALL_TRANSFER_STAGING_BYTES,
+                })
+            } else {
+                None
+            };
+            *context
+                .small_transfer_staging
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = staging;
             stream
         };
         context.raise_stack(RESERVED_STACK_BYTES)?;
         Ok(Arc::new(context))
     }
 
-    /// Borrow a pooled `CU_EVENT_BLOCKING_SYNC` handle for this context,
-    /// creating one only on pool miss. Caller must have already entered this
-    /// context and must return the handle via [`Self::release_blocking_event`].
+    /// Borrow a pooled `CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING`
+    /// handle for this context, creating one only on pool miss. Caller must
+    /// have already entered this context and must return the handle via
+    /// [`Self::release_blocking_event`].
     fn acquire_blocking_event(&self, what: &'static str) -> Result<Handle, DriverError> {
         if let Some(event) = self
             .blocking_events
@@ -571,7 +664,12 @@ impl Context {
             return Ok(event);
         }
         let mut event = std::ptr::null_mut();
-        unsafe { self.driver.check((self.driver.event_create)(&mut event, EVENT_BLOCKING_SYNC), what)? };
+        unsafe {
+            self.driver.check(
+                (self.driver.event_create)(&mut event, EVENT_BLOCKING_SYNC | EVENT_DISABLE_TIMING),
+                what,
+            )?
+        };
         Ok(event)
     }
 
@@ -604,6 +702,20 @@ impl Context {
     /// device work is enqueued.
     pub(crate) fn enqueue(&self) -> &crate::enqueue::Enqueue {
         &self.driver.enqueue
+    }
+
+    pub(crate) fn record_registered_host_bytes(&self, bytes: u64) {
+        self.registered_host_bytes
+            .fetch_add(bytes, AtomicOrdering::Relaxed);
+    }
+
+    pub(crate) fn release_registered_host_bytes(&self, bytes: u64) {
+        self.registered_host_bytes
+            .fetch_sub(bytes, AtomicOrdering::Relaxed);
+    }
+
+    pub(crate) fn registered_host_bytes(&self) -> u64 {
+        self.registered_host_bytes.load(AtomicOrdering::Relaxed)
     }
 
     /// Raises the per-thread stack the driver reserves for this device in
@@ -700,14 +812,40 @@ impl Context {
         self.stack.changing_memory()
     }
 
+    /// Non-blocking variant of [`Self::changing_memory`]: acquires the
+    /// exclusive memory-change permit iff no host-gated `WAIT_VALUE_32` flight
+    /// and no other memory change is active, otherwise returns `None`
+    /// immediately.
+    pub(crate) fn try_changing_memory(&self) -> Option<ChangingMemoryGuard<'_>> {
+        self.stack.try_changing_memory()
+    }
+
     /// Acquire a shared permit before submitting a compute-stream flight that
     /// may park on a host-signaled `WAIT_VALUE_32` gate. Waits for any active
-    /// or waiting `changing_memory()` call first (unless this thread already
-    /// holds an un-deferred permit), then blocks subsequent `changing_memory()`
-    /// calls until this guard is dropped (or its deferred completion predicate
-    /// retires).
+    /// `changing_memory()` call (or any waiting `changing_memory()` call once
+    /// `active_host_gated == 0`), then blocks subsequent `changing_memory()`
+    /// calls until this guard is dropped or its deferred completion predicate
+    /// retires. Never blocks on `changing_memory_waiting > 0` while another
+    /// host-gated flight is still active (`active_host_gated > 0`), so a
+    /// submitter holding `device.native.order` can never block a
+    /// `NativeQueue::Fill` answerer needed to retire the active flight.
     pub(crate) fn begin_host_gated_flight(&self) -> HostGatedFlightGuard {
         StackGrowth::begin_host_gated_flight(&self.stack)
+    }
+
+    /// Lock-free check for whether any `Context::changing_memory()` call is
+    /// currently waiting or active on this device.
+    pub(crate) fn has_changing_memory_pending(&self) -> bool {
+        self.stack.has_changing_memory_pending()
+    }
+
+    /// Wait (without holding `device.native.order` or any `HostGatedFlightGuard`)
+    /// until all active and waiting `Context::changing_memory()` calls have
+    /// completed. Provides writer priority for background memory operations
+    /// while keeping `device.native.order` free for `NativeQueue::Fill`
+    /// answerers.
+    pub(crate) fn wait_for_changing_memory(&self) {
+        self.stack.wait_for_changing_memory();
     }
 
     /// Whether any compute-stream flight that may park on a host-signaled
@@ -826,6 +964,11 @@ impl Context {
         self.ordinal
     }
 
+    /// The raw `CUcontext` handle.
+    pub(crate) fn raw(&self) -> Handle {
+        self.raw
+    }
+
     /// The driver allocated `bytes` outside the resident set
     /// ([`Context::driver_memory`]).
     pub(crate) fn driver_allocated(&self, bytes: u64) {
@@ -840,7 +983,9 @@ impl Context {
             memory.freed(bytes);
         }
     }
+}
 
+impl ContextInner {
     /// Makes this context current on the calling thread until the guard
     /// drops, restoring the previous binding afterwards.
     pub fn enter(&self) -> Result<Current<'_>, DriverError> {
@@ -850,13 +995,17 @@ impl Context {
                 (self.driver.context_get)(&mut previous),
                 "current context query",
             )?;
-            self.driver
-                .check((self.driver.context_set)(self.raw), "set current context")?;
+            let switched = previous != self.raw;
+            if switched {
+                self.driver
+                    .check((self.driver.context_set)(self.raw), "set current context")?;
+            }
+            Ok(Current {
+                driver: &self.driver,
+                previous,
+                switched,
+            })
         }
-        Ok(Current {
-            driver: &self.driver,
-            previous,
-        })
     }
 }
 
@@ -874,21 +1023,13 @@ impl DropInChange for ContextInner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        if !self.transfer.is_null() || !blocking_events.is_empty() {
-            let mut previous = std::ptr::null_mut();
-            let entered = unsafe {
-                self.driver
-                    .check((self.driver.context_get)(&mut previous), "current context query")
-                    .and_then(|()| {
-                        self.driver
-                            .check((self.driver.context_set)(self.raw), "set current context")
-                    })
-                    .map(|()| Current {
-                        driver: &self.driver,
-                        previous,
-                    })
-            };
-            if let Ok(_current) = entered {
+        let small_transfer_staging = self
+            .small_transfer_staging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if !self.transfer.is_null() || !blocking_events.is_empty() || small_transfer_staging.is_some() {
+            if let Ok(_current) = self.enter() {
                 for event in blocking_events {
                     if !event.is_null() {
                         unsafe {
@@ -899,6 +1040,11 @@ impl DropInChange for ContextInner {
                 if !self.transfer.is_null() {
                     unsafe {
                         (self.driver.stream_destroy)(self.transfer);
+                    }
+                }
+                if let Some(staging) = small_transfer_staging {
+                    unsafe {
+                        (self.driver.free_host)(staging.ptr.cast());
                     }
                 }
             }
@@ -974,6 +1120,7 @@ impl StackGrowth {
             .lock()
             .expect("a device's driver memory gate lock is never poisoned");
         state.changing_memory_waiting += 1;
+        gate.sync_pending_locked(&state);
         loop {
             let retired = gate.prune_deferred_locked(&mut state);
             if !retired.is_empty() {
@@ -1003,47 +1150,110 @@ impl StackGrowth {
         }
         state.changing_memory_waiting -= 1;
         state.changing_memory_active = true;
+        gate.sync_pending_locked(&state);
         drop(state);
         ChangingMemoryGuard { gate }
     }
 
-    fn begin_host_gated_flight(self: &Arc<Self>) -> HostGatedFlightGuard {
+    fn try_changing_memory(&self) -> Option<ChangingMemoryGuard<'_>> {
         let gate = &self.memory_gate;
-        let me = std::thread::current().id();
-        let retired = {
-            let mut state = gate
+        let mut state = gate
+            .state
+            .lock()
+            .expect("a device's driver memory gate lock is never poisoned");
+        let retired = gate.prune_deferred_locked(&mut state);
+        if !retired.is_empty() {
+            drop(state);
+            drop(retired);
+            state = gate
                 .state
                 .lock()
                 .expect("a device's driver memory gate lock is never poisoned");
-            while state.changing_memory_active
-                || (state.changing_memory_waiting > 0 && !state.unreleased_owners.contains(&me))
-            {
-                let pruned = gate.prune_deferred_locked(&mut state);
-                if !pruned.is_empty() {
-                    drop(state);
-                    drop(pruned);
-                    state = gate
-                        .state
-                        .lock()
-                        .expect("a device's driver memory gate lock is never poisoned");
-                    continue;
-                }
-                state = gate
-                    .changed
-                    .wait(state)
-                    .expect("a device's driver memory gate lock is never poisoned");
-            }
+        }
+        if state.changing_memory_active || state.active_host_gated > 0 {
+            return None;
+        }
+        state.changing_memory_active = true;
+        gate.sync_pending_locked(&state);
+        drop(state);
+        Some(ChangingMemoryGuard { gate })
+    }
+
+    fn has_changing_memory_pending(&self) -> bool {
+        self.memory_gate
+            .changing_memory_pending
+            .load(AtomicOrdering::Acquire)
+            > 0
+    }
+
+    fn wait_for_changing_memory(&self) {
+        let gate = &self.memory_gate;
+        if gate.changing_memory_pending.load(AtomicOrdering::Acquire) == 0 {
+            return;
+        }
+        let mut state = gate
+            .state
+            .lock()
+            .expect("a device's driver memory gate lock is never poisoned");
+        while state.changing_memory_active || state.changing_memory_waiting > 0 {
             let pruned = gate.prune_deferred_locked(&mut state);
-            state.active_host_gated += 1;
-            state.unreleased_owners.push(me);
-            gate.active_host_gated
-                .store(state.active_host_gated, AtomicOrdering::Release);
-            pruned
-        };
-        drop(retired);
+            if !pruned.is_empty() {
+                drop(state);
+                drop(pruned);
+                state = gate
+                    .state
+                    .lock()
+                    .expect("a device's driver memory gate lock is never poisoned");
+                continue;
+            }
+            state = gate
+                .changed
+                .wait(state)
+                .expect("a device's driver memory gate lock is never poisoned");
+        }
+    }
+
+    fn begin_host_gated_flight(self: &Arc<Self>) -> HostGatedFlightGuard {
+        let gate = &self.memory_gate;
+        let mut state = gate
+            .state
+            .lock()
+            .expect("a device's driver memory gate lock is never poisoned");
+        loop {
+            let pruned = gate.prune_deferred_locked(&mut state);
+            if !pruned.is_empty() {
+                drop(state);
+                drop(pruned);
+                state = gate
+                    .state
+                    .lock()
+                    .expect("a device's driver memory gate lock is never poisoned");
+                continue;
+            }
+            // Block on `changing_memory_active` (guaranteed `active_host_gated == 0`,
+            // bounded driver call that never acquires `device.native.order`), or on
+            // `changing_memory_waiting > 0` once `active_host_gated == 0` (the waiter
+            // is not blocked on any GPU flight). Never block on `changing_memory_waiting`
+            // while `active_host_gated > 0`, because the caller may hold
+            // `device.native.order` needed by `NativeQueue::Fill` to answer the active
+            // flight (writer priority is enforced outside `device.native.order` via
+            // `wait_for_changing_memory()`).
+            if !state.changing_memory_active
+                && (state.changing_memory_waiting == 0 || state.active_host_gated > 0)
+            {
+                break;
+            }
+            state = gate
+                .changed
+                .wait(state)
+                .expect("a device's driver memory gate lock is never poisoned");
+        }
+        state.active_host_gated += 1;
+        gate.active_host_gated
+            .store(state.active_host_gated, AtomicOrdering::Release);
+        drop(state);
         HostGatedFlightGuard {
             stack: Arc::clone(self),
-            owner: me,
             released: false,
         }
     }
@@ -1344,12 +1554,15 @@ impl Drop for Event {
 pub(crate) struct Current<'a> {
     driver: &'a Driver,
     previous: Handle,
+    switched: bool,
 }
 
 impl Drop for Current<'_> {
     fn drop(&mut self) {
-        unsafe {
-            (self.driver.context_set)(self.previous);
+        if self.switched {
+            unsafe {
+                (self.driver.context_set)(self.previous);
+            }
         }
     }
 }
@@ -1531,6 +1744,8 @@ const MEM_ATTACH_GLOBAL: c_uint = 1;
 const MEM_ADVISE_SET_PREFERRED_LOCATION: c_int = 3;
 /// `CU_MEM_ADVISE_SET_ACCESSED_BY`.
 const MEM_ADVISE_SET_ACCESSED_BY: c_int = 5;
+/// `CUDA_ERROR_INVALID_VALUE`.
+const INVALID_VALUE: c_int = 1;
 /// `CUDA_ERROR_NOT_SUPPORTED`.
 const NOT_SUPPORTED: c_int = 801;
 
@@ -1655,13 +1870,28 @@ impl Drop for Managed {
 /// node (`CU_MEM_LOCATION_TYPE_HOST_NUMA`, CUDA 12.2).
 const HOST_NUMA_DRIVER: c_int = 12020;
 
+/// Classify whether probing `MemoryLocation::host_for_device` +
+/// `cuMemGetAllocationGranularity` confirms `CU_MEM_LOCATION_TYPE_HOST_NUMA`
+/// VMM support. `CUDA_ERROR_NOT_SUPPORTED` (801) and `CUDA_ERROR_INVALID_VALUE`
+/// (1) mean the platform/driver (such as Jetson/Tegra) does not support
+/// host-NUMA VMM allocations and should fall back to `RegisteredBlock`; other
+/// driver errors propagate.
+fn classify_host_numa_probe(probe: Result<u64, DriverError>) -> Result<bool, DriverError> {
+    match probe {
+        Ok(granule) => Ok(granule > 0),
+        Err(error) if matches!(error.code, NOT_SUPPORTED | INVALID_VALUE) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Whether `context`'s device supports `cuMemCreate` physical allocations on
 /// its host NUMA node (`HostNodeBlock`), which a unified-memory CUDA host
 /// (Grace Blackwell GB10) reads at full device bandwidth (`242 GB/s` vs
 /// `160 GB/s` for `cuMemHostRegister`).
 pub(crate) fn can_create_host_node(context: &Context) -> Result<bool, DriverError> {
     let driver = &context.driver;
-    if driver.address_reserve.is_none()
+    if driver.memory_granularity.is_none()
+        || driver.address_reserve.is_none()
         || driver.address_free.is_none()
         || driver.physical_create.is_none()
         || driver.physical_release.is_none()
@@ -1672,7 +1902,13 @@ pub(crate) fn can_create_host_node(context: &Context) -> Result<bool, DriverErro
     {
         return Ok(false);
     }
-    Ok(driver.version()? >= HOST_NUMA_DRIVER)
+    if driver.version()? < HOST_NUMA_DRIVER {
+        return Ok(false);
+    }
+    classify_host_numa_probe(
+        MemoryLocation::host_for_device(driver, context.ordinal())
+            .and_then(|location| granularity(driver, location)),
+    )
 }
 
 /// One host-NUMA physical allocation (`cuMemCreate` at
@@ -1903,13 +2139,60 @@ fn transfer_and_sync(
     )
 }
 
+/// Upper byte bound for small synchronous host/device transfers that bounce
+/// through [`ContextInner::small_transfer_staging`] on `context.transfer`.
+///
+/// Covers record tables (8..=64+ bytes), slab address tables, grid headers
+/// (12 bytes), window indices (4 bytes), and small parameter uploads/downloads
+/// without per-call driver unpinned-staging allocations on WDDM.
+///
+/// Crucially, `upload` NEVER uses legacy stream-0 `cuMemcpyHtoD_v2`: per the
+/// CUDA Driver API synchronization rules, `cuMemcpyHtoD_v2` from pageable host
+/// memory (`<= 64 KB`) returns as soon as the host slice is copied into the
+/// driver's staging buffer—BEFORE the DMA lands in device memory. Because every
+/// stream in this backend is `CU_STREAM_NON_BLOCKING` (never ordered with
+/// stream 0), a subsequent kernel on `device.stream` can read uninitialized or
+/// stale bytes (such as an 8-byte record table pointer) and fault with
+/// `CUDA_ERROR_ILLEGAL_ADDRESS (700)`. Routing every upload through
+/// `cuMemcpyHtoDAsync_v2` on `context.transfer` followed by `cuEventRecord` +
+/// `cuEventSynchronize` guarantees device-memory visibility to every stream
+/// before `upload` returns.
+pub(crate) const SMALL_TRANSFER_STAGING_BYTES: usize = 4096;
+
+pub(crate) fn use_pinned_transfer_staging(bytes: usize) -> bool {
+    bytes > 0 && bytes <= SMALL_TRANSFER_STAGING_BYTES
+}
+
 /// Synchronous host copy into device memory at `pointer`, on the context's
-/// non-blocking transfer stream: it waits for nothing but itself (callers
-/// hold the destination's access fence, so no queued launch still reads or
-/// writes it).
+/// non-blocking transfer stream (`transfer_and_sync`): small uploads
+/// (`<= SMALL_TRANSFER_STAGING_BYTES`) bounce through the context's
+/// pre-allocated pinned staging page to avoid per-call unpinned staging
+/// allocations on WDDM while guaranteeing device completion before returning.
+/// Callers hold the destination's access fence, so no queued launch still reads
+/// or writes it.
 pub(crate) fn upload(context: &Context, pointer: u64, bytes: &[u8]) -> Result<(), DriverError> {
     if bytes.is_empty() {
         return Ok(());
+    }
+    if use_pinned_transfer_staging(bytes.len()) {
+        let staging_guard = context
+            .small_transfer_staging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(staging) = staging_guard.as_ref() {
+            debug_assert!(bytes.len() <= staging.len);
+            // SAFETY: `staging_guard` serializes access to `staging.ptr` across
+            // both the copy and `transfer_and_sync` (which synchronizes
+            // `context.transfer` before returning), and `bytes.len() <= staging.len`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), staging.ptr, bytes.len());
+            }
+            return transfer_and_sync(context, "upload", "upload synchronization", || unsafe {
+                context
+                    .enqueue()
+                    .upload_async(pointer, staging.ptr.cast(), bytes.len(), context.transfer)
+            });
+        }
     }
     transfer_and_sync(context, "upload", "upload synchronization", || unsafe {
         context
@@ -1934,7 +2217,10 @@ pub(crate) fn zero(context: &Context, pointer: u64, bytes: usize) -> Result<(), 
 
 /// Synchronous device-to-host copy from `pointer`, on the context's
 /// non-blocking transfer stream: it waits for nothing but itself (callers
-/// hold the producer's access fence).
+/// hold the producer's access fence). Small downloads
+/// (`<= SMALL_TRANSFER_STAGING_BYTES`) bounce through the context's
+/// pre-allocated pinned staging page to avoid per-call unpinned staging
+/// allocations on WDDM.
 pub(crate) fn download(
     context: &Context,
     pointer: u64,
@@ -1942,6 +2228,27 @@ pub(crate) fn download(
 ) -> Result<(), DriverError> {
     if bytes.is_empty() {
         return Ok(());
+    }
+    if use_pinned_transfer_staging(bytes.len()) {
+        let staging_guard = context
+            .small_transfer_staging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(staging) = staging_guard.as_ref() {
+            debug_assert!(bytes.len() <= staging.len);
+            transfer_and_sync(context, "download", "download synchronization", || unsafe {
+                context
+                    .enqueue()
+                    .download_async(staging.ptr.cast(), pointer, bytes.len(), context.transfer)
+            })?;
+            // SAFETY: `transfer_and_sync` waited for `download_async` to
+            // complete into `staging.ptr`, `staging_guard` serializes access,
+            // and `bytes.len() <= staging.len`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(staging.ptr, bytes.as_mut_ptr(), bytes.len());
+            }
+            return Ok(());
+        }
     }
     transfer_and_sync(context, "download", "download synchronization", || unsafe {
         context
@@ -2015,6 +2322,38 @@ impl Memcpy3DParams {
             depth: 1,
         }
     }
+
+    /// 1D device-to-host copy of `bytes` bytes (`CU_MEMORYTYPE_DEVICE = 2` ->
+    /// `CU_MEMORYTYPE_HOST = 1`).
+    pub(crate) fn device_to_host(dst_host: *mut u8, src_device: u64, bytes: usize) -> Self {
+        Self {
+            src_x_in_bytes: 0,
+            src_y: 0,
+            src_z: 0,
+            src_lod: 0,
+            src_memory_type: 2,
+            src_host: std::ptr::null(),
+            src_device,
+            src_array: std::ptr::null_mut(),
+            reserved0: std::ptr::null_mut(),
+            src_pitch: 0,
+            src_height: 0,
+            dst_x_in_bytes: 0,
+            dst_y: 0,
+            dst_z: 0,
+            dst_lod: 0,
+            dst_memory_type: 1,
+            dst_host: dst_host.cast(),
+            dst_device: 0,
+            dst_array: std::ptr::null_mut(),
+            reserved1: std::ptr::null_mut(),
+            dst_pitch: 0,
+            dst_height: 0,
+            width_in_bytes: bytes,
+            height: 1,
+            depth: 1,
+        }
+    }
 }
 
 /// `CUDA_KERNEL_NODE_PARAMS_v2`.
@@ -2031,6 +2370,7 @@ pub(crate) struct KernelNodeParams {
 }
 
 /// `CUgraphEdgeData`.
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub(crate) struct EdgeData {
     from_port: c_uchar,
@@ -2079,10 +2419,10 @@ const _: () = assert!(size_of::<StreamMemOp>() == 48);
 /// `CUDA_BATCH_MEM_OP_NODE_PARAMS`.
 #[repr(C)]
 pub(crate) struct BatchMemOpNodeParams {
-    context: Handle,
-    count: c_uint,
-    operations: *mut StreamMemOp,
-    flags: c_uint,
+    pub(crate) context: Handle,
+    pub(crate) count: c_uint,
+    pub(crate) operations: *mut StreamMemOp,
+    pub(crate) flags: c_uint,
 }
 
 /// A 32-bit stream memory operation on a word at a device address.
@@ -2091,6 +2431,8 @@ pub(crate) enum WordOperation {
     /// Wait until the word reaches the value (`CU_STREAM_WAIT_VALUE_GEQ`,
     /// compared cyclically: `word - value` as I32 at least 0).
     Wait,
+    /// Wait until the word equals the value (`CU_STREAM_WAIT_VALUE_EQ`).
+    WaitEq,
     /// Write the value once the work before completes, its writes visible
     /// first (`CU_STREAM_WRITE_VALUE_DEFAULT`, with its memory barrier).
     Write,
@@ -2098,18 +2440,19 @@ pub(crate) enum WordOperation {
 
 impl WordOperation {
     /// Its flags, a stream's (`cuStreamWaitValue32`, `cuStreamWriteValue32`)
-    /// and a graph node's alike: `CU_STREAM_WAIT_VALUE_GEQ` and
-    /// `CU_STREAM_WRITE_VALUE_DEFAULT`.
+    /// and a graph node's alike: `CU_STREAM_WAIT_VALUE_GEQ` (0),
+    /// `CU_STREAM_WAIT_VALUE_EQ` (1), and `CU_STREAM_WRITE_VALUE_DEFAULT` (0).
     pub(crate) fn flags(self) -> u32 {
         match self {
             Self::Wait | Self::Write => 0,
+            Self::WaitEq => 1,
         }
     }
 
-    fn of(self, address: u64, value: u32) -> StreamMemOp {
+    pub(crate) fn of(self, address: u64, value: u32) -> StreamMemOp {
         // CU_STREAM_MEM_OP_WAIT_VALUE_32 and _WRITE_VALUE_32.
         let operation = match self {
-            Self::Wait => 1,
+            Self::Wait | Self::WaitEq => 1,
             Self::Write => 2,
         };
         StreamMemOp { operation, address, value: u64::from(value), flags: self.flags(), alias: 0, reserved: 0 }
@@ -2119,12 +2462,29 @@ impl WordOperation {
 /// DAG frontier state for [`Graph`]: tracks every current sink node (no
 /// outgoing edges yet), the most recent non-kernel barrier (so every root
 /// kernel after it still waits for it), the barrier added since the last
-/// kernel node, and whether that barrier included a wait.
+/// kernel node, the single direct kernel root of the current open segment,
+/// and whether the latest barrier included a wait.
 struct GraphFrontier {
     frontier: Vec<Handle>,
     barrier: Option<Handle>,
     since: Option<Handle>,
+    /// First kernel node placed at graph entry (`barrier == None`) or directly
+    /// after `barrier`.
+    ///
+    /// Anchoring subsequent barrier-root kernels onto `segment_root` prevents
+    /// direct multi-kernel fan-out off non-kernel barriers (such as
+    /// `BatchMemOp(WAIT_VALUE_32)` or `Memcpy`), while preserving full
+    /// kernel-to-kernel DAG concurrency before the graph's first wait barrier
+    /// (such as `routed_stage_host` ∥ `DecodeHits` + `Shared Expert`).
+    segment_root: Option<Handle>,
     gated: bool,
+    /// Set once the graph records any wait barrier (`WAIT_VALUE_32` or a
+    /// host-gated external kernel). Every node after a wait barrier chains
+    /// linearly onto the compute stream's single hardware queue
+    /// (`frontier.len() <= 1`, preserving `Edge::Programmatic`), guaranteeing
+    /// zero auxiliary CUDA hardware compute queues are ever blocked behind an
+    /// unresolved `WAIT_VALUE_32` inside the graph (BUG-047).
+    seen_wait: bool,
 }
 
 impl GraphFrontier {
@@ -2133,7 +2493,9 @@ impl GraphFrontier {
             frontier: Vec::new(),
             barrier: None,
             since: None,
+            segment_root: None,
             gated: false,
+            seen_wait: false,
         }
     }
 
@@ -2146,16 +2508,42 @@ impl GraphFrontier {
         self.frontier.push(raw);
         self.barrier = Some(raw);
         self.since = Some(raw);
+        self.segment_root = None;
         self.gated |= is_wait;
+        self.seen_wait |= is_wait;
+    }
+
+    /// Transition the frontier into post-wait linear mode without inserting a
+    /// separate non-kernel barrier node (for host-gated kernel waits such as
+    /// `TimelineNode::Park`). The next kernel consumes every current sink as a
+    /// completion dependency and all subsequent kernels chain linearly onto a
+    /// single hardware compute queue (`frontier.len() <= 1`).
+    fn mark_wait_barrier(&mut self) {
+        self.segment_root = None;
+        self.gated = true;
+        self.seen_wait = true;
     }
 
     /// Compute `(programmatic, predecessors)` for a kernel node without
     /// mutating state so driver failures leave the DAG unchanged.
     fn kernel_plan(&self, edge: Edge, after: &[Handle]) -> (bool, Vec<Handle>) {
-        let mut predecessors = Vec::with_capacity(after.len() + usize::from(self.since.is_some() || self.barrier.is_some()));
+        if self.seen_wait {
+            let predecessors = self.frontier.clone();
+            let programmatic =
+                edge == Edge::Programmatic && predecessors.len() == 1 && !self.gated && self.since.is_none();
+            return (programmatic, predecessors);
+        }
+        let mut predecessors = Vec::with_capacity(
+            after.len() + usize::from(self.since.is_some() || self.barrier.is_some() || self.segment_root.is_some()),
+        );
         for &handle in after {
             if !predecessors.contains(&handle) {
                 predecessors.push(handle);
+            }
+        }
+        if predecessors.is_empty() {
+            if let Some(root) = self.segment_root {
+                predecessors.push(root);
             }
         }
         // Programmatic dependent launch is only safe on a single direct kernel
@@ -2179,18 +2567,28 @@ impl GraphFrontier {
     fn commit_kernel(&mut self, raw: Handle, predecessors: &[Handle]) {
         self.gated = false;
         self.since = None;
+        if self.segment_root.is_none()
+            && self.barrier.is_none_or(|barrier| predecessors.contains(&barrier))
+        {
+            self.segment_root = Some(raw);
+        }
         self.frontier.retain(|handle| !predecessors.contains(handle));
         self.frontier.push(raw);
     }
 }
 
+/// Opaque node handle inside a [`Graph`] for explicit DAG dependencies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DagNodeId(pub(crate) u32);
+
 /// A kernel graph under construction: kernel nodes, each depending on the
 /// earlier nodes it names, and event-record and word-operation nodes among
-/// them, each after every current sink of the DAG.
+/// them, each after every current sink of the DAG (or explicit DAG edges via
+/// [`DagNodeId`]).
 pub(crate) struct Graph {
     raw: Handle,
-    /// Leading host-to-device upload-mirror memcpy node, where present.
-    upload: Option<Handle>,
+    /// Host-to-device upload-mirror memcpy nodes, in order of addition.
+    uploads: Vec<Handle>,
     /// Every kernel node, in order of addition.
     nodes: Vec<Handle>,
     /// Every event-record node of a mark ([`Self::push_mark`]), in order of
@@ -2198,6 +2596,11 @@ pub(crate) struct Graph {
     marks: Vec<Handle>,
     /// Every word-operation node, in order of addition.
     operations: Vec<Handle>,
+    /// Every external op node (`push_batch_mem_ops`, `push_raw_kernel`), in
+    /// order of addition.
+    external_ops: Vec<Handle>,
+    /// All nodes recorded in this graph, indexed by [`DagNodeId`].
+    dag_nodes: Vec<Handle>,
     dag: GraphFrontier,
     context: Arc<Context>,
 }
@@ -2214,32 +2617,343 @@ impl Graph {
         }
         Ok(Self {
             raw,
-            upload: None,
+            uploads: Vec::new(),
             nodes: Vec::new(),
             marks: Vec::new(),
             operations: Vec::new(),
+            external_ops: Vec::new(),
+            dag_nodes: Vec::new(),
             dag: GraphFrontier::new(),
             context: context.clone(),
         })
     }
 
-    /// Add the leading host-to-device memcpy node mirroring pinned host upload
-    /// storage into device VRAM, ordered before every subsequent node in the
-    /// graph's DAG.
-    pub fn push_upload(&mut self, dst_device: u64, src_host: *const u8, bytes: usize) -> Result<(), DriverError> {
-        assert!(self.upload.is_none(), "a graph holds at most one upload mirror node");
+    fn next_dag_node_id(&self) -> Result<DagNodeId, DriverError> {
+        let idx = u32::try_from(self.dag_nodes.len()).map_err(|_| DriverError {
+            operation: "kernel graph dag node",
+            code: 0,
+            description: "CUDA graph DAG node count exceeds u32".into(),
+        })?;
+        Ok(DagNodeId(idx))
+    }
+
+    fn push_dag_node(&mut self, raw: Handle) -> Result<DagNodeId, DriverError> {
+        let id = self.next_dag_node_id()?;
+        self.dag_nodes.push(raw);
+        Ok(id)
+    }
+
+    fn resolve_dag_deps(&self, deps: &[DagNodeId]) -> Result<Vec<Handle>, DriverError> {
+        let mut handles = Vec::with_capacity(deps.len());
+        for &DagNodeId(idx) in deps {
+            let &raw = self.dag_nodes.get(idx as usize).ok_or(DriverError {
+                operation: "kernel graph dag dependency",
+                code: 0,
+                description: "DAG dependency node id out of range".into(),
+            })?;
+            if !handles.contains(&raw) {
+                handles.push(raw);
+            }
+        }
+        Ok(handles)
+    }
+
+    fn add_memcpy_node_raw(
+        &mut self,
+        params: &Memcpy3DParams,
+        dependencies: &[Handle],
+    ) -> Result<(Handle, DagNodeId), DriverError> {
         let add = graph_symbol(self.context.driver.graph_add_memcpy_node)?;
+        if params.width_in_bytes == 0 {
+            return Err(DriverError {
+                operation: "kernel graph memcpy node",
+                code: 0,
+                description: "memcpy graph node byte count must be > 0".into(),
+            });
+        }
+        let id = self.next_dag_node_id()?;
         let _current = self.context.enter()?;
         let mut raw = std::ptr::null_mut();
-        let dependencies = self.dag.barrier_dependencies();
-        let params = Memcpy3DParams::host_to_device(dst_device, src_host, bytes);
         unsafe {
             self.context.driver.check(
-                add(&mut raw, self.raw, dependencies.as_ptr(), dependencies.len(), &params, self.context.raw),
+                add(
+                    &mut raw,
+                    self.raw,
+                    dependencies.as_ptr(),
+                    dependencies.len(),
+                    params,
+                    self.context.raw,
+                ),
                 "kernel graph memcpy node",
             )?;
         }
-        self.upload = Some(raw);
+        self.dag_nodes.push(raw);
+        Ok((raw, id))
+    }
+
+    fn add_batch_mem_op_node_raw(
+        &mut self,
+        ops: &[StreamMemOp],
+        dependencies: &[Handle],
+    ) -> Result<(Handle, DagNodeId), DriverError> {
+        let add = graph_symbol(self.context.driver.graph_add_batch_mem_op_node)?;
+        if ops.is_empty() {
+            return Err(DriverError {
+                operation: "kernel graph batch mem op node",
+                code: 0,
+                description: "batch mem op node must contain >= 1 op".into(),
+            });
+        }
+        let count = c_uint::try_from(ops.len()).map_err(|_| DriverError {
+            operation: "kernel graph batch mem op node",
+            code: 0,
+            description: "batch mem op count exceeds u32".into(),
+        })?;
+        let id = self.next_dag_node_id()?;
+        let _current = self.context.enter()?;
+        let mut raw = std::ptr::null_mut();
+        let mut owned: Vec<StreamMemOp> = ops.to_vec();
+        let params = BatchMemOpNodeParams {
+            context: self.context.raw,
+            count,
+            operations: owned.as_mut_ptr(),
+            flags: 0,
+        };
+        unsafe {
+            self.context.driver.check(
+                add(&mut raw, self.raw, dependencies.as_ptr(), dependencies.len(), &params),
+                "kernel graph batch mem op node",
+            )?;
+        }
+        self.dag_nodes.push(raw);
+        Ok((raw, id))
+    }
+
+    fn add_kernel_node_raw(
+        &mut self,
+        node: &KernelNodeParams,
+        dependencies: &[Handle],
+        programmatic_from: Option<&[Handle]>,
+    ) -> Result<(Handle, DagNodeId), DriverError> {
+        let add = graph_symbol(self.context.driver.graph_add_kernel_node)?;
+        let connect = if programmatic_from.is_some() {
+            Some(self.context.driver.graph_add_dependencies.ok_or(DriverError {
+                operation: "kernel graph edge",
+                code: 0,
+                description: "the CUDA driver predates driver API 12.3 typed graph edges".into(),
+            })?)
+        } else {
+            None
+        };
+        let id = self.next_dag_node_id()?;
+        let _current = self.context.enter()?;
+        let mut raw = std::ptr::null_mut();
+        unsafe {
+            self.context.driver.check(
+                add(
+                    &mut raw,
+                    self.raw,
+                    dependencies.as_ptr(),
+                    dependencies.len(),
+                    node,
+                ),
+                "kernel graph node",
+            )?;
+        }
+        if let (Some(connect), Some(from_nodes)) = (connect, programmatic_from) {
+            // CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC out of the predecessor,
+            // CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC.
+            let data = EdgeData {
+                from_port: 1,
+                to_port: 0,
+                kind: 1,
+                reserved: [0; 5],
+            };
+            for from in from_nodes {
+                unsafe {
+                    self.context
+                        .driver
+                        .check(connect(self.raw, from, &raw, &data, 1), "kernel graph edge")?;
+                }
+            }
+        }
+        self.dag_nodes.push(raw);
+        Ok((raw, id))
+    }
+
+    /// Add a host-to-device memcpy node mirroring pinned host upload storage
+    /// (`src_host`) into device VRAM (`dst_device`) for `bytes` bytes with
+    /// explicit DAG predecessors `deps` (without consulting or mutating
+    /// global `GraphFrontier` barriers).
+    pub fn push_upload_deps(
+        &mut self,
+        dst_device: u64,
+        src_host: *const u8,
+        bytes: usize,
+        deps: &[DagNodeId],
+    ) -> Result<DagNodeId, DriverError> {
+        let dependencies = self.resolve_dag_deps(deps)?;
+        let params = Memcpy3DParams::host_to_device(dst_device, src_host, bytes);
+        let (raw, id) = self.add_memcpy_node_raw(&params, &dependencies)?;
+        self.uploads.push(raw);
+        Ok(id)
+    }
+
+    /// Add a device-to-host memcpy node (`cuGraphAddMemcpyNode`) copying
+    /// `bytes` bytes from `src_device` to pinned `dst_host` with explicit DAG
+    /// predecessors `deps` (without mutating global `GraphFrontier` barriers).
+    pub fn push_memcpy_dtoh_deps(
+        &mut self,
+        dst_host: *mut u8,
+        src_device: u64,
+        bytes: usize,
+        deps: &[DagNodeId],
+    ) -> Result<DagNodeId, DriverError> {
+        let dependencies = self.resolve_dag_deps(deps)?;
+        let params = Memcpy3DParams::device_to_host(dst_host, src_device, bytes);
+        let (_raw, id) = self.add_memcpy_node_raw(&params, &dependencies)?;
+        Ok(id)
+    }
+
+    /// Add a host-to-device memcpy node (`cuGraphAddMemcpyNode`) copying
+    /// `bytes` bytes from pinned `src_host` to `dst_device` with explicit DAG
+    /// predecessors `deps` (without mutating global `GraphFrontier` barriers).
+    pub fn push_memcpy_htod_deps(
+        &mut self,
+        dst_device: u64,
+        src_host: *const u8,
+        bytes: usize,
+        deps: &[DagNodeId],
+    ) -> Result<DagNodeId, DriverError> {
+        let dependencies = self.resolve_dag_deps(deps)?;
+        let params = Memcpy3DParams::host_to_device(dst_device, src_host, bytes);
+        let (_raw, id) = self.add_memcpy_node_raw(&params, &dependencies)?;
+        Ok(id)
+    }
+
+    /// Add a batched stream memory-operation node (`cuGraphAddBatchMemOpNode`)
+    /// with explicit DAG predecessors `deps` (without mutating global
+    /// `GraphFrontier` barriers).
+    pub fn push_batch_mem_ops_deps(
+        &mut self,
+        ops: &[StreamMemOp],
+        deps: &[DagNodeId],
+    ) -> Result<DagNodeId, DriverError> {
+        let dependencies = self.resolve_dag_deps(deps)?;
+        let (_raw, id) = self.add_batch_mem_op_node_raw(ops, &dependencies)?;
+        Ok(id)
+    }
+
+    /// Add an external kernel node (`cuGraphAddKernelNode_v2`) with explicit
+    /// DAG predecessors `deps` (without mutating global `GraphFrontier`
+    /// barriers).
+    pub fn push_raw_kernel_deps(
+        &mut self,
+        node: &KernelNodeParams,
+        deps: &[DagNodeId],
+    ) -> Result<DagNodeId, DriverError> {
+        let dependencies = self.resolve_dag_deps(deps)?;
+        let (_raw, id) = self.add_kernel_node_raw(node, &dependencies, None)?;
+        Ok(id)
+    }
+
+    /// Add a `NativeGraphPlan` kernel node after intra-kernel predecessors
+    /// `after` (indexing `self.nodes`) and explicit DAG predecessors
+    /// `external_deps`, preserving caller-declared cross-lane DAG edges without
+    /// consulting or mutating global `GraphFrontier` barriers.
+    pub fn push_kernel_deps(
+        &mut self,
+        node: &KernelNodeParams,
+        edge: Edge,
+        after: &[usize],
+        external_deps: &[DagNodeId],
+        allow_programmatic: bool,
+    ) -> Result<DagNodeId, DriverError> {
+        let ext_handles = self.resolve_dag_deps(external_deps)?;
+        let mut predecessors = Vec::with_capacity(after.len() + ext_handles.len());
+        for &node_idx in after {
+            let handle = self.nodes[node_idx];
+            if !predecessors.contains(&handle) {
+                predecessors.push(handle);
+            }
+        }
+        let programmatic = allow_programmatic
+            && ext_handles.is_empty()
+            && edge == Edge::Programmatic
+            && predecessors.len() == 1
+            && !self.dag.gated;
+        for handle in ext_handles {
+            if !predecessors.contains(&handle) {
+                predecessors.push(handle);
+            }
+        }
+        let (raw, id) = if programmatic {
+            self.add_kernel_node_raw(node, &[], Some(&predecessors))?
+        } else {
+            self.add_kernel_node_raw(node, &predecessors, None)?
+        };
+        self.nodes.push(raw);
+        Ok(id)
+    }
+
+    /// Add explicit completion dependency edges `from[i] -> to` via
+    /// `cuGraphAddDependencies_v2` (Driver API 12.3+).
+    #[allow(dead_code)]
+    pub fn add_dag_dependencies(
+        &mut self,
+        from: &[DagNodeId],
+        to: DagNodeId,
+    ) -> Result<(), DriverError> {
+        if from.is_empty() {
+            return Ok(());
+        }
+        let connect = self.context.driver.graph_add_dependencies.ok_or(DriverError {
+            operation: "kernel graph edge",
+            code: 0,
+            description: "the CUDA driver predates driver API 12.3 typed graph edges".into(),
+        })?;
+        let from_handles = self.resolve_dag_deps(from)?;
+        let to_handle = *self
+            .dag_nodes
+            .get(to.0 as usize)
+            .ok_or(DriverError {
+                operation: "kernel graph dag dependency",
+                code: 0,
+                description: "DAG target node id out of range".into(),
+            })?;
+        let to_handles = vec![to_handle; from_handles.len()];
+        let edge_data = vec![
+            EdgeData {
+                from_port: 0,
+                to_port: 0,
+                kind: 0,
+                reserved: [0; 5],
+            };
+            from_handles.len()
+        ];
+        let _current = self.context.enter()?;
+        unsafe {
+            self.context.driver.check(
+                connect(
+                    self.raw,
+                    from_handles.as_ptr(),
+                    to_handles.as_ptr(),
+                    edge_data.as_ptr(),
+                    from_handles.len(),
+                ),
+                "kernel graph edge",
+            )
+        }
+    }
+
+    /// Add a host-to-device memcpy node mirroring pinned host upload storage
+    /// into device VRAM, ordered after every current sink and before every
+    /// subsequent node in the graph's DAG.
+    pub fn push_upload(&mut self, dst_device: u64, src_host: *const u8, bytes: usize) -> Result<(), DriverError> {
+        let dependencies = self.dag.barrier_dependencies().to_vec();
+        let params = Memcpy3DParams::host_to_device(dst_device, src_host, bytes);
+        let (raw, _id) = self.add_memcpy_node_raw(&params, &dependencies)?;
+        self.uploads.push(raw);
         self.dag.commit_barrier(raw, false);
         Ok(())
     }
@@ -2261,15 +2975,19 @@ impl Graph {
     /// barrier consumes it.
     pub fn push_event(&mut self, event: &Event) -> Result<Handle, DriverError> {
         let add = graph_symbol(self.context.driver.graph_add_event_record_node)?;
-        let _current = self.context.enter()?;
+        let _ = self.next_dag_node_id()?;
         let mut raw = std::ptr::null_mut();
-        let dependencies = self.dag.barrier_dependencies();
-        unsafe {
-            self.context.driver.check(
-                add(&mut raw, self.raw, dependencies.as_ptr(), dependencies.len(), event.raw()),
-                "kernel graph event record node",
-            )?;
+        {
+            let _current = self.context.enter()?;
+            let dependencies = self.dag.barrier_dependencies();
+            unsafe {
+                self.context.driver.check(
+                    add(&mut raw, self.raw, dependencies.as_ptr(), dependencies.len(), event.raw()),
+                    "kernel graph event record node",
+                )?;
+            }
         }
+        let _ = self.push_dag_node(raw)?;
         self.dag.commit_barrier(raw, false);
         Ok(raw)
     }
@@ -2280,21 +2998,19 @@ impl Graph {
     /// programmatic launch's too (`push_kernel`); a write hangs off a
     /// programmatic edge as an event-record node does.
     pub fn push_word(&mut self, operation: WordOperation, address: u64, value: u32) -> Result<(), DriverError> {
-        let add = graph_symbol(self.context.driver.graph_add_batch_mem_op_node)?;
-        let _current = self.context.enter()?;
-        let mut raw = std::ptr::null_mut();
-        let dependencies = self.dag.barrier_dependencies();
-        let mut word = operation.of(address, value);
-        let params = BatchMemOpNodeParams { context: self.context.raw, count: 1, operations: &mut word, flags: 0 };
-        unsafe {
-            self.context.driver.check(
-                add(&mut raw, self.raw, dependencies.as_ptr(), dependencies.len(), &params),
-                "kernel graph word operation node",
-            )?;
-        }
+        let dependencies = self.dag.barrier_dependencies().to_vec();
+        let word = operation.of(address, value);
+        let (raw, _id) = self.add_batch_mem_op_node_raw(&[word], &dependencies)?;
         self.operations.push(raw);
-        self.dag.commit_barrier(raw, operation == WordOperation::Wait);
+        self.dag.commit_barrier(raw, matches!(operation, WordOperation::Wait | WordOperation::WaitEq));
         Ok(())
+    }
+
+    /// Mark the graph frontier as having entered a host-gated wait (such as an
+    /// in-kernel spinning `TimelineNode::Park`), sealing any pre-wait segment
+    /// and linearizing all subsequent kernel nodes onto a single hardware queue.
+    pub fn mark_wait_barrier(&mut self) {
+        self.dag.mark_wait_barrier();
     }
 
     /// Add a kernel node after the nodes `after` names (by order of
@@ -2304,58 +3020,55 @@ impl Graph {
     /// wait to completion, whatever its edge. The driver copies the
     /// parameter values the node's `parameters` point to.
     pub fn push_kernel(&mut self, node: &KernelNodeParams, edge: Edge, after: &[usize]) -> Result<(), DriverError> {
-        let add = graph_symbol(self.context.driver.graph_add_kernel_node)?;
         let after = after.iter().map(|&node| self.nodes[node]).collect::<Vec<_>>();
         let (programmatic, predecessors) = self.dag.kernel_plan(edge, &after);
-        let connect = if programmatic {
-            Some(self.context.driver.graph_add_dependencies.ok_or(DriverError {
-                operation: "kernel graph edge",
-                code: 0,
-                description: "the CUDA driver predates driver API 12.3 typed graph edges".into(),
-            })?)
+        let (raw, _id) = if programmatic {
+            self.add_kernel_node_raw(node, &[], Some(&predecessors))?
         } else {
-            None
+            self.add_kernel_node_raw(node, &predecessors, None)?
         };
-        let _current = self.context.enter()?;
-        let mut raw = std::ptr::null_mut();
-        let dependencies = if programmatic { &[][..] } else { predecessors.as_slice() };
-        unsafe {
-            self.context.driver.check(
-                add(
-                    &mut raw,
-                    self.raw,
-                    dependencies.as_ptr(),
-                    dependencies.len(),
-                    node,
-                ),
-                "kernel graph node",
-            )?;
-        }
-        if let Some(connect) = connect {
-            // CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC out of the predecessor,
-            // CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC.
-            let data = EdgeData {
-                from_port: 1,
-                to_port: 0,
-                kind: 1,
-                reserved: [0; 5],
-            };
-            for from in &predecessors {
-                unsafe {
-                    self.context
-                        .driver
-                        .check(connect(self.raw, from, &raw, &data, 1), "kernel graph edge")?;
-                }
-            }
-        }
         self.nodes.push(raw);
         self.dag.commit_kernel(raw, &predecessors);
         Ok(())
     }
 
-    /// Leading upload-mirror memcpy node, where present.
-    pub fn upload_node(&self) -> Option<Handle> {
-        self.upload
+    /// Add a batched stream memory-operation node (`cuGraphAddBatchMemOpNode`)
+    /// as a DAG barrier after every current sink.
+    pub fn push_batch_mem_ops(
+        &mut self,
+        ops: &[StreamMemOp],
+        has_wait: bool,
+    ) -> Result<Handle, DriverError> {
+        let dependencies = self.dag.barrier_dependencies().to_vec();
+        let (raw, _id) = self.add_batch_mem_op_node_raw(ops, &dependencies)?;
+        self.external_ops.push(raw);
+        self.dag.commit_barrier(raw, has_wait);
+        Ok(raw)
+    }
+
+    /// Add an external kernel node (`cuGraphAddKernelNode_v2`) as a DAG barrier
+    /// after every current sink.
+    pub fn push_raw_kernel(&mut self, node: &KernelNodeParams, host_gated: bool) -> Result<Handle, DriverError> {
+        let dependencies = self.dag.barrier_dependencies().to_vec();
+        let (raw, _id) = self.add_kernel_node_raw(node, &dependencies, None)?;
+        self.external_ops.push(raw);
+        self.dag.commit_barrier(raw, host_gated);
+        Ok(raw)
+    }
+
+    /// Add an external 1D memcpy node (`cuGraphAddMemcpyNode`) as a DAG barrier
+    /// after every current sink.
+    pub fn push_external_memcpy(&mut self, params: &Memcpy3DParams) -> Result<Handle, DriverError> {
+        let dependencies = self.dag.barrier_dependencies().to_vec();
+        let (raw, _id) = self.add_memcpy_node_raw(params, &dependencies)?;
+        self.external_ops.push(raw);
+        self.dag.commit_barrier(raw, false);
+        Ok(raw)
+    }
+
+    /// Upload-mirror memcpy node `index`, by order of addition.
+    pub fn upload_node_at(&self, index: usize) -> Option<Handle> {
+        self.uploads.get(index).copied()
     }
 
     /// Kernel node `index`, by order of addition.
@@ -2371,6 +3084,11 @@ impl Graph {
     /// Word-operation node `index`, by order of addition.
     pub fn word(&self, index: usize) -> Handle {
         self.operations[index]
+    }
+
+    /// External-op node `index`, by order of addition.
+    pub fn external_op(&self, index: usize) -> Handle {
+        self.external_ops[index]
     }
 
     /// An executable graph of the nodes added. The graph is kept by the
@@ -2454,12 +3172,18 @@ impl GraphExec {
     /// Set the parameters of `node`, a host-to-device memcpy node of the graph
     /// this executable was instantiated from, for every launch after this call.
     pub fn set_upload(&self, node: Handle, dst_device: u64, src_host: *const u8, bytes: usize) -> Result<(), DriverError> {
+        let params = Memcpy3DParams::host_to_device(dst_device, src_host, bytes);
+        self.set_memcpy(node, &params)
+    }
+
+    /// Set the parameters of `node`, any 1D memcpy node of the graph this
+    /// executable was instantiated from, for every launch after this call.
+    pub fn set_memcpy(&self, node: Handle, params: &Memcpy3DParams) -> Result<(), DriverError> {
         let set = graph_symbol(self.context.driver.graph_exec_memcpy_node_set_params)?;
         let _current = self.context.enter()?;
-        let params = Memcpy3DParams::host_to_device(dst_device, src_host, bytes);
         unsafe {
             self.context.driver.check(
-                set(self.raw, node, &params, self.context.raw),
+                set(self.raw, node, params, self.context.raw),
                 "kernel graph memcpy node parameter update",
             )
         }
@@ -2491,6 +3215,29 @@ impl GraphExec {
             self.context
                 .driver
                 .check(set(self.raw, node, &params), "kernel graph word operation update")
+        }
+    }
+
+    /// Update a batched stream memory-operation node (`cuGraphExecBatchMemOpNodeSetParams`).
+    pub fn set_batch_mem_ops(&self, node: Handle, ops: &[StreamMemOp]) -> Result<(), DriverError> {
+        let set = graph_symbol(self.context.driver.graph_exec_batch_mem_op_node_set_params)?;
+        let count = c_uint::try_from(ops.len()).map_err(|_| DriverError {
+            operation: "kernel graph batch mem op update",
+            code: 0,
+            description: "batch mem op count exceeds u32".into(),
+        })?;
+        let _current = self.context.enter()?;
+        let mut owned: Vec<StreamMemOp> = ops.to_vec();
+        let params = BatchMemOpNodeParams {
+            context: self.context.raw,
+            count,
+            operations: owned.as_mut_ptr(),
+            flags: 0,
+        };
+        unsafe {
+            self.context
+                .driver
+                .check(set(self.raw, node, &params), "kernel graph batch mem op update")
         }
     }
 
@@ -3153,6 +3900,20 @@ mod tests {
     }
 
     #[test]
+    fn host_numa_probe_rejects_unsupported_platforms_and_propagates_fatal_errors() {
+        let err = |code| DriverError {
+            operation: "allocation granularity",
+            code,
+            description: "driver error".into(),
+        };
+        assert_eq!(classify_host_numa_probe(Ok(2 << 20)), Ok(true));
+        assert_eq!(classify_host_numa_probe(Ok(0)), Ok(false));
+        assert_eq!(classify_host_numa_probe(Err(err(NOT_SUPPORTED))), Ok(false));
+        assert_eq!(classify_host_numa_probe(Err(err(INVALID_VALUE))), Ok(false));
+        assert_eq!(classify_host_numa_probe(Err(err(700))).unwrap_err().code, 700);
+    }
+
+    #[test]
     fn host_node_access_uses_device_host_numa_location() {
         let host = MemoryLocation::host_numa(3);
         let access = host_node_access(2, host);
@@ -3266,14 +4027,20 @@ mod tests {
         );
 
         let mut dag = GraphFrontier::new();
-        // Two independent parallel kernel branches.
+        // First root kernel at graph entry anchors `segment_root`; subsequent
+        // independent roots (`after = &[]`) chain off `k1` (keeping a single
+        // entry kernel root while allowing parallel branches off `k1`).
         let (prog, preds) = dag.kernel_plan(Edge::Complete, &[]);
         assert!(!prog && preds.is_empty());
         dag.commit_kernel(k1, &preds);
         let (prog, preds) = dag.kernel_plan(Edge::Complete, &[]);
-        assert!(!prog && preds.is_empty());
+        assert!(!prog && preds == vec![k1]);
         dag.commit_kernel(k2, &preds);
-        assert_eq!(dag.barrier_dependencies(), &[k1, k2]);
+        let (prog, preds) = dag.kernel_plan(Edge::Complete, &[]);
+        assert!(!prog && preds == vec![k1]);
+        let k2b = handle(14);
+        dag.commit_kernel(k2b, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k2, k2b]);
 
         // An event barrier waits on ALL current sinks, then becomes the sole sink.
         dag.commit_barrier(e1, false);
@@ -3289,44 +4056,138 @@ mod tests {
         assert_eq!(dag.since, Some(e1));
 
         // Programmatic kernel after k2 with non-wait `since = Some(e1)` does NOT
-        // wait on `e1`, so `e1` stays in the frontier beside `k3`.
+        // wait on `e1`, so `e1` stays in the frontier beside `k3` and does NOT
+        // claim `segment_root` (subsequent barrier-root kernels still wait on `e1`).
         let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[k2]);
         assert!(prog);
         assert_eq!(preds, vec![k2]);
         dag.commit_kernel(k3, &preds);
         assert_eq!(dag.barrier_dependencies(), &[e1, k3]);
+        assert_eq!(dag.segment_root, None);
 
-        // A wait barrier consumes both sinks and sets `gated`, forcing even a
-        // programmatic kernel to wait on `after` union `w1`.
+        // First barrier-root kernel after `e1` still waits on `e1` (NOT `k3`)
+        // and becomes `segment_root`; a second barrier-root kernel chains off it.
+        let (k3a, k3b) = (handle(15), handle(16));
+        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[]);
+        assert!(!prog);
+        assert_eq!(preds, vec![e1]);
+        dag.commit_kernel(k3a, &preds);
+        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[]);
+        assert!(prog);
+        assert_eq!(preds, vec![k3a]);
+        dag.commit_kernel(k3b, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k3, k3b]);
+
+        // A wait barrier consumes all sinks, sets `gated`, and transitions
+        // subsequent segments to single-chain post-wait linearization (`seen_wait`).
         dag.commit_barrier(w1, true);
         assert_eq!(dag.barrier_dependencies(), &[w1]);
         let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[k3]);
         assert!(!prog);
-        assert_eq!(preds, vec![k3, w1]);
+        assert_eq!(preds, vec![w1]);
         dag.commit_kernel(k4, &preds);
         assert_eq!(dag.barrier_dependencies(), &[k4]);
 
         dag.commit_barrier(e2, false);
         assert_eq!(dag.barrier_dependencies(), &[e2]);
 
-        // Multiple independent root kernels after a barrier MUST all follow the barrier.
-        let (k5, k6, k7) = (handle(8), handle(9), handle(10));
+        // Post-wait kernels chain linearly (`e2 -> k5 -> k6 -> k7 -> k8`) while
+        // preserving `Edge::Programmatic` between consecutive kernels so zero
+        // auxiliary hardware queues can ever block behind `w1`.
+        let (k5, k6, k7, k8) = (handle(8), handle(9), handle(10), handle(11));
         let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[]);
         assert!(!prog);
         assert_eq!(preds, vec![e2]);
         dag.commit_kernel(k5, &preds);
         let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[]);
-        assert!(!prog);
-        assert_eq!(preds, vec![e2]);
+        assert!(prog);
+        assert_eq!(preds, vec![k5]);
         dag.commit_kernel(k6, &preds);
-        assert_eq!(dag.barrier_dependencies(), &[k5, k6]);
-
-        // A multi-predecessor fan-in join never uses programmatic edges.
-        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[k5, k6]);
-        assert!(!prog);
-        assert_eq!(preds, vec![k5, k6]);
+        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[k5]);
+        assert!(prog);
+        assert_eq!(preds, vec![k6]);
         dag.commit_kernel(k7, &preds);
         assert_eq!(dag.barrier_dependencies(), &[k7]);
+
+        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[k6, k7]);
+        assert!(prog);
+        assert_eq!(preds, vec![k7]);
+        dag.commit_kernel(k8, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k8]);
+    }
+
+    #[test]
+    fn graph_frontier_linearizes_independent_successors_after_mark_wait_barrier() {
+        let handle = |n: usize| n as Handle;
+        let (k1, k2, k3, k_park, k_post1, k_post2, k_post3) = (
+            handle(1),
+            handle(2),
+            handle(3),
+            handle(4),
+            handle(5),
+            handle(6),
+            handle(7),
+        );
+
+        // Pre-wait fork: k1 -> (k2 || k3), then mark_wait_barrier() for a
+        // host-gated spinning park kernel.
+        let mut dag = GraphFrontier::new();
+        let (prog, preds) = dag.kernel_plan(Edge::Complete, &[]);
+        assert!(!prog && preds.is_empty());
+        dag.commit_kernel(k1, &preds);
+        let (prog, preds) = dag.kernel_plan(Edge::Complete, &[k1]);
+        assert!(!prog && preds == vec![k1]);
+        dag.commit_kernel(k2, &preds);
+        let (prog, preds) = dag.kernel_plan(Edge::Complete, &[k1]);
+        assert!(!prog && preds == vec![k1]);
+        dag.commit_kernel(k3, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k2, k3]);
+
+        dag.mark_wait_barrier();
+        // The parking kernel waits to completion on ALL current pre-wait sinks.
+        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[k2]);
+        assert!(!prog);
+        assert_eq!(preds, vec![k2, k3]);
+        dag.commit_kernel(k_park, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k_park]);
+
+        // Independent successors after the park kernel linearize onto a single
+        // hardware compute queue rather than forking off `k_park` or rooting.
+        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[k_park]);
+        assert!(prog);
+        assert_eq!(preds, vec![k_park]);
+        dag.commit_kernel(k_post1, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k_post1]);
+
+        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[k_park]);
+        assert!(prog);
+        assert_eq!(preds, vec![k_post1]);
+        dag.commit_kernel(k_post2, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k_post2]);
+
+        let (prog, preds) = dag.kernel_plan(Edge::Complete, &[]);
+        assert!(!prog);
+        assert_eq!(preds, vec![k_post2]);
+        dag.commit_kernel(k_post3, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k_post3]);
+
+        // Single-sink pre-wait case: `mark_wait_barrier` also blocks
+        // programmatic overlap into the parking kernel itself (`gated = true`).
+        let mut single = GraphFrontier::new();
+        let (_, preds) = single.kernel_plan(Edge::Complete, &[]);
+        single.commit_kernel(k1, &preds);
+        single.mark_wait_barrier();
+        let (prog, preds) = single.kernel_plan(Edge::Programmatic, &[k1]);
+        assert!(!prog);
+        assert_eq!(preds, vec![k1]);
+        single.commit_kernel(k_park, &preds);
+        let (prog, preds) = single.kernel_plan(Edge::Complete, &[]);
+        assert!(!prog && preds == vec![k_park]);
+        single.commit_kernel(k_post1, &preds);
+        let (prog, preds) = single.kernel_plan(Edge::Complete, &[k_park]);
+        assert!(!prog && preds == vec![k_post1]);
+        single.commit_kernel(k_post2, &preds);
+        assert_eq!(single.barrier_dependencies(), &[k_post2]);
     }
 
     #[test]
@@ -3579,6 +4440,144 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("re-entrant begin_host_gated_flight() deadlocked against waiting changing_memory()");
         worker.join().unwrap();
+        assert_eq!(
+            stack.memory_gate.active_host_gated.load(AtomicOrdering::Acquire),
+            0
+        );
+    }
+
+    #[test]
+    fn memory_gate_forgetting_host_gated_guard_keeps_flight_count_positive() {
+        let stack = Arc::new(StackGrowth::default());
+        let g1 = StackGrowth::begin_host_gated_flight(&stack);
+        let g2 = StackGrowth::begin_host_gated_flight(&stack);
+        assert_eq!(
+            stack.memory_gate.active_host_gated.load(AtomicOrdering::Acquire),
+            2
+        );
+        std::mem::forget(g1);
+        assert_eq!(
+            stack.memory_gate.active_host_gated.load(AtomicOrdering::Acquire),
+            2
+        );
+        drop(g2);
+        assert_eq!(
+            stack.memory_gate.active_host_gated.load(AtomicOrdering::Acquire),
+            1
+        );
+    }
+
+    #[test]
+    fn try_changing_memory_defers_while_host_gated_and_succeeds_once_released() {
+        let stack = Arc::new(StackGrowth::default());
+        let flight = StackGrowth::begin_host_gated_flight(&stack);
+        assert!(
+            stack.try_changing_memory().is_none(),
+            "try_changing_memory must return None immediately while a host-gated flight is active"
+        );
+        drop(flight);
+
+        let guard = stack
+            .try_changing_memory()
+            .expect("try_changing_memory succeeds once no host-gated flight is active");
+        assert!(
+            stack.try_changing_memory().is_none(),
+            "a second concurrent try_changing_memory returns None while active"
+        );
+        drop(guard);
+
+        // Deferred flight completion predicate pruned before returning Some.
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_flag = Arc::clone(&done);
+        let deferred = StackGrowth::begin_host_gated_flight(&stack);
+        deferred.release_when(move || done_flag.load(AtomicOrdering::Acquire));
+        assert!(stack.try_changing_memory().is_none());
+        done.store(true, AtomicOrdering::Release);
+        assert!(
+            stack.try_changing_memory().is_some(),
+            "try_changing_memory prunes completed deferred flights and succeeds"
+        );
+    }
+
+    /// Regression for BUG-002 class 4-link deadlock:
+    /// 1. When a host-gated flight is already active (`active_host_gated > 0`)
+    ///    and a background thread enters `changing_memory()`
+    ///    (`changing_memory_waiting == 1`), a second thread calling
+    ///    `begin_host_gated_flight()` (which may hold `device.native.order`)
+    ///    MUST NOT block behind `changing_memory_waiting` (which would block
+    ///    `NativeQueue::Fill` answerers needed to finish the active flight).
+    /// 2. `wait_for_changing_memory()` (called OUTSIDE `device.native.order`)
+    ///    yields until `changing_memory()` runs and completes once active
+    ///    flights drain to 0, preserving writer priority with zero lock hold.
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test starts threads of its own"
+    )]
+    fn memory_gate_active_flight_never_blocks_begin_behind_waiting_changing_memory_and_wait_yields_outside() {
+        use std::sync::mpsc;
+
+        let stack = Arc::new(StackGrowth::default());
+        assert!(!stack.has_changing_memory_pending());
+
+        let flight0 = StackGrowth::begin_host_gated_flight(&stack);
+
+        // Background thread enters `changing_memory()` and waits on `flight0`.
+        let (mem_done_tx, mem_done_rx) = mpsc::channel();
+        let mem_stack = Arc::clone(&stack);
+        let mem_thread = std::thread::spawn(move || {
+            let _changing = mem_stack.changing_memory();
+            let _ = mem_done_tx.send(());
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !stack.has_changing_memory_pending() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "changing_memory waiter never published changing_memory_pending"
+            );
+            std::thread::sleep(Duration::from_micros(50));
+        }
+
+        // Another thread calling `begin_host_gated_flight()` while `flight0` is
+        // still active must proceed immediately rather than blocking while
+        // holding `device.native.order`.
+        let (f1_done_tx, f1_done_rx) = mpsc::channel();
+        let f1_stack = Arc::clone(&stack);
+        let f1_thread = std::thread::spawn(move || {
+            let flight1 = StackGrowth::begin_host_gated_flight(&f1_stack);
+            drop(flight1);
+            let _ = f1_done_tx.send(());
+        });
+        f1_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("begin_host_gated_flight blocked on changing_memory_waiting while active_host_gated > 0");
+        f1_thread.join().unwrap();
+
+        // A caller yielding OUTSIDE `device.native.order` via
+        // `wait_for_changing_memory()` waits until `flight0` finishes and
+        // `changing_memory()` runs.
+        let (yield_done_tx, yield_done_rx) = mpsc::channel();
+        let yield_stack = Arc::clone(&stack);
+        let yield_thread = std::thread::spawn(move || {
+            yield_stack.wait_for_changing_memory();
+            let _ = yield_done_tx.send(());
+        });
+        assert!(
+            yield_done_rx.recv_timeout(Duration::from_millis(20)).is_err(),
+            "wait_for_changing_memory must wait while changing_memory is pending"
+        );
+
+        drop(flight0);
+        mem_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("changing_memory did not complete once flight0 dropped");
+        yield_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wait_for_changing_memory did not wake after changing_memory completed");
+
+        mem_thread.join().unwrap();
+        yield_thread.join().unwrap();
+        assert!(!stack.has_changing_memory_pending());
         assert_eq!(
             stack.memory_gate.active_host_gated.load(AtomicOrdering::Acquire),
             0

@@ -44,6 +44,9 @@ pub(crate) trait Sys {
     /// `sysinfo(2)`: `totalram` and `freeram` in bytes, the second source
     /// of `MemTotal` and `MemFree`.
     fn sysinfo(&self) -> (u64, u64);
+    /// Classify a parsed Linux PSI reading for `path` against this host's
+    /// prior sample history.
+    fn observe_psi(&self, path: &Path, reading: memory::PsiReading) -> super::PressureLevel;
 }
 
 /// The running kernel's readings.
@@ -102,18 +105,7 @@ impl Sys for LiveSys {
     }
 
     fn affinity(&self) -> Option<BTreeSet<usize>> {
-        // SAFETY: a zeroed set the kernel fills for the calling thread.
-        unsafe {
-            let mut set: libc::cpu_set_t = std::mem::zeroed();
-            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
-                return last_error("sched_getaffinity");
-            }
-            Some(
-                (0..libc::CPU_SETSIZE as usize)
-                    .filter(|cpu| libc::CPU_ISSET(*cpu, &set))
-                    .collect(),
-            )
-        }
+        read("sched_getaffinity", seismic_threads::affinity::allowed_cpus())
     }
 
     fn parallelism(&self) -> NonZeroUsize {
@@ -135,6 +127,10 @@ impl Sys for LiveSys {
         assert_eq!(status, 0, "invariant violated: sysinfo: {}", std::io::Error::last_os_error());
         let unit = u64::from(info.mem_unit);
         (u64::from(info.totalram) * unit, u64::from(info.freeram) * unit)
+    }
+
+    fn observe_psi(&self, path: &Path, reading: memory::PsiReading) -> super::PressureLevel {
+        memory::observe_live_psi(path, reading)
     }
 }
 
@@ -449,6 +445,10 @@ pub(crate) struct Tree {
     pub(crate) address_space_limit: Option<u64>,
     /// `sysinfo`'s total and free bytes.
     pub(crate) sysinfo: (u64, u64),
+    /// Monotonic clock reading for deterministic PSI rate tracking in tests.
+    pub(crate) now: std::time::Instant,
+    /// Per-fixture PSI delta tracker, isolated from other tests and `LiveSys`.
+    psi: std::sync::Mutex<memory::PsiTracker>,
 }
 
 #[cfg(test)]
@@ -463,7 +463,14 @@ impl Tree {
             parallelism: NonZeroUsize::new(4).unwrap(),
             address_space_limit: None,
             sysinfo: (16 << 30, 8 << 30),
+            now: std::time::Instant::now(),
+            psi: std::sync::Mutex::new(memory::PsiTracker::default()),
         }
+    }
+
+    /// Advance the fixture's monotonic clock by `duration`.
+    pub(crate) fn advance(&mut self, duration: std::time::Duration) {
+        self.now += duration;
     }
 
     /// Write `text` at the absolute `path` in the tree.
@@ -517,6 +524,12 @@ impl Sys for Tree {
     fn sysinfo(&self) -> (u64, u64) {
         self.sysinfo
     }
+    fn observe_psi(&self, path: &Path, reading: memory::PsiReading) -> super::PressureLevel {
+        self.psi
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .observe(path, self.now, reading)
+    }
 }
 
 mod limits;
@@ -525,9 +538,13 @@ mod topology;
 #[cfg(test)]
 mod tests;
 
-/// No cross-sample history is latched on Linux.
-pub(crate) fn reset_sample_history() {}
+pub(crate) fn commit_headroom(_sys: &impl Sys) -> Option<u64> {
+    None
+}
 
 pub(crate) use limits::diagnostics;
-pub(crate) use memory::sample;
-pub(crate) use topology::{device_node, firmware, pin, place_process, pressure_files, processors};
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use memory::{reset_sample_history, sample, sample_with_limits};
+pub(crate) use topology::{
+    device_drm_memory, device_node, firmware, pin, place_process, pressure_files, processors,
+};

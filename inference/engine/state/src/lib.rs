@@ -8,6 +8,7 @@ mod bank;
 mod codec;
 mod domain;
 mod layout;
+mod mesh;
 
 pub use advance::{
     CodecConversionStep, OwnedAdvanceBindings, OwnedAdvanceResolution, OwnedChainAdvance,
@@ -17,7 +18,12 @@ pub use advance::{
 pub use bank::{BankComponent, recurrent_bank_bytes};
 pub use domain::{
     HistoryDomainId, HistoryDomainKind, HistoryDomainLayout, HistoryDomainPlan, HistoryReads,
-    HistorySource, produced_domain, slab_regions, state_bytes,
+    HistorySource, chained_window_state_bytes, produced_domain, slab_regions, state_bytes,
+};
+pub use mesh::{
+    BLOCKED_NGRAM_TOKEN, MeshAdvanceResolution, MeshChainAdvance, MeshCheckpoint, MeshOwnedAdvance,
+    MeshOwnedTailRelocation, MeshPlacement, MeshScratchBank, MeshSequenceState, MeshStateStore,
+    MeshTransaction, RankPlacement,
 };
 
 pub use codec::{
@@ -229,7 +235,7 @@ struct Run {
 impl Arena {
     /// An arena whose first `rows` (whole pages) are backed.
     fn new(rows: usize, slab_rows: usize, page_rows: usize) -> Self {
-        assert!(page_rows > 0 && slab_rows % page_rows == 0 && rows % page_rows == 0);
+        assert!(page_rows > 0 && slab_rows.is_multiple_of(page_rows) && rows.is_multiple_of(page_rows));
         let mut free = Vec::new();
         append_ranges(&mut free, [(0, rows)], slab_rows);
         Self {
@@ -901,6 +907,7 @@ impl Claims {
 }
 
 /// The first `keep` rows of `ranges` and the remainder.
+#[allow(clippy::type_complexity)]
 fn split_ranges(
     ranges: &[(usize, usize)],
     keep: usize,
@@ -1458,6 +1465,9 @@ pub struct StateStore {
     /// non-empty); may be distinct from `pool` so large recurrent banks do not
     /// inflate history granules.
     recurrent_pool: Option<Pool>,
+    /// Whether `recurrent_pool` is a distinct granule pool opened separately
+    /// from `pool` (corresponding to `PoolClass::RecurrentState`).
+    separate_recurrent_pool: bool,
     context_capacity: usize,
     domains: Vec<HistoryDomain>,
     /// Layers of Shared domains and the stored layers they read.
@@ -1614,6 +1624,14 @@ pub enum GrowthChoice {
     Preferred,
 }
 
+/// Snapshot of one rank's pre-provision history slab states and recurrent
+/// bank backing, used by [`MeshStateStore::provision`] to unwind ranks `0..p`
+/// atomically if rank `p` fails.
+struct ProvisionSnapshot {
+    history_slabs: Vec<BTreeMap<usize, SlabState>>,
+    recurrent: Option<(BTreeSet<usize>, usize)>,
+}
+
 impl StateStore {
     /// A store of the given history domains and recurrent bank components.
     /// Every domain's reserved rows cover its row limit: the context for
@@ -1644,6 +1662,7 @@ impl StateStore {
         let reads = HistoryReads::new(&stored, &shared);
         let recurrent_bank_bytes = recurrent_bank_bytes(&component_specs)?;
         let regions = bank_regions(&component_specs);
+        let separate_recurrent_pool = !component_specs.is_empty() && recurrent_pool_opt.is_some();
         let recurrent_pool = (!component_specs.is_empty())
             .then(|| recurrent_pool_opt.unwrap_or_else(|| pool.clone()));
         let bank_slab_banks = match &recurrent_pool {
@@ -1718,6 +1737,7 @@ impl StateStore {
             device: charges.device(),
             pool,
             recurrent_pool,
+            separate_recurrent_pool,
             context_capacity,
             domains,
             shared,
@@ -1737,6 +1757,62 @@ impl StateStore {
     }
     pub fn has_recurrent_components(&self) -> bool {
         !self.component_specs.is_empty()
+    }
+
+    /// Whether checkpoints taken from this store can be forked at arbitrary
+    /// interior positions (`0 < position < checkpoint.position()`) without
+    /// dedicated interior checkpoints: true only for pure causal KV stores
+    /// with no recurrent components and no sliding-window or strided-block
+    /// domains (matching [`StateCheckpoint::can_fork_interior_at`]).
+    pub fn supports_unbounded_interior_fork(&self) -> bool {
+        !self.has_recurrent_components()
+            && self.domains.iter().all(|domain| {
+                matches!(
+                    domain.kind,
+                    HistoryDomainKind::Token
+                        | HistoryDomainKind::Shared { .. }
+                        | HistoryDomainKind::Block { rate: 1 }
+                )
+            })
+    }
+
+    /// True iff this store holds zero live sequence/checkpoint/bank claims, zero
+    /// reserved or extra slabs, and its exact startup empty allocation.
+    pub(crate) fn is_pristine(&self) -> bool {
+        if self.banks.claimed().len() != 1 {
+            return false;
+        }
+        let history_pristine = self.domains.iter().all(|domain| {
+            let arena = domain.arena.borrow();
+            arena.referenced == 0
+                && arena.entries.is_empty()
+                && arena.next_entry == 0
+                && arena.reserved_slabs().next().is_none()
+                && arena.slabs.len() == 1
+                && arena.is_admitted(0)
+        });
+        if !history_pristine {
+            return false;
+        }
+        if let Some(recurrent) = &self.backing.borrow().recurrent {
+            let Ok(reserved) = self.bank_capacity.storage_total() else {
+                return false;
+            };
+            let Ok(startup) = self.bank_capacity.startup_banks() else {
+                return false;
+            };
+            let expected_committed = if self.bank_slab_banks == 1 {
+                let writable = startup.saturating_sub(1);
+                (1 + writable).min(reserved)
+            } else {
+                let slabs = startup.div_ceil(self.bank_slab_banks);
+                (slabs * self.bank_slab_banks).min(reserved)
+            };
+            if recurrent.banks() != expected_committed {
+                return false;
+            }
+        }
+        true
     }
     /// One arena per recurrent component, `[banks, ..component shape]`. A
     /// bank index selects the same row of every arena. Kernels read a
@@ -1778,6 +1854,12 @@ impl StateStore {
         self.recurrent_pool.as_ref()
     }
 
+    /// Whether recurrent bank slabs live in a separate granule pool distinct
+    /// from [`Self::pool`].
+    pub fn has_separate_recurrent_pool(&self) -> bool {
+        self.separate_recurrent_pool
+    }
+
     fn bank_start_slab(&self) -> usize {
         usize::from(self.bank_slab_banks == 1)
     }
@@ -1798,11 +1880,31 @@ impl StateStore {
     /// committed backing less its address tables, which their own claim
     /// commits.
     pub fn backed_slab_bytes(&self) -> u64 {
+        let (history, recurrent) = self.backed_slab_bytes_by_pool();
+        history + recurrent
+    }
+
+    /// Bytes of backed slabs partitioned by backing granule pool:
+    /// `(history_pool_bytes, separate_recurrent_pool_bytes)`. When recurrent
+    /// banks share the history pool (`!self.has_separate_recurrent_pool()`),
+    /// their slabs are counted in the first element and the second is `0`.
+    pub fn backed_slab_bytes_by_pool(&self) -> (u64, u64) {
         let backing = self.backing.borrow();
-        backing
-            .all_slabs()
-            .map(|slabs| slabs.backed_count() as u64 * slabs.pool().granule())
-            .sum()
+        let history: u64 = backing
+            .history
+            .slabs()
+            .iter()
+            .map(|h| h.slabs.backed_count() as u64 * h.slabs.pool().granule())
+            .sum();
+        let recurrent: u64 = backing
+            .recurrent
+            .as_ref()
+            .map_or(0, |r| r.slabs().backed_count() as u64 * r.slabs().pool().granule());
+        if self.separate_recurrent_pool {
+            (history, recurrent)
+        } else {
+            (history + recurrent, 0)
+        }
     }
 
     /// Bytes of the backed slabs that still hold at least one referenced
@@ -1811,6 +1913,14 @@ impl StateStore {
     /// Used by `StateSlabs::settle` so `backed`, `referenced`, and `written`
     /// share the same slab-granule units.
     pub fn referenced_slab_bytes(&self) -> u64 {
+        let (history, recurrent) = self.referenced_slab_bytes_by_pool();
+        history + recurrent
+    }
+
+    /// Bytes of referenced slabs partitioned by backing granule pool:
+    /// `(history_pool_bytes, separate_recurrent_pool_bytes)`, matching
+    /// [`Self::backed_slab_bytes_by_pool`].
+    pub fn referenced_slab_bytes_by_pool(&self) -> (u64, u64) {
         let backing = self.backing.borrow();
         let history_slabs: u64 = self
             .domains
@@ -1821,6 +1931,7 @@ impl StateStore {
                 history.slabs.backed().into_iter().filter(|&slab| !arena.empty_slab(slab)).count() as u64
             })
             .sum();
+        let history_bytes = history_slabs * self.pool.granule();
         let recurrent_bytes: u64 = backing.recurrent.as_ref().map_or(0, |recurrent| {
             let occupied = self.banks.claimed();
             let reserved = self.bank_capacity.storage_total().unwrap_or(usize::MAX);
@@ -1836,7 +1947,11 @@ impl StateStore {
                 .count() as u64;
             slabs * recurrent.slabs().pool().granule()
         });
-        history_slabs * self.pool.granule() + recurrent_bytes
+        if self.separate_recurrent_pool {
+            (history_bytes, recurrent_bytes)
+        } else {
+            (history_bytes + recurrent_bytes, 0)
+        }
     }
 
     /// The state its holders reference: every row some history claims and
@@ -2027,15 +2142,19 @@ impl StateStore {
                 .unwrap_or(usize::MAX);
             needed.div_ceil(per_block) as u64
         };
-        match self.recurrent_pool() {
-            Some(recurrent) => Ok((
+        if self.separate_recurrent_pool {
+            let recurrent = self
+                .recurrent_pool()
+                .expect("separate_recurrent_pool implies recurrent_pool");
+            Ok((
                 new_blocks(&self.pool, history_slabs),
                 new_blocks(recurrent, bank_slabs),
-            )),
-            None => Ok((
+            ))
+        } else {
+            Ok((
                 new_blocks(&self.pool, history_slabs.saturating_add(bank_slabs)),
                 0,
-            )),
+            ))
         }
     }
 
@@ -2149,7 +2268,116 @@ impl StateStore {
             )?;
             freed += added.len() as u64;
         }
-        self.pool.return_freed(freed * self.pool.granule())?;
+        if freed > 0 {
+            self.pool.return_freed_sync(freed * self.pool.granule())?;
+        }
+        Ok(())
+    }
+
+    /// Snapshot of backed/admitted slabs and recurrent bank backing taken
+    /// before a multi-rank provision so a later rank's failure can unwind
+    /// this rank to its exact pre-provision state.
+    fn provision_snapshot(&self) -> ProvisionSnapshot {
+        let history_slabs = self
+            .domains
+            .iter()
+            .map(|domain| domain.arena.borrow().slabs.clone())
+            .collect();
+        let recurrent = self.backing.borrow().recurrent.as_ref().map(|recurrent| {
+            (
+                recurrent.slabs().backed().into_iter().collect(),
+                recurrent.banks(),
+            )
+        });
+        ProvisionSnapshot {
+            history_slabs,
+            recurrent,
+        }
+    }
+
+    /// Restore this rank's history slabs, slab admissions, and recurrent bank
+    /// slabs to `snapshot` after a multi-rank provision fails on another rank.
+    /// No advance has claimed any newly added rows or banks.
+    fn rollback_provision(&self, snapshot: ProvisionSnapshot) -> Result<(), Error> {
+        let mut freed_history = 0u64;
+        for (index, (domain, before)) in self
+            .domains
+            .iter()
+            .zip(snapshot.history_slabs)
+            .enumerate()
+        {
+            // Withdraw any previously-reserved slab that was admitted during this provision.
+            {
+                let mut arena = domain.arena.borrow_mut();
+                for (&slab, &state) in &before {
+                    if state == SlabState::Reserved && arena.is_admitted(slab) {
+                        arena.withdraw_slab(slab);
+                    }
+                }
+            }
+            let added = domain
+                .arena
+                .borrow()
+                .slabs
+                .keys()
+                .copied()
+                .filter(|slab| !before.contains_key(slab))
+                .collect::<Vec<_>>();
+            if added.is_empty() {
+                continue;
+            }
+            self.backing.borrow_mut().history.mutate_domain(
+                index,
+                |history| -> Result<(), Error> {
+                    for slab in &added {
+                        history.slabs.free_slab(*slab)?;
+                        domain.arena.borrow_mut().unback_empty_slab(*slab);
+                    }
+                    history.rows = domain.backed_extent(&history.slabs);
+                    Ok(())
+                },
+            )?;
+            freed_history += added.len() as u64;
+        }
+        if freed_history > 0 {
+            self.pool
+                .return_freed_sync(freed_history * self.pool.granule())?;
+        }
+
+        if let Some((before_bank_slabs, before_committed_banks)) = snapshot.recurrent {
+            let mut freed_banks = 0u64;
+            let mut backing = self.backing.borrow_mut();
+            if let Some(recurrent) = backing.recurrent.as_mut() {
+                let reserved = self.bank_capacity.storage_total()?;
+                let added = recurrent
+                    .slabs()
+                    .backed()
+                    .into_iter()
+                    .filter(|slab| !before_bank_slabs.contains(slab))
+                    .collect::<Vec<_>>();
+                if !added.is_empty() {
+                    recurrent.mutate_slabs(|slabs, banks| -> Result<(), Error> {
+                        for slab in &added {
+                            slabs.free_slab(*slab)?;
+                            let start = slab * self.bank_slab_banks;
+                            let end = (start + self.bank_slab_banks).min(reserved);
+                            self.banks.mark_slab_unavailable(start, end);
+                        }
+                        if before_committed_banks < *banks {
+                            self.banks.resize(*banks, before_committed_banks);
+                            *banks = before_committed_banks;
+                        }
+                        Ok(())
+                    })?;
+                    freed_banks = added.len() as u64;
+                }
+            }
+            drop(backing);
+            if freed_banks > 0 {
+                let rpool = self.recurrent_pool.as_ref().unwrap_or(&self.pool);
+                rpool.return_freed_sync(freed_banks * rpool.granule())?;
+            }
+        }
         Ok(())
     }
 
@@ -2324,62 +2552,82 @@ impl StateStore {
         Ok((history_victims, recurrent_victims))
     }
 
-    fn has_shrinkable(&self, next: &NextSteps) -> Result<bool, Error> {
+    pub fn has_shrinkable(&self, next: &NextSteps) -> Result<bool, Error> {
         let backing = self.backing.borrow();
         let (history_victims, recurrent_victims) = self.shrink_victims(&backing, next)?;
         Ok(history_victims.iter().any(|victims| !victims.is_empty()) || !recurrent_victims.is_empty())
     }
 
-    fn shrink_by_pool(&self, next: &NextSteps) -> Result<ShrinkRelease, Error> {
+    pub fn shrink_by_pool(&self, next: &NextSteps) -> Result<ShrinkRelease, Error> {
+        self.shrink_pools(next, true, true)
+    }
+
+    /// Release only history slabs beyond `next`'s row demands, leaving
+    /// recurrent bank slabs untouched.
+    pub fn shrink_history_by_pool(&self, next: &NextSteps) -> Result<u64, Error> {
+        Ok(self.shrink_pools(next, true, false)?.history)
+    }
+
+    /// Release only recurrent bank slabs beyond `next`'s bank demand, leaving
+    /// history slabs untouched.
+    pub fn shrink_recurrent_by_pool(&self, next: &NextSteps) -> Result<u64, Error> {
+        Ok(self.shrink_pools(next, false, true)?.recurrent)
+    }
+
+    fn shrink_pools(&self, next: &NextSteps, shrink_history: bool, shrink_recurrent: bool) -> Result<ShrinkRelease, Error> {
         let mut history_released = 0u64;
         let mut recurrent_released = 0u64;
         let mut backing = self.backing.borrow_mut();
         let (history_victims, recurrent_victims) = self.shrink_victims(&backing, next)?;
-        for (index, victims) in history_victims.into_iter().enumerate() {
-            if victims.is_empty() {
-                continue;
+        if shrink_history {
+            for (index, victims) in history_victims.into_iter().enumerate() {
+                if victims.is_empty() {
+                    continue;
+                }
+                let domain = &self.domains[index];
+                backing
+                    .history
+                    .mutate_domain(index, |history| -> Result<(), Error> {
+                        for slab in victims {
+                            assert!(history.slabs.free_slab(slab)?, "a backed history slab frees");
+                            domain.arena.borrow_mut().unback_empty_slab(slab);
+                            history_released += 1;
+                        }
+                        history.rows = domain.backed_extent(&history.slabs);
+                        Ok(())
+                    })?;
             }
-            let domain = &self.domains[index];
-            backing
-                .history
-                .mutate_domain(index, |history| -> Result<(), Error> {
-                    for slab in victims {
-                        assert!(history.slabs.free_slab(slab)?, "a backed history slab frees");
-                        domain.arena.borrow_mut().unback_empty_slab(slab);
-                        history_released += 1;
-                    }
-                    history.rows = domain.backed_extent(&history.slabs);
-                    Ok(())
-                })?;
         }
         let mut recurrent_granule = 0u64;
-        if let Some(recurrent) = backing.recurrent.as_mut() {
-            recurrent_granule = recurrent.slabs().pool().granule();
-            let reserved = self.bank_capacity.storage_total()?;
-            let span = |slab: usize| {
-                let start = slab * self.bank_slab_banks;
-                start..(start + self.bank_slab_banks).min(reserved)
-            };
-            if !recurrent_victims.is_empty() {
-                recurrent.mutate_slabs(|slabs, banks| -> Result<(), Error> {
-                    for slab in recurrent_victims {
-                        assert!(slabs.free_slab(slab)?, "a backed bank slab frees");
-                        recurrent_released += 1;
-                        let range = span(slab);
-                        self.banks.mark_slab_unavailable(range.start, range.end);
-                    }
-                    let extent = slabs
-                        .backed()
-                        .into_iter()
-                        .map(|slab| span(slab).end)
-                        .max()
-                        .unwrap_or(1);
-                    if extent < *banks {
-                        self.banks.resize(*banks, extent);
-                        *banks = extent;
-                    }
-                    Ok(())
-                })?;
+        if shrink_recurrent {
+            if let Some(recurrent) = backing.recurrent.as_mut() {
+                recurrent_granule = recurrent.slabs().pool().granule();
+                let reserved = self.bank_capacity.storage_total()?;
+                let span = |slab: usize| {
+                    let start = slab * self.bank_slab_banks;
+                    start..(start + self.bank_slab_banks).min(reserved)
+                };
+                if !recurrent_victims.is_empty() {
+                    recurrent.mutate_slabs(|slabs, banks| -> Result<(), Error> {
+                        for slab in recurrent_victims {
+                            assert!(slabs.free_slab(slab)?, "a backed bank slab frees");
+                            recurrent_released += 1;
+                            let range = span(slab);
+                            self.banks.mark_slab_unavailable(range.start, range.end);
+                        }
+                        let extent = slabs
+                            .backed()
+                            .into_iter()
+                            .map(|slab| span(slab).end)
+                            .max()
+                            .unwrap_or(1);
+                        if extent < *banks {
+                            self.banks.resize(*banks, extent);
+                            *banks = extent;
+                        }
+                        Ok(())
+                    })?;
+                }
             }
         }
         Ok(ShrinkRelease {
@@ -2423,8 +2671,10 @@ impl StateStore {
                             for index in &added {
                                 slab.free_slab(*index)?;
                             }
-                            self.pool
-                                .return_freed(added.len() as u64 * self.pool.granule())?;
+                            if !added.is_empty() {
+                                self.pool
+                                    .return_freed_sync(added.len() as u64 * self.pool.granule())?;
+                            }
                             return Err(error.into());
                         }
                     }
@@ -2462,8 +2712,10 @@ impl StateStore {
                         for index in &added {
                             slab.free_slab(*index)?;
                         }
-                        rpool
-                            .return_freed(added.len() as u64 * rpool.granule())?;
+                        if !added.is_empty() {
+                            rpool
+                                .return_freed_sync(added.len() as u64 * rpool.granule())?;
+                        }
                         return Err(error.into());
                     }
                 }
@@ -2714,6 +2966,9 @@ pub struct SequenceState {
 impl SequenceState {
     pub fn position(&self) -> usize {
         self.snapshot.position()
+    }
+    pub fn supports_unbounded_interior_fork(&self) -> bool {
+        self.snapshot.store.supports_unbounded_interior_fork()
     }
     pub fn belongs_to(&self, store: &Rc<StateStore>) -> bool {
         self.snapshot.belongs_to(store)
@@ -3042,7 +3297,7 @@ impl StateCheckpoint {
                 HistoryDomainKind::Window { rows } => {
                     history.start <= position.saturating_sub(rows)
                 }
-                HistoryDomainKind::Block { rate } => history.start == 0 && position % rate == 0,
+                HistoryDomainKind::Block { rate } => history.start == 0 && position.is_multiple_of(rate),
             })
     }
 
@@ -3548,8 +3803,8 @@ mod tests {
         store.add_admitted_history_slabs(1).unwrap();
         store.add_bank_slabs(1).unwrap();
         let rows = store.history_slab_rows(TOKEN);
-        let _low = claim_rows(&store.arena(), 0, 1);
-        let high = claim_rows(&store.arena(), rows, 1);
+        let _low = claim_rows(store.arena(), 0, 1);
+        let high = claim_rows(store.arena(), rows, 1);
         let mut claims = (0..4)
             .map(|_| Some(store.banks.acquire().unwrap()))
             .collect::<Vec<_>>();
@@ -3595,11 +3850,11 @@ mod tests {
         .unwrap();
         store.add_admitted_history_slabs(2).unwrap();
         let granule = device.pool.granule();
-        let occupied = claim_rows(&store.arena(), 0, 1);
+        let occupied = claim_rows(store.arena(), 0, 1);
         let before = device.tally.held();
         assert_eq!(store.shrink(&NextSteps::default()).unwrap(), 2 * granule);
         assert_eq!(store.history_slabs().backed(), vec![0]);
-        assert_eq!(device.pool.return_freed(2 * granule).unwrap(), 2 * device.pool.block_bytes());
+        assert_eq!(device.pool.return_freed_sync(2 * granule).unwrap(), 2 * device.pool.block_bytes());
         assert!(device.tally.held() < before);
         drop(occupied);
         let next = NextSteps {
@@ -3657,8 +3912,8 @@ mod tests {
         let rows = store.history_slab_rows(TOKEN);
         assert!(2 * rows < 5000 && 3 * rows > 5000, "slab 2 is partial and final");
         assert_eq!(store.bank_slab_banks(), 4);
-        let _low = claim_rows(&store.arena(), 0, 2);
-        let high = claim_rows(&store.arena(), 2 * rows, 1);
+        let _low = claim_rows(store.arena(), 0, 2);
+        let high = claim_rows(store.arena(), 2 * rows, 1);
         let history_value = vec![29u8; 4096 * 4];
         store
             .history_slabs()
@@ -3681,7 +3936,7 @@ mod tests {
         let freed = store.shrink(&NextSteps::default()).unwrap();
         assert_eq!(freed, device.pool.granule(), "the empty middle history slab");
         assert_eq!(store.history_slabs().backed(), vec![0, 2]);
-        let returned = device.pool.return_freed(freed).unwrap();
+        let returned = device.pool.return_freed_sync(freed).unwrap();
         device.tally.bound(u64::MAX);
         assert_eq!(returned, device.pool.block_bytes());
         assert_eq!(device.tally.held(), charged - returned);
@@ -3722,8 +3977,8 @@ mod tests {
         store.add_admitted_history_slabs(3).unwrap();
         let rows = store.history_slab_rows(TOKEN);
         assert!(4 * rows <= 8192);
-        let _low = claim_rows(&store.arena(), 0, rows);
-        let sparse = claim_rows(&store.arena(), 2 * rows + 1, 1);
+        let _low = claim_rows(store.arena(), 0, rows);
+        let sparse = claim_rows(store.arena(), 2 * rows + 1, 1);
         let value = vec![43u8; 4096 * 4];
         store
             .history_slabs()
@@ -3737,7 +3992,7 @@ mod tests {
         let freed = store.shrink(&NextSteps::default()).unwrap();
         assert_eq!(freed, 2 * device.pool.granule());
         assert_eq!(store.history_slabs().backed(), vec![0, 2]);
-        let returned = device.pool.return_freed(freed).unwrap();
+        let returned = device.pool.return_freed_sync(freed).unwrap();
         device.tally.bound(u64::MAX);
         assert_eq!(returned, device.pool.block_bytes());
         assert_eq!(device.tally.held(), charged - returned);
@@ -3804,16 +4059,16 @@ mod tests {
         let charged = device.tally.held();
         // The slab is released, its granule freed once the view drops.
         assert_eq!(store.shrink(&NextSteps::default()).unwrap(), device.pool.granule());
-        assert_eq!(device.pool.return_freed(device.pool.granule()).unwrap(), 0);
+        assert_eq!(device.pool.return_freed_sync(device.pool.granule()).unwrap(), 0);
         assert_eq!(committed_extent(&store).0, 0);
         assert!(store.history_slabs().backed().is_empty());
         assert_eq!(device.tally.held(), charged);
         // The pool holds the viewed slab's block beside its absent granule.
         assert_eq!(device.pool.held_bytes(), 2 * block);
         drop(binding);
-        assert_eq!(device.pool.return_freed(0).unwrap(), 0);
+        assert_eq!(device.pool.return_freed_sync(0).unwrap(), 0);
         drop(pinned);
-        assert_eq!(device.pool.return_freed(0).unwrap(), block, "the granule owed behind the view returns once it drops");
+        assert_eq!(device.pool.return_freed_sync(0).unwrap(), block, "the granule owed behind the view returns once it drops");
         assert_eq!(device.tally.held(), charged - block);
         device.assert_holds(&store);
     }
@@ -5260,7 +5515,7 @@ mod tests {
         device.tally.bound(u64::MAX);
         store.provision(&demand, 8).unwrap();
         let (rows, banks) = committed_extent(&store);
-        assert!(rows >= 11000 && rows <= 16384, "committed {rows} rows");
+        assert!((11000..=16384).contains(&rows), "committed {rows} rows");
         assert!(banks >= 9, "committed {banks} banks");
         assert!(charged() > grown);
         let plane = store.history_planes().unwrap()[0].buffer.clone();
@@ -5279,15 +5534,15 @@ mod tests {
         assert!(released > 0);
         // Each released slab's granule was its block's one: every block
         // returns whole.
-        assert_eq!(device.pool.return_freed(released).unwrap(), released);
+        assert_eq!(device.pool.return_freed_sync(released).unwrap(), released);
         assert_eq!(released, before - charged());
         assert!(committed_extent(&store).0 < rows);
         assert!(committed_extent(&store).0 >= 1000);
-        assert_eq!(device.pool.return_freed(0).unwrap(), 0);
+        assert_eq!(device.pool.return_freed_sync(0).unwrap(), 0);
         drop(state);
         // With no sequence left, no slab is kept.
         let released = store.shrink(&NextSteps::default()).unwrap();
-        assert_eq!(device.pool.return_freed(released).unwrap(), released);
+        assert_eq!(device.pool.return_freed_sync(released).unwrap(), released);
         assert_eq!(committed_extent(&store).0, 0);
         assert_eq!(store.shrink(&NextSteps::default()).unwrap(), 0, "an idle store holds nothing more to release");
         assert!(charged() < base);
@@ -5672,7 +5927,7 @@ mod tests {
         device.tally.bound(before.1);
         let released = bindings.shrink(&NextSteps::default()).unwrap();
         assert!(released > 0);
-        assert_eq!(device.pool.return_freed(released).unwrap(), released);
+        assert_eq!(device.pool.return_freed_sync(released).unwrap(), released);
         device.tally.bound(u64::MAX);
         assert!(committed_extent(&store).0 <= before.0);
         assert_eq!(device.tally.held(), before.1 - released);
@@ -5727,8 +5982,8 @@ mod tests {
             .unwrap();
             let slab_rows = store.history_slab_rows(TOKEN);
             store.add_admitted_history_slabs(2).unwrap();
-            let _low = claim_rows(&store.arena(), 0, 1);
-            let high = claim_rows(&store.arena(), 2 * slab_rows + 1, 1);
+            let _low = claim_rows(store.arena(), 0, 1);
+            let high = claim_rows(store.arena(), 2 * slab_rows + 1, 1);
             let value = (19f32).to_le_bytes().repeat(4096);
             store
                 .history_slabs()
@@ -5909,7 +6164,7 @@ mod tests {
         device.tally.bound(charged);
         let freed = store.shrink(&NextSteps::default()).unwrap();
         assert_eq!(freed, device.pool.granule());
-        assert_eq!(device.pool.return_freed(freed).unwrap(), device.pool.block_bytes());
+        assert_eq!(device.pool.return_freed_sync(freed).unwrap(), device.pool.block_bytes());
         device.tally.bound(u64::MAX);
         assert_eq!(high.index(), 8);
         assert_eq!(store.available_banks(), 3);
@@ -5981,7 +6236,7 @@ mod tests {
         device.tally.bound(charged);
         let freed = store.shrink(&NextSteps::default()).unwrap();
         assert_eq!(freed, device.pool.granule(), "the interior slab");
-        assert_eq!(device.pool.return_freed(freed).unwrap(), device.pool.block_bytes());
+        assert_eq!(device.pool.return_freed_sync(freed).unwrap(), device.pool.block_bytes());
         device.tally.bound(u64::MAX);
         assert_eq!(high.index(), 8);
         assert_eq!(committed_extent(&store).1, extent);
@@ -6039,7 +6294,7 @@ mod tests {
         device.tally.bound(charged);
         let freed = store.shrink(&NextSteps::default()).unwrap();
         assert_eq!(freed, 2 * device.pool.granule());
-        let returned = device.pool.return_freed(freed).unwrap();
+        let returned = device.pool.return_freed_sync(freed).unwrap();
         device.tally.bound(u64::MAX);
         assert_eq!(returned, device.pool.block_bytes());
         assert_eq!(device.tally.held(), charged - returned);

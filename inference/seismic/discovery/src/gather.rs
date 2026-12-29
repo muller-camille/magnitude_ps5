@@ -59,6 +59,7 @@ pub(crate) struct Natives {
 /// are read from `store` and run only where it lacks them, and a discrete
 /// CUDA device's usable memory, which needs its context (once per process).
 pub(crate) fn gather(paths: &[PathBuf], store: &dyn ArtifactStore) -> Result<Gathered, DiscoveryError> {
+    tracing::debug!(served_paths = paths.len(), "starting host discovery");
     let HostReports {
         host,
         cpu_model,
@@ -69,22 +70,31 @@ pub(crate) fn gather(paths: &[PathBuf], store: &dyn ArtifactStore) -> Result<Gat
     } = host_reports(&host::LiveSys);
     let page = seismic_memory::host_page().map_err(|error| DiscoveryError::HostPage(error.to_string()))?;
     let mut diagnostics = host::diagnostics(&host::LiveSys);
+    tracing::debug!(
+        os_build = %os_build,
+        cpu_model = %cpu_model,
+        host_ram_bytes = host.value,
+        page_bytes = page,
+        "finished host discovery"
+    );
 
     #[cfg(target_os = "macos")]
     let (metal, natives) = {
-        let (metal, handles) = seismic_metal::topology::describe(&mut diagnostics, store)
-            .into_iter()
-            .unzip();
+        tracing::debug!("starting Metal device discovery");
+        let (metal, handles): (Vec<_>, Vec<_>) =
+            seismic_metal::topology::describe(&mut diagnostics, store)
+                .into_iter()
+                .unzip();
+        tracing::debug!(device_count = metal.len(), "finished Metal device discovery");
         (metal, Natives { metal: handles })
     };
-    #[cfg(not(target_os = "macos"))]
-    let _ = store;
     #[cfg(not(target_os = "macos"))]
     let mut natives = Natives::default();
     #[cfg(not(target_os = "macos"))]
     let metal = Vec::new();
 
-    let cuda = seismic_cuda::topology::describe(&mut diagnostics)
+    tracing::debug!("starting CUDA device discovery");
+    let cuda: Vec<_> = seismic_cuda::topology::describe(&mut diagnostics)
         .into_iter()
         .map(|(mut report, pci)| {
             report.host_node = pci.map_or(HostNode::Any, |location| {
@@ -93,23 +103,28 @@ pub(crate) fn gather(paths: &[PathBuf], store: &dyn ArtifactStore) -> Result<Gat
             report
         })
         .collect();
+    tracing::debug!(device_count = cuda.len(), "finished CUDA device discovery");
 
     #[cfg(not(target_os = "macos"))]
     let vulkan = {
+        tracing::debug!("starting Vulkan device discovery");
         let described = seismic_vulkan::topology::describe(&mut diagnostics);
         natives.vulkan = described
             .iter()
             .map(|(report, handle, _)| (report.uuid, handle.clone()))
             .collect();
-        described
+        let reports: Vec<_> = described
             .into_iter()
             .map(|(mut report, _, pci)| {
-                report.host_node = pci.map_or(HostNode::Any, |location| {
-                    host::device_node(&host::LiveSys, location)
-                });
+                if let Some(location) = pci {
+                    report.host_node = host::device_node(&host::LiveSys, location);
+                    report.memory.drm = host::device_drm_memory(&host::LiveSys, location);
+                }
                 report
             })
-            .collect()
+            .collect();
+        tracing::debug!(device_count = reports.len(), "finished Vulkan device discovery");
+        reports
     };
     // Vulkan is not built on macOS (MoltenVK is not supported).
     #[cfg(target_os = "macos")]
@@ -124,20 +139,28 @@ pub(crate) fn gather(paths: &[PathBuf], store: &dyn ArtifactStore) -> Result<Gat
     };
 
     #[cfg(windows)]
-    let adapters = match crate::adapters::adapters() {
-        Ok(adapters) => adapters,
-        Err(message) => {
-            diagnostics.push(seismic_topology::Diagnostic {
-                source: seismic_topology::DiagnosticSource::Adapters,
-                message,
-            });
-            Vec::new()
-        }
+    let adapters = {
+        tracing::debug!("starting Windows DXGI adapter discovery");
+        let adapters = match crate::adapters::adapters() {
+            Ok(adapters) => adapters,
+            Err(message) => {
+                diagnostics.push(seismic_topology::Diagnostic {
+                    source: seismic_topology::DiagnosticSource::Adapters,
+                    message,
+                });
+                Vec::new()
+            }
+        };
+        tracing::debug!(
+            adapter_count = adapters.len(),
+            "finished Windows DXGI adapter discovery"
+        );
+        adapters
     };
     #[cfg(not(windows))]
     let adapters = Vec::new();
 
-    let volumes = paths
+    let volumes: Vec<_> = paths
         .iter()
         .map(|path| {
             let failed = |error: std::io::Error| DiscoveryError::Volume {
@@ -151,25 +174,68 @@ pub(crate) fn gather(paths: &[PathBuf], store: &dyn ArtifactStore) -> Result<Gat
             })
         })
         .collect::<Result<_, DiscoveryError>>()?;
+    tracing::debug!(
+        volume_count = volumes.len(),
+        diagnostic_count = diagnostics.len(),
+        "finished machine discovery"
+    );
 
-    Ok(Gathered {
-        reports: Reports {
-            host,
-            cpu_model,
-            os_build,
-            page,
-            processors,
-            system,
-            cpu,
-            metal,
-            cuda,
-            vulkan,
-            adapters,
-            volumes,
-            diagnostics,
-        },
-        natives,
-    })
+    let mut reports = Reports {
+        host,
+        cpu_model,
+        os_build,
+        page,
+        processors,
+        system,
+        cpu,
+        metal,
+        cuda,
+        vulkan,
+        adapters,
+        volumes,
+        diagnostics,
+    };
+    #[cfg(not(target_os = "macos"))]
+    apply_vulkan_floor_probes(&mut reports, store);
+
+    Ok(Gathered { reports, natives })
+}
+
+/// Disqualify any discovered Vulkan device whose stored floor-gating probe
+/// (`logical_subgroup_ops`, `compute_numerics`) failed or returned unanswerable
+/// at the current probe revision, marking its `floor` as `Err(reason)` so
+/// topology building marks the executor `Availability::Unavailable { reason }`,
+/// hardware reporting surfaces the diagnostic, and automatic device selection
+/// falls back cleanly to a healthy peer GPU or host CPU (#717, #749, #757).
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn apply_vulkan_floor_probes(reports: &mut Reports, store: &dyn ArtifactStore) {
+    let host_identity = reports.host_identity();
+    for report in &mut reports.vulkan {
+        if report.floor.is_err() {
+            continue;
+        }
+        let identity = report.executor_identity(&host_identity);
+        let subgroup_lanes = match report.properties {
+            Some(seismic_lang::device::DeviceProperties::Vulkan(props)) => {
+                Some(props.subgroup_width.get())
+            }
+            _ => None,
+        };
+        if let Some(reason) = seismic_vulkan::stored_floor_probe_failure(
+            store,
+            &identity,
+            &report.name,
+            &report.driver,
+            subgroup_lanes,
+        ) {
+            tracing::warn!(
+                name = %report.name,
+                reason = %reason,
+                "disqualifying Vulkan device during discovery due to stored floor probe failure"
+            );
+            report.floor = Err(reason);
+        }
+    }
 }
 
 /// What discovery reads of the host itself, from the OS's readings.
@@ -259,5 +325,58 @@ mod tests {
         for tier in seismic_native_cpu::Tier::all() {
             assert_eq!(cpu_availability(Some(*tier)), Availability::Available);
         }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn vulkan_discovery_disqualifies_gpu_with_stored_floor_probe_failure_and_keeps_healthy_peer() {
+        use seismic_lang::device::{ProbeResult, Probes};
+        use seismic_native_target::{ArtifactStore, MemoryStore, PROBES};
+        use seismic_topology::{Availability, ExecutorSelector, Revision};
+
+        let mut reports = seismic_topology::fixtures::ryzen_igpu_and_rtx4070();
+        let store = MemoryStore::default();
+        let host_id = reports.host_identity();
+        let bad_uuid = reports.vulkan[0].uuid;
+        let good_uuid = reports.vulkan[1].uuid;
+
+        let mut failed = seismic_vulkan::Probed::default();
+        failed
+            .record(
+                "compute_numerics",
+                ProbeResult::Unanswerable(
+                    "gemv bfly row 0: got -1.1972498e4, expected -3.6859227e1 (32 mismatches)".into(),
+                ),
+            )
+            .unwrap();
+        let bad_identity = reports.vulkan[0].executor_identity(&host_id);
+        let key = seismic_native_target::probe_artifact_key::<seismic_vulkan::Probed>(
+            &postcard::to_allocvec(&bad_identity).unwrap(),
+            seismic_vulkan::probe::REVISION,
+        );
+        store.put(PROBES, &key, &postcard::to_allocvec(&failed).unwrap());
+
+        super::apply_vulkan_floor_probes(&mut reports, &store);
+        let topology = seismic_topology::build(Revision::next(), &reports);
+
+        let bad_exec = topology
+            .resolve(ExecutorSelector::Vulkan { uuid: bad_uuid })
+            .expect("bad GPU present in topology");
+        match bad_exec.availability() {
+            Availability::Unavailable { reason } => {
+                assert!(reason.contains("compute_numerics"), "{reason}");
+                assert!(reason.contains("gemv bfly row 0"), "{reason}");
+            }
+            Availability::Available => panic!("floor-failed Vulkan GPU must be Unavailable"),
+        }
+
+        let good_exec = topology
+            .resolve(ExecutorSelector::Vulkan { uuid: good_uuid })
+            .expect("healthy peer GPU present in topology");
+        assert_eq!(
+            good_exec.availability(),
+            &Availability::Available,
+            "healthy peer Vulkan GPU must remain Available"
+        );
     }
 }

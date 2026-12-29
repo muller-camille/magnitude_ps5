@@ -3,8 +3,8 @@
 
 use seismic_lang::registry::BackendName;
 use seismic_topology::{
-    CudaMemory, CudaReport, Diagnostic, DiagnosticSource, HostNode, HostReads, KindMemory,
-    KindReport, PciLocation, Reach,
+    CudaMemory, CudaPeerReport, CudaReport, Diagnostic, DiagnosticSource, HostNode, HostReads,
+    KindMemory, KindReport, PciLocation, Reach,
 };
 
 /// Device memory (`cuMemAlloc`).
@@ -32,31 +32,72 @@ pub fn describe(diagnostics: &mut Vec<Diagnostic>) -> Vec<(CudaReport, Option<Pc
         source: DiagnosticSource::Backend(BackendName::Cuda),
         message,
     };
+    tracing::debug!("querying CUDA device count");
     let count = match crate::device_count() {
         Ok(0) => {
+            tracing::debug!("no CUDA devices reported");
             diagnostics.push(Diagnostic::no_device(BackendName::Cuda));
             return Vec::new();
         }
-        Ok(count) => count,
+        Ok(count) => {
+            tracing::debug!(count, "enumerating CUDA devices");
+            count
+        }
         Err(error) => {
+            tracing::debug!(%error, "CUDA device count query failed");
             diagnostics.push(diagnostic(error.to_string()));
             return Vec::new();
         }
     };
     let mut described = Vec::new();
     for ordinal in 0..count {
+        tracing::debug!(ordinal, "describing CUDA device");
         match crate::describe(ordinal) {
-            Ok(descriptor) => described.push(descriptor),
+            Ok(descriptor) => {
+                tracing::debug!(
+                    ordinal,
+                    name = %descriptor.name,
+                    compute_capability = %descriptor.compute_capability,
+                    driver_api = %descriptor.driver_api,
+                    integrated = descriptor.integrated,
+                    numa_node = descriptor.numa_node,
+                    "described CUDA device"
+                );
+                described.push(descriptor);
+            }
             Err(error) => {
-                diagnostics.push(diagnostic(format!("device ordinal {ordinal}: {error}")))
+                tracing::debug!(ordinal, %error, "failed to describe CUDA device");
+                diagnostics.push(diagnostic(format!("device ordinal {ordinal}: {error}")));
             }
         }
     }
+    let driver = crate::driver::Driver::load().ok();
     let mut reports = Vec::new();
     for descriptor in &described {
         let (ordinal, uuid) = (descriptor.ordinal, descriptor.uuid);
         let [domain, bus, device] = descriptor.pci;
         let admission = descriptor.admission().map_err(|error| error.to_string());
+        match &admission {
+            Ok(()) => {
+                tracing::debug!(
+                    ordinal,
+                    name = %descriptor.name,
+                    compute_capability = %descriptor.compute_capability,
+                    driver_api = %descriptor.driver_api,
+                    "CUDA device admitted"
+                );
+            }
+            Err(reason) => {
+                tracing::warn!(
+                    ordinal,
+                    name = %descriptor.name,
+                    compute_capability = %descriptor.compute_capability,
+                    driver_api = %descriptor.driver_api,
+                    reason = %reason,
+                    "CUDA device rejected during admission"
+                );
+            }
+        }
         let memory = cuda_memory(
             descriptor.memory_is_host(),
             &admission,
@@ -67,6 +108,10 @@ pub fn describe(diagnostics: &mut Vec<Diagnostic>) -> Vec<(CudaReport, Option<Pc
             },
             |message| diagnostics.push(diagnostic(format!("device ordinal {ordinal}: {message}"))),
         );
+        let peers = driver
+            .as_deref()
+            .map(|driver| probe_peers(driver, descriptor, &described, |message| diagnostics.push(diagnostic(message))))
+            .unwrap_or_default();
         reports.push((
             CudaReport {
                 uuid,
@@ -86,11 +131,78 @@ pub fn describe(diagnostics: &mut Vec<Diagnostic>) -> Vec<(CudaReport, Option<Pc
                 properties: Some(seismic_lang::device::DeviceProperties::Cuda(
                     descriptor.properties,
                 )),
+                peers,
             },
             Some(PciLocation { domain, bus, device }),
         ));
     }
+    tracing::debug!(device_count = reports.len(), "described CUDA topology");
     reports
+}
+
+/// Probe pairwise P2P capabilities from `source` to every other discovered
+/// CUDA device using `cuDeviceCanAccessPeer` and `cuDeviceGetP2PAttribute`.
+fn probe_peers(
+    driver: &crate::driver::Driver,
+    source: &crate::DeviceDescriptor,
+    all: &[crate::DeviceDescriptor],
+    mut on_warning: impl FnMut(String),
+) -> Vec<CudaPeerReport> {
+    // CUdevice_P2PAttribute values from cuda.h.
+    const P2P_PERFORMANCE_RANK: std::ffi::c_int = 1;
+    const P2P_NATIVE_ATOMIC_SUPPORTED: std::ffi::c_int = 3;
+    const P2P_CUDA_ARRAY_ACCESS_SUPPORTED: std::ffi::c_int = 4;
+
+    let Ok(src_ord) = std::ffi::c_int::try_from(source.ordinal) else {
+        return Vec::new();
+    };
+    let mut peers = Vec::with_capacity(all.len().saturating_sub(1));
+    for target in all {
+        if target.ordinal == source.ordinal {
+            continue;
+        }
+        let Ok(dst_ord) = std::ffi::c_int::try_from(target.ordinal) else {
+            continue;
+        };
+        let can_access_peer = match driver.can_access_peer(src_ord, dst_ord) {
+            Ok(can) => can,
+            Err(error) => {
+                on_warning(format!(
+                    "peer query {}->{}: {error}",
+                    source.ordinal, target.ordinal
+                ));
+                false
+            }
+        };
+        let (native_atomic_supported, performance_rank, cuda_array_access_supported) =
+            if can_access_peer {
+                let atomic = driver
+                    .p2p_attribute(P2P_NATIVE_ATOMIC_SUPPORTED, src_ord, dst_ord)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| v != 0);
+                let rank = driver
+                    .p2p_attribute(P2P_PERFORMANCE_RANK, src_ord, dst_ord)
+                    .ok()
+                    .flatten();
+                let array = driver
+                    .p2p_attribute(P2P_CUDA_ARRAY_ACCESS_SUPPORTED, src_ord, dst_ord)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| v != 0);
+                (atomic, rank, array)
+            } else {
+                (false, None, false)
+            };
+        peers.push(CudaPeerReport {
+            peer_uuid: target.uuid,
+            can_access_peer,
+            native_atomic_supported,
+            performance_rank,
+            cuda_array_access_supported,
+        });
+    }
+    peers
 }
 
 /// How a CUDA device's memory is reported: host memory directly, or its own

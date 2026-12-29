@@ -339,7 +339,7 @@ fn window_rows_cross_slab_edges_and_reuse_freed_slabs() {
             banks: 0,
         };
         let released = bindings.shrink(&next).unwrap();
-        assert_eq!(device.pool.return_freed(released).unwrap(), released);
+        assert_eq!(device.pool.return_freed_sync(released).unwrap(), released);
     }
     assert!(crossed, "the window spanned a slab edge");
     assert_eq!(store.occupied_rows(WINDOW), WINDOW_ROWS);
@@ -349,7 +349,7 @@ fn window_rows_cross_slab_edges_and_reuse_freed_slabs() {
     // returns it; the next growth adds the lowest unbacked index again.
     let before = device.tally.held();
     let released = bindings.shrink(&NextSteps::default()).unwrap();
-    assert_eq!(device.pool.return_freed(released).unwrap(), released);
+    assert_eq!(device.pool.return_freed_sync(released).unwrap(), released);
     let occupied_slabs = state
         .history_ranges(WINDOW)
         .iter()
@@ -395,7 +395,7 @@ fn freed_window_slab_index_is_reused_by_growth() {
     let charged = device.tally.held();
     let released = store.shrink(&NextSteps::default()).unwrap();
     assert!(released > 0);
-    assert_eq!(device.pool.return_freed(released).unwrap(), released);
+    assert_eq!(device.pool.return_freed_sync(released).unwrap(), released);
     assert_eq!(device.tally.held(), charged - released);
     assert_eq!(arena.borrow().backed_slabs(), BTreeSet::from([1]));
     // Growth backs the lowest unbacked index, the freed slab 0, again.
@@ -532,7 +532,7 @@ fn shrink_covers_every_domain() {
     // the window's two added slabs are freed, and the pool returns them.
     let released = store.shrink(&NextSteps::default()).unwrap();
     assert_eq!(released, 2 * device.pool.granule());
-    assert_eq!(device.pool.return_freed(released).unwrap(), released);
+    assert_eq!(device.pool.return_freed_sync(released).unwrap(), released);
     assert_eq!(device.tally.held(), charged - released);
     assert_eq!(store.domains[TOKEN.0].arena.borrow().slabs.len(), 1);
     assert_eq!(store.domains[WINDOW.0].arena.borrow().slabs.len(), 1);
@@ -1174,4 +1174,79 @@ fn indexed_and_head_domains_budget_appended_spans_in_span_limit() {
     let head_domains = vec![HistoryDomainLayout::Token { components: vec![head_kv] }];
     let head_pages = head_domains[0].pages(&head_domains, context, max_advance).unwrap();
     assert_eq!(head_pages.span_limit, expected.span_limit);
+}
+
+/// Regression for issue #378 (Bug B): `chained_window_state_bytes` prices the
+/// incremental slabs held simultaneously by a `places`-launch prompt chain in
+/// `Window` domains beyond `window_reservation_rows`, returning 0 for
+/// `places <= 1` and for non-window (`Token`) domains.
+#[test]
+fn chained_window_state_bytes_prices_incremental_tentative_window_slabs() {
+    let (context, max_advance) = (1_048_576usize, 512usize);
+    // 40 layers of Window(128) with ~53,760 B/row -> ~768 rows per 41,287,680 B slab
+    // (matching DeepSeek-V4.1-Flash's sliding-window geometry).
+    let window_components: Vec<_> = (0..40)
+        .map(|layer| {
+            ComponentDescriptor::new(
+                LayerRef::Target(layer),
+                CodecSpec::dense(DType::BF16, 128, 128),
+                2,
+            )
+            .unwrap()
+        })
+        .collect();
+    let token_component = ComponentDescriptor::new(
+        LayerRef::Target(40),
+        CodecSpec::dense(DType::BF16, 128, 128),
+        1,
+    )
+    .unwrap();
+    let domains = vec![
+        HistoryDomainLayout::Window {
+            rows: 128,
+            components: window_components,
+        },
+        HistoryDomainLayout::Token {
+            components: vec![token_component],
+        },
+    ];
+    let granule = 41_287_680u64;
+    let slab_rows = domains[0]
+        .geometry(&domains, context, max_advance, granule)
+        .unwrap()
+        .slab_rows;
+    assert!(slab_rows > 0);
+
+    // 1-launch pass adds zero incremental window slabs beyond `state_bytes`.
+    assert_eq!(
+        crate::chained_window_state_bytes(&domains, context, max_advance, granule, 1).unwrap(),
+        0
+    );
+    // Token-only domains add zero incremental slabs at any pass width.
+    assert_eq!(
+        crate::chained_window_state_bytes(&domains[1..], context, max_advance, granule, 315)
+            .unwrap(),
+        0
+    );
+
+    let extra_8 =
+        crate::chained_window_state_bytes(&domains, context, max_advance, granule, 8).unwrap();
+    let extra_16 =
+        crate::chained_window_state_bytes(&domains, context, max_advance, granule, 16).unwrap();
+    let extra_315 =
+        crate::chained_window_state_bytes(&domains, context, max_advance, granule, 315).unwrap();
+    assert!(
+        extra_8 > 0 && extra_16 > extra_8 && extra_315 > extra_16,
+        "chained window slabs must grow monotonically with places: 8={extra_8}, 16={extra_16}, 315={extra_315}"
+    );
+    assert_eq!(extra_8 % granule, 0);
+    assert_eq!(extra_16 % granule, 0);
+    assert_eq!(extra_315 % granule, 0);
+    // At 315 launches (~161K tentative rows), demand reaches multi-GB scale.
+    let expected_min_slabs = ((315 * max_advance) / slab_rows).saturating_sub(2) as u64;
+    assert!(
+        extra_315 >= expected_min_slabs * granule,
+        "315-launch chain must demand at least {expected_min_slabs} window slabs, got {}",
+        extra_315 / granule
+    );
 }

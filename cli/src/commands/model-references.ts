@@ -4,6 +4,7 @@ import {
   ExploreGroupIdSchema,
   HuggingFaceRepositoryIdSchema,
   ModelIdSchema,
+  type ContextChoice,
   type DrafterReference,
   type ExploreGroupId,
   type HuggingFaceRepositoryId,
@@ -57,14 +58,18 @@ const decodeRepository = (value: string): Option.Option<HuggingFaceRepositoryId>
   Option.getRight(Schema.decodeUnknownEither(HuggingFaceRepositoryIdSchema)(value))
 
 const parseHuggingFaceUrl = (input: string): Option.Option<HuggingFaceReference> => {
-  const url = (() => {
-    try { return new URL(input) } catch { return null }
-  })()
-  if (url === null || (url.protocol !== "https:" && url.protocol !== "http:") || !HUGGING_FACE_HOSTS.has(url.hostname)) {
+  let parts: string[]
+  try {
+    const url = new URL(input)
+    if ((url.protocol !== "https:" && url.protocol !== "http:") || !HUGGING_FACE_HOSTS.has(url.hostname)) {
+      return Option.none()
+    }
+    parts = url.pathname.split("/").filter((part) => part.length > 0).map(decodeURIComponent)
+  } catch (error) {
+    if (!(error instanceof TypeError || error instanceof URIError)) throw error
     return Option.none()
   }
-  const [owner, repo, kind, revision, ...rest] = url.pathname.split("/").filter((part) => part.length > 0)
-    .map(decodeURIComponent)
+  const [owner, repo, kind, revision, ...rest] = parts
   if (owner === undefined || repo === undefined) return Option.none()
   const file = (kind === "blob" || kind === "resolve") && rest.length > 0 ? Option.some(rest.join("/")) : Option.none()
   return Option.map(decodeRepository(`${owner}/${repo}`), (repository) => ({
@@ -78,20 +83,35 @@ const parseHuggingFaceUrl = (input: string): Option.Option<HuggingFaceReference>
 }
 
 const parseRepositoryReference = (input: string): Option.Option<HuggingFaceReference> => {
-  const separator = input.lastIndexOf(":")
-  const repositoryPart = separator < 0 ? input : input.slice(0, separator)
-  const version = separator < 0 ? Option.none<string>() : Option.some(input.slice(separator + 1))
+  const withoutPrefix = input.startsWith("hf:") ? input.slice(3) : input
+  const separator = withoutPrefix.lastIndexOf(":")
+  const head = separator < 0 ? withoutPrefix : withoutPrefix.slice(0, separator)
+  const version = separator < 0 ? Option.none<string>() : Option.some(withoutPrefix.slice(separator + 1))
   if (Option.exists(version, (value) => value.length === 0 || value.includes("/"))) return Option.none()
-  return Option.map(decodeRepository(repositoryPart), (repository) => ({
+  const [owner, rawName, ...fileParts] = head.split("/")
+  if (owner === undefined || rawName === undefined) return Option.none()
+  const filePath = fileParts.join("/")
+  if (fileParts.length > 0 && (Option.isSome(version) || !filePath.toLowerCase().endsWith(".gguf"))) {
+    return Option.none()
+  }
+  const at = rawName.indexOf("@")
+  const name = at >= 0 ? rawName.slice(0, at) : rawName
+  const revision = at >= 0 ? Option.some(rawName.slice(at + 1)) : Option.none<string>()
+  if (Option.exists(revision, (value) => value.length === 0 || /\s/.test(value))) return Option.none()
+  return Option.map(decodeRepository(`${owner}/${name}`), (repository) => ({
     repository,
-    revision: Option.none(),
+    revision,
     version,
-    file: Option.none(),
+    file: fileParts.length > 0 ? Option.some(filePath) : Option.none(),
   }))
 }
 
 export const parseHuggingFaceReference = (input: string): Option.Option<HuggingFaceReference> =>
-  /^https?:\/\//i.test(input) ? parseHuggingFaceUrl(input) : parseRepositoryReference(input)
+  /^https?:\/\//i.test(input)
+    ? parseHuggingFaceUrl(input)
+    : /^(?:www\.)?(?:huggingface\.co|hf\.co)\//i.test(input)
+      ? parseHuggingFaceUrl(`https://${input}`)
+      : parseRepositoryReference(input)
 
 /** The Hugging Face file an `hf:owner/repo/path.gguf` model ID names, as the service reads it: `owner/repo/path.gguf`. */
 export const huggingFaceFileOfModelId = (modelId: string): Option.Option<string> =>
@@ -173,4 +193,21 @@ export const drafterReferenceArgument = (reference: DrafterReference): string =>
     case "HuggingFace": return `${reference.repository}/${reference.path}`
     case "Local": return reference.path
   }
+}
+
+export const MINIMUM_CONTEXT_TOKENS = 4_096
+
+/** Parses `auto`, `<n>k` (e.g. `24k`, `64k`), `<n>m` (e.g. `1m`), or an exact positive token count. */
+export const parseContextArgument = (input: string): Effect.Effect<ContextChoice, ModelCommandError> => {
+  const value = input.trim().toLowerCase()
+  if (value === "auto") return Effect.succeed({ _tag: "Auto" })
+  const invalid = "Context must be auto, a size like 24k, 64k, or 1m, or a token count of at least 4096"
+  const match = /^(\d+)(k|m)?$/.exec(value)
+  if (match === null) return fail(invalid)
+  const amount = Number(match[1])
+  const unit = match[2]
+  const multiplier = unit === "m" ? 1_048_576 : unit === "k" ? 1_024 : 1
+  const tokens = amount * multiplier
+  if (!Number.isSafeInteger(tokens) || tokens < MINIMUM_CONTEXT_TOKENS) return fail(invalid)
+  return Effect.succeed({ _tag: "Fixed", tokens })
 }

@@ -15,9 +15,9 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use magnitude_service_contracts::models::{
-    AddedModel, AttachedDrafter, AttachedDrafterState, DrafterCandidate, DrafterChoice,
-    DrafterPruning, DrafterReference, DrafterVerdict, DrafterWithheldReason, EffectiveModel,
-    FoundSource,
+    AddedModel, AttachedDrafter, AttachedDrafterState, ContextChoice, DrafterCandidate,
+    DrafterChoice, DrafterPruning, DrafterReference, DrafterVerdict, DrafterWithheldReason,
+    EffectiveModel, FoundSource,
     HuggingFaceArtifactSelector, HuggingFaceRepositoryId, InstalledModelPackage,
     KnownUnsupportedReason, LoadedPackages, LocalModel, LocalModelFile, LocalModelOrigin,
     LocalModelRemoval, LocalModelState, LocalModels, LocalModelsConfiguration, LocalModelsResponse,
@@ -59,19 +59,27 @@ pub struct CustomModelFacts<'a> {
     pub name: Option<&'a str>,
     pub architecture: Option<&'a str>,
     pub base_models: &'a [GgufBaseModel],
+    pub context_choice: ContextChoice,
 }
 
 /// A local model's lineage hint, license, its automatic drafter candidates (every candidate the
 /// engine binds and admits, in the order automatic choice takes them, the first being the
 /// recommended one), any curated drafters it matches, why its recommended drafter was withheld on
 /// this machine (if withheld), and the drafter file its configuration chooses by reference.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CustomModelEnrichmentResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant_of: Option<ModelId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drafters: Vec<DrafterCandidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub curated_drafters: Vec<(DrafterReference, SpeculativeMethod)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chosen: Option<DrafterCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drafter_withheld_reason: Option<DrafterWithheldReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub license: Option<String>,
 }
 
@@ -96,6 +104,14 @@ impl CustomModelEnrichmentResult {
     }
 }
 
+/// The bundle and configured choices projected from the same local-models settings.
+pub struct ServingModelSnapshot {
+    pub configuration: ModelServingConfiguration,
+    pub drafter_choice: DrafterChoice,
+    pub context_choice: ContextChoice,
+    pub hidden: bool,
+}
+
 /// Lineage and drafter recommendation for local models. It is called while the local-models
 /// list is projected, so it answers from what it already knows and does no I/O; when its
 /// knowledge changes it calls [`ModelDomainResolver::custom_model_enrichment_changed`]. A model
@@ -107,22 +123,48 @@ pub trait CustomModelEnrichment: Send + Sync + 'static {
     fn knows(&self, _model: &CustomModelFacts<'_>) -> bool {
         true
     }
+    /// Whether the local automatic-drafter fit for `(model_id, target_id, context_choice)` has
+    /// been evaluated (or failed evaluation) so assessment will not read a stale `Auto` drafter
+    /// decision from another context choice.
+    fn knows_local_drafter_fit(
+        &self,
+        _model_id: &ModelId,
+        _target_id: &str,
+        _context_choice: ContextChoice,
+    ) -> bool {
+        true
+    }
     /// The bytes a drafter reference names, when known, so a copy of them anywhere on this
     /// computer is used as that drafter.
     fn drafter_content(&self, _reference: &DrafterReference) -> Option<DrafterContent> {
         None
     }
-    /// Why a not-yet-installed Explore model's recommended drafter is withheld on this machine,
-    /// when withheld.
-    fn explore_drafter_withheld_reason(&self, _model_id: &ModelId) -> Option<DrafterWithheldReason> {
+    /// Why a not-yet-installed Explore model's recommended drafter is withheld on this machine at
+    /// `context_choice`, when withheld.
+    fn explore_drafter_withheld_reason(
+        &self,
+        _model_id: &ModelId,
+        _context_choice: ContextChoice,
+    ) -> Option<DrafterWithheldReason> {
         None
     }
-    /// Whether a not-yet-installed Explore model's recommended drafter is withheld on this machine.
-    fn explore_drafter_withheld(&self, model_id: &ModelId) -> bool {
-        self.explore_drafter_withheld_reason(model_id).is_some()
+    /// Whether a not-yet-installed Explore model's recommended drafter is withheld on this machine at
+    /// `context_choice`.
+    fn explore_drafter_withheld(
+        &self,
+        model_id: &ModelId,
+        context_choice: ContextChoice,
+    ) -> bool {
+        self.explore_drafter_withheld_reason(model_id, context_choice)
+            .is_some()
     }
-    /// Whether `explore_drafter_withheld` answers from knowledge rather than before fit completed.
-    fn knows_explore_drafter_fit(&self, _model_id: &ModelId) -> bool {
+    /// Whether `explore_drafter_withheld` answers from knowledge at `context_choice` rather than
+    /// before fit completed.
+    fn knows_explore_drafter_fit(
+        &self,
+        _model_id: &ModelId,
+        _context_choice: ContextChoice,
+    ) -> bool {
         true
     }
 }
@@ -130,9 +172,12 @@ pub trait CustomModelEnrichment: Send + Sync + 'static {
 /// The bytes of a drafter's GGUF: the digest of its header and its size, and its Hub SHA-256 when
 /// known. A file with these bytes in any location, another app's included, is that drafter, used
 /// where it is.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DrafterContent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     pub size_bytes: u64,
 }
@@ -220,14 +265,18 @@ pub(crate) struct LocalModelsContext {
 }
 
 impl LocalModelsContext {
-    pub(crate) fn new() -> Self {
-        let (changes, _) = tokio::sync::watch::channel(0);
+    pub(crate) fn with_initial_generation(initial_generation: u64) -> Self {
+        let (changes, _) = tokio::sync::watch::channel(initial_generation);
         Self {
             enrichment: RwLock::new(Arc::new(NoEnrichment)),
-            generation: AtomicU64::new(0),
+            generation: AtomicU64::new(initial_generation),
             configuration_generation: AtomicU64::new(0),
             changes,
         }
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 }
 
@@ -246,11 +295,12 @@ impl ModelDomainResolver {
         &self,
         model_id: &ModelId,
     ) -> Option<DrafterWithheldReason> {
+        let context_choice = self.model_context_choice(model_id);
         self.local
             .enrichment
             .read()
             .ok()
-            .and_then(|enrichment| enrichment.explore_drafter_withheld_reason(model_id))
+            .and_then(|enrichment| enrichment.explore_drafter_withheld_reason(model_id, context_choice))
     }
 
     /// Whether a not-yet-installed Explore model's recommended drafter is withheld on this machine.
@@ -258,12 +308,28 @@ impl ModelDomainResolver {
         self.explore_drafter_withheld_reason(model_id).is_some()
     }
 
-    /// Whether a not-yet-installed Explore model's drafter fit is known yet.
+    /// Whether a not-yet-installed Explore model's drafter fit is known yet for its current
+    /// configured context choice.
     pub fn knows_explore_drafter_fit(&self, model_id: &ModelId) -> bool {
+        let context_choice = self.model_context_choice(model_id);
         self.local
             .enrichment
             .read()
-            .map(|enrichment| enrichment.knows_explore_drafter_fit(model_id))
+            .map(|enrichment| enrichment.knows_explore_drafter_fit(model_id, context_choice))
+            .unwrap_or(true)
+    }
+
+    /// Whether an installed model's local automatic-drafter fit is known for `(target_id, context_choice)`.
+    pub fn knows_local_drafter_fit(
+        &self,
+        model_id: &ModelId,
+        target_id: &str,
+        context_choice: ContextChoice,
+    ) -> bool {
+        self.local
+            .enrichment
+            .read()
+            .map(|enrichment| enrichment.knows_local_drafter_fit(model_id, target_id, context_choice))
             .unwrap_or(true)
     }
 
@@ -306,14 +372,28 @@ impl ModelDomainResolver {
         self.custom_serving_configuration(model_id)
     }
 
+    /// Run a serving selection against one settings revision. If settings change while projecting
+    /// the model or selecting its profile, discard the outcome and try again. The callback may
+    /// run more than once and must not commit the selection itself.
+    pub fn with_current_serving_model<T>(
+        &self,
+        model_id: &ModelId,
+        mut select: impl FnMut(ServingModelSnapshot) -> T,
+    ) -> Result<T, InventoryError> {
+        loop {
+            let revision = self.inventory.local_models_configuration_snapshot()?;
+            let selected = self.serving_model_in(model_id, &revision).map(&mut select);
+            let current = self.inventory.local_models_configuration_snapshot()?;
+            if Arc::ptr_eq(&revision, &current) {
+                return selected;
+            }
+        }
+    }
+
     /// The configured drafter choice for `model_id` (`DrafterChoice::Auto` when unconfigured).
     pub fn drafter_choice(&self, model_id: &ModelId) -> Result<DrafterChoice, InventoryError> {
-        let configuration = self.inventory.local_models_configuration()?;
-        Ok(configuration
-            .drafters
-            .iter()
-            .find(|attachment| attachment.model_id == *model_id)
-            .map_or(DrafterChoice::Auto, |attachment| attachment.drafter.clone()))
+        let configuration = self.inventory.local_models_configuration_snapshot()?;
+        Ok(configured_drafter_choice(&configuration, model_id))
     }
 
     /// The configuration to assess for `subject`: the local model's serving configuration if
@@ -362,6 +442,25 @@ impl ModelDomainResolver {
             && !self.knows_explore_drafter_fit(model_id)
     }
 
+    /// Whether assessing `subject` should wait for its automatic drafter fit at the current
+    /// context choice to finish first (both installed `DrafterChoice::Auto` models and
+    /// not-yet-installed Explore models with speculative drafters).
+    pub fn awaits_drafter_fit(&self, subject: &ModelAssessmentSubject) -> bool {
+        let model_id = subject.model_id();
+        if let Ok(configuration) = self.custom_serving_configuration(model_id) {
+            if self.drafter_choice(model_id).ok() != Some(DrafterChoice::Auto) {
+                return false;
+            }
+            let target_id = match &configuration.bundle {
+                ServableModelBundle::Standalone { package }
+                | ServableModelBundle::SpeculativeDecoding { target: package, .. } => &package.id.0,
+            };
+            let context_choice = self.model_context_choice(model_id);
+            return !self.knows_local_drafter_fit(model_id, target_id, context_choice);
+        }
+        self.awaits_explore_drafter_fit(subject)
+    }
+
     /// Why `model_id` is currently withheld from using its recommended drafter, if withheld.
     pub fn model_drafter_withheld_reason(
         &self,
@@ -372,7 +471,10 @@ impl ModelDomainResolver {
                 .models
                 .iter()
                 .chain(&projection.hidden)
-                .find(|projected| projected.model.model_id == *model_id)
+                .find(|projected| {
+                    projected.model.model_id == *model_id
+                        && !matches!(projected.model.state, LocalModelState::NotInstalled)
+                })
         {
             return projected.model.drafter_withheld_reason.or_else(|| {
                 projected
@@ -387,6 +489,33 @@ impl ModelDomainResolver {
     /// Whether `model_id` is currently withheld from using its recommended drafter.
     pub fn model_drafter_withheld(&self, model_id: &ModelId) -> bool {
         self.model_drafter_withheld_reason(model_id).is_some()
+    }
+
+    /// The serving context choice configured for `model_id` (`Auto` when none is configured).
+    pub fn model_context_choice(&self, model_id: &ModelId) -> ContextChoice {
+        self.inventory
+            .local_models_configuration()
+            .ok()
+            .and_then(|configuration| {
+                configuration
+                    .contexts
+                    .iter()
+                    .find(|attachment| attachment.model_id == *model_id)
+                    .map(|attachment| attachment.context)
+            })
+            .unwrap_or(ContextChoice::Auto)
+    }
+
+    /// Whether `model_id` is currently hidden from selection (and excluded from background assessments).
+    pub fn is_model_hidden(&self, model_id: &ModelId) -> bool {
+        self.local_projection()
+            .map(|projection| {
+                projection
+                    .hidden
+                    .iter()
+                    .any(|projected| projected.model.model_id == *model_id)
+            })
+            .unwrap_or(false)
     }
 
     /// Republishes the local-models list after something it shows changed without the inventory.
@@ -417,8 +546,15 @@ impl ModelDomainResolver {
     }
 
     pub(crate) fn local_projection(&self) -> Result<LocalProjection, InventoryError> {
+        let configuration = self.inventory.local_models_configuration_snapshot()?;
+        self.local_projection_in(&configuration)
+    }
+
+    fn local_projection_in(
+        &self,
+        configuration: &LocalModelsConfiguration,
+    ) -> Result<LocalProjection, InventoryError> {
         let installed = self.inventory.installed_packages_response()?;
-        let configuration = self.inventory.local_models_configuration()?;
         let enrichment = self
             .local
             .enrichment
@@ -431,7 +567,7 @@ impl ModelDomainResolver {
             })?;
         let mut projection = project(
             &records,
-            &configuration,
+            configuration,
             &self.catalog,
             enrichment.as_ref(),
             &self.inventory,
@@ -642,12 +778,21 @@ impl ModelDomainResolver {
         &self,
         model_id: &ModelId,
     ) -> Result<ModelServingConfiguration, InventoryError> {
-        let projection = self.local_projection()?;
-        let projected = projection
+        self.with_current_serving_model(model_id, |model| model.configuration)
+    }
+
+    fn serving_model_in(
+        &self,
+        model_id: &ModelId,
+        configuration: &LocalModelsConfiguration,
+    ) -> Result<ServingModelSnapshot, InventoryError> {
+        let projection = self.local_projection_in(configuration)?;
+        let (hidden, projected) = projection
             .models
             .into_iter()
-            .chain(projection.hidden)
-            .find(|projected| projected.model.model_id == *model_id)
+            .map(|model| (false, model))
+            .chain(projection.hidden.into_iter().map(|model| (true, model)))
+            .find(|(_, projected)| projected.model.model_id == *model_id)
             .ok_or_else(|| InventoryError::NotFound(model_id.to_string()))?;
         if let Some(Withheld { architecture, reason }) = projected.withheld {
             return Err(InventoryError::ModelUnsupported {
@@ -657,13 +802,19 @@ impl ModelDomainResolver {
                 })],
             });
         }
-        projected
+        let bundle = projected
             .configuration
             .map_err(|failure| InventoryError::ModelOperation {
                 code: failure.code,
                 message: failure.message,
                 retryable: failure.retryable,
-            })
+            })?;
+        Ok(ServingModelSnapshot {
+            configuration: bundle,
+            drafter_choice: configured_drafter_choice(configuration, model_id),
+            context_choice: projected.model.context_choice,
+            hidden,
+        })
     }
 }
 
@@ -1134,7 +1285,7 @@ fn project(
         let hidden_copy = group
             .occurrences
             .iter()
-            .any(|occurrence| inventory.hidden_occurrence(occurrence.record));
+            .any(|occurrence| inventory.hidden_occurrence_in(occurrence.record, configuration));
         let Some(projected) = context.model(model_id, added, &group) else {
             continue;
         };
@@ -1231,6 +1382,17 @@ struct ModelContext<'a> {
     present: &'a BTreeMap<ModelPackageId, &'a InstalledModelPackage>,
 }
 
+fn configured_drafter_choice(
+    configuration: &LocalModelsConfiguration,
+    model_id: &ModelId,
+) -> DrafterChoice {
+    configuration
+        .drafters
+        .iter()
+        .find(|attachment| attachment.model_id == *model_id)
+        .map_or(DrafterChoice::Auto, |attachment| attachment.drafter.clone())
+}
+
 impl ModelContext<'_> {
     fn model(
         &self,
@@ -1294,6 +1456,7 @@ impl ModelContext<'_> {
             .map(|definition| Some(definition.variant_label.clone()))
             .or_else(|| inspected.as_ref().map(|known| Some(known.variant_label.clone())))
             .unwrap_or(variant_label);
+        let context_choice = self.context_choice(&model_id);
         let facts = CustomModelFacts {
             model_id: &model_id,
             origin: &origin,
@@ -1307,6 +1470,7 @@ impl ModelContext<'_> {
             name: evidence.name.as_deref(),
             architecture: evidence.architecture.as_deref(),
             base_models: &evidence.base_models,
+            context_choice,
         };
         let enriched = enrichment.enrich(&facts);
         let enrichment_known = enrichment.knows(&facts);
@@ -1496,6 +1660,7 @@ impl ModelContext<'_> {
                     repository: lineage_repository.as_deref(),
                     base_repositories: &base_repositories,
                     variant_of: variant_of.as_ref(),
+                    architecture: Some(installed.package.properties.architecture.as_str()),
                 })
             });
         Some(ProjectedModel {
@@ -1522,6 +1687,7 @@ impl ModelContext<'_> {
                     .get(&model_id)
                     .cloned()
                     .unwrap_or_default(),
+                context_choice: self.context_choice(&model_id),
                 model_id,
                 origin,
                 display_name,
@@ -1557,11 +1723,16 @@ impl ModelContext<'_> {
 impl ModelContext<'_> {
     /// The drafter choice the configuration makes for a model; none is automatic.
     fn choice(&self, model_id: &ModelId) -> DrafterChoice {
+        configured_drafter_choice(self.configuration, model_id)
+    }
+
+    /// The context choice the configuration makes for a model; none is automatic.
+    fn context_choice(&self, model_id: &ModelId) -> ContextChoice {
         self.configuration
-            .drafters
+            .contexts
             .iter()
             .find(|attachment| attachment.model_id == *model_id)
-            .map_or(DrafterChoice::Auto, |attachment| attachment.drafter.clone())
+            .map_or(ContextChoice::Auto, |attachment| attachment.context)
     }
 
     /// An added model whose target is not in the store yet: its row exists from the configuration,
@@ -1614,7 +1785,51 @@ impl ModelContext<'_> {
                     repository: Some(added.repository.as_str()),
                     base_repositories: &[],
                     variant_of: variant_of.as_ref(),
+                    architecture: None,
                 })
+            });
+        let pending_files = explore_match
+            .map(|definition| {
+                let target = match &definition.configuration.bundle {
+                    ServableModelBundle::Standalone { package } => package,
+                    ServableModelBundle::SpeculativeDecoding { target, .. } => target,
+                };
+                let mut weight_files = target
+                    .files
+                    .iter()
+                    .filter(|file| file.role == ModelFileRole::Weights)
+                    .collect::<Vec<_>>();
+                weight_files.sort_by(|left, right| {
+                    let left_shard = target.shard_index(&left.id);
+                    let right_shard = target.shard_index(&right.id);
+                    (
+                        left_shard != Some(1),
+                        left_shard.unwrap_or(u32::MAX),
+                        left.path.as_path(),
+                    )
+                        .cmp(&(
+                            right_shard != Some(1),
+                            right_shard.unwrap_or(u32::MAX),
+                            right.path.as_path(),
+                        ))
+                });
+                weight_files
+                    .into_iter()
+                    .map(|file| LocalModelFile {
+                        path: file.path.clone(),
+                        size_bytes: 0,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|files| !files.is_empty())
+            .unwrap_or_else(|| {
+                crate::candidate_files::split_set(added.path.as_str())
+                    .into_iter()
+                    .map(|path| LocalModelFile {
+                        path: PathBuf::from(path),
+                        size_bytes: 0,
+                    })
+                    .collect()
             });
         Some(ProjectedModel {
             locations: Vec::new(),
@@ -1635,13 +1850,7 @@ impl ModelContext<'_> {
                     .unwrap_or(variant_label),
                 variant_of,
                 developer,
-                files: crate::candidate_files::split_set(added.path.as_str())
-                    .into_iter()
-                    .map(|path| LocalModelFile {
-                        path: PathBuf::from(path),
-                        size_bytes: 0,
-                    })
-                    .collect(),
+                files: pending_files,
                 size_bytes: 0,
                 projector: None,
                 drafter_pending: drafter.is_none() && choice != DrafterChoice::None,
@@ -1657,6 +1866,7 @@ impl ModelContext<'_> {
                     .unwrap_or(ServingProfile {
                         context_length: DEFAULT_EXTERNAL_CONTEXT,
                     }),
+                context_choice: self.context_choice(&model_id),
                 state: LocalModelState::NotInstalled,
                 update_commit: None,
                 legacy_aliases: self
@@ -2036,11 +2246,19 @@ impl ManagedLocalModels {
         }
     }
 
+    async fn rewatch_async(&self) {
+        if let Some(models) = self.this.upgrade() {
+            let _ = tokio::task::spawn_blocking(move || models.rewatch()).await;
+        } else {
+            self.rewatch();
+        }
+    }
+
     async fn rescan_after_change(self: Arc<Self>, affected: BTreeSet<PathBuf>) {
         if let Err(error) = self.inventory().rescan_model_roots(affected).await {
             tracing::warn!(%error, "model location rescan failed");
         }
-        self.rewatch();
+        self.rewatch_async().await;
     }
 
     fn snapshot(&self) -> Result<LocalModelsResponse, InventoryError> {
@@ -2082,7 +2300,7 @@ impl LocalModels for ManagedLocalModels {
                     .fetch_add(1, Ordering::AcqRel);
                 self.resolver.publish_local_change();
                 self.resolver.upstream.wake();
-                self.rewatch();
+                self.rewatch_async().await;
             }
             Ok(configuration)
         })
@@ -2095,7 +2313,7 @@ impl LocalModels for ManagedLocalModels {
     fn refresh_local(&self) -> BoxFuture<'_, Result<LocalModelsResponse, InventoryError>> {
         Box::pin(async move {
             self.inventory().rescan_model_inventory().await?;
-            self.rewatch();
+            self.rewatch_async().await;
             self.snapshot()
         })
     }
@@ -2195,9 +2413,9 @@ mod tests {
         RecommendableModelCatalog,
     };
     use magnitude_service_contracts::models::{
-        DrafterAttachment, DrafterCategory, DrafterLineage, DrafterVerdict, LocalModel,
-        LocalModelLabel, LocalModelOrigin, LocalModelState, ModelAssessmentSubject, ModelRoot,
-        ModelRootKind, ParsedModelId,
+        ContextAttachment, DrafterAttachment, DrafterCategory, DrafterLineage, DrafterVerdict,
+        LocalModel, LocalModelLabel, LocalModelOrigin, LocalModelState, ModelAssessmentSubject,
+        ModelRoot, ModelRootKind, ParsedModelId,
     };
     use magnitude_service_contracts::{ContentIdentity, ModelInventory as _};
     use sha2::{Digest, Sha256};
@@ -4804,6 +5022,8 @@ mod tests {
             [local_id(&folder.join("kept.gguf")).to_string()]
         );
         assert_eq!(ids(&listed.hidden), [hidden.to_string()]);
+        assert!(fixture.resolver.is_model_hidden(&hidden));
+        assert!(!fixture.resolver.is_model_hidden(&local_id(&folder.join("kept.gguf"))));
     }
 
     /// Only a `local:` ID's hash names the model: a hidden entry and a drafter choice stored under
@@ -6265,7 +6485,11 @@ mod tests {
         fn enrich(&self, _model: &CustomModelFacts<'_>) -> CustomModelEnrichmentResult {
             CustomModelEnrichmentResult::default()
         }
-        fn knows_explore_drafter_fit(&self, _model_id: &ModelId) -> bool {
+        fn knows_explore_drafter_fit(
+            &self,
+            _model_id: &ModelId,
+            _context_choice: ContextChoice,
+        ) -> bool {
             false
         }
     }
@@ -8117,13 +8341,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn speed_withheld_drafter_reports_reason_and_preserves_manual_override() {
-        struct WithheldNotFaster(DrafterReference);
+    async fn withheld_drafter_reports_reason_and_preserves_manual_override() {
+        struct WithheldDoesNotFit(DrafterReference);
 
-        impl CustomModelEnrichment for WithheldNotFaster {
+        impl CustomModelEnrichment for WithheldDoesNotFit {
             fn enrich(&self, _model: &CustomModelFacts<'_>) -> CustomModelEnrichmentResult {
                 CustomModelEnrichmentResult {
-                    drafter_withheld_reason: Some(DrafterWithheldReason::NotFasterOnThisMachine),
+                    drafter_withheld_reason: Some(DrafterWithheldReason::DoesNotFit),
                     chosen: Some(bound(self.0.clone(), SpeculativeMethod::DFlash2)),
                     ..CustomModelEnrichmentResult::default()
                 }
@@ -8142,7 +8366,7 @@ mod tests {
         };
         fixture
             .resolver
-            .set_custom_model_enrichment(Arc::new(WithheldNotFaster(reference.clone())));
+            .set_custom_model_enrichment(Arc::new(WithheldDoesNotFit(reference.clone())));
 
         let listed = fixture
             .apply(roots(vec![root(ModelRootKind::Folder, &folder)]))
@@ -8155,12 +8379,12 @@ mod tests {
         assert!(model.drafter_withheld);
         assert_eq!(
             model.drafter_withheld_reason,
-            Some(DrafterWithheldReason::NotFasterOnThisMachine)
+            Some(DrafterWithheldReason::DoesNotFit)
         );
         assert!(model.drafter.is_none());
         assert_eq!(
             fixture.resolver.model_drafter_withheld_reason(&id),
-            Some(DrafterWithheldReason::NotFasterOnThisMachine)
+            Some(DrafterWithheldReason::DoesNotFit)
         );
         assert!(matches!(
             fixture.resolver.serving_configuration(&id).unwrap().bundle,
@@ -8191,5 +8415,114 @@ mod tests {
             fixture.resolver.serving_configuration(&id).unwrap().bundle,
             ServableModelBundle::SpeculativeDecoding { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn serving_selection_retries_when_the_drafter_changes_during_the_verdict() {
+        let fixture = Fixture::new().await;
+        let folder = fixture.root.join("models");
+        let target = folder.join("target.gguf");
+        let drafter = folder.join("drafter.gguf");
+        write_model(&target, "target");
+        write_dflash_drafter(&drafter, "drafter");
+        let model_id = local_id(&target);
+        let reference = DrafterReference::Local { path: drafter };
+        fixture
+            .resolver
+            .set_custom_model_enrichment(judges(reference.clone(), SpeculativeMethod::DFlash2));
+
+        let mut configuration = roots(vec![root(ModelRootKind::Folder, &folder)]);
+        let manual_drafter = DrafterChoice::Reference { reference };
+        configuration.drafters.push(DrafterAttachment {
+            model_id: model_id.clone(),
+            drafter: manual_drafter.clone(),
+        });
+        fixture.apply(configuration.clone()).await;
+        configuration.drafters[0].drafter = DrafterChoice::None;
+        let fixed_context = ContextChoice::Fixed { tokens: 32_768 };
+        configuration.contexts.push(ContextAttachment {
+            model_id: model_id.clone(),
+            context: fixed_context,
+        });
+
+        let resolver = Arc::clone(&fixture.resolver);
+        let runtime = tokio::runtime::Handle::current();
+        let selected = tokio::task::spawn_blocking(move || {
+            let mut next_configuration = Some(configuration);
+            resolver.with_current_serving_model(&model_id, |snapshot| {
+                if let Some(configuration) = next_configuration.take() {
+                    assert!(matches!(
+                        snapshot.configuration.bundle,
+                        ServableModelBundle::SpeculativeDecoding { .. }
+                    ));
+                    assert_eq!(snapshot.drafter_choice, manual_drafter);
+                    assert_eq!(snapshot.context_choice, ContextChoice::Auto);
+                    // The settings are already visible to requests, before local-model listeners
+                    // are notified through the resolver. A matching old verdict must be discarded.
+                    assert!(
+                        runtime
+                            .block_on(resolver.inventory.configure_local_models(configuration))
+                            .unwrap()
+                    );
+                }
+                snapshot
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(matches!(
+            selected.configuration.bundle,
+            ServableModelBundle::Standalone { .. }
+        ));
+        assert_eq!(selected.drafter_choice, DrafterChoice::None);
+        assert_eq!(selected.context_choice, fixed_context);
+    }
+
+    #[tokio::test]
+    async fn not_installed_added_explore_model_falls_through_to_explore_drafter_withheld_reason() {
+        struct ExploreWithheld(ModelId);
+        impl CustomModelEnrichment for ExploreWithheld {
+            fn enrich(&self, _: &CustomModelFacts<'_>) -> CustomModelEnrichmentResult {
+                CustomModelEnrichmentResult::default()
+            }
+
+            fn explore_drafter_withheld_reason(
+                &self,
+                model_id: &ModelId,
+                _context_choice: ContextChoice,
+            ) -> Option<DrafterWithheldReason> {
+                (*model_id == self.0).then_some(DrafterWithheldReason::DoesNotFit)
+            }
+        }
+
+        let fixture = Fixture::new().await;
+        let pending = added(
+            "owner/explore-GGUF",
+            "model-Q4_K_M.gguf",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        );
+        let id: ModelId = "hf:owner/explore-GGUF/model-Q4_K_M.gguf"
+            .parse()
+            .expect("model ID");
+        fixture
+            .resolver
+            .set_custom_model_enrichment(Arc::new(ExploreWithheld(id.clone())));
+
+        let mut config = fixture.local.configuration().await.unwrap();
+        config.added.push(pending);
+        let listed = fixture.apply(config).await;
+        let model = listed
+            .models
+            .iter()
+            .find(|model| model.model_id == id)
+            .expect("not-installed added model");
+        assert!(matches!(model.state, LocalModelState::NotInstalled));
+        assert!(!model.drafter_withheld);
+        assert_eq!(
+            fixture.resolver.model_drafter_withheld_reason(&id),
+            Some(DrafterWithheldReason::DoesNotFit)
+        );
     }
 }

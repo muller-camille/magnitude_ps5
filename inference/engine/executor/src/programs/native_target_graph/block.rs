@@ -24,7 +24,10 @@ use crate::{
         },
         streams::{
             ResidualCarry, SinkhornExit, StreamsGeometry, StreamsMixing,
-            graph::{CheckedStreamsEntries, MixingEntries, StreamsEntries, collapse, mix_site, widen},
+            graph::{
+                CheckedStreamsEntries, MixingEntries, StreamsEntries, collapse, mix_site,
+                static_read, widen,
+            },
         },
     },
     programs::{
@@ -269,6 +272,10 @@ pub(crate) struct PreparedTargetBlockGraph<P = Option<SplitPorts>> {
     pub per_layer: Option<NativePort>,
     /// What each step binds of a block with an n-gram input.
     pub ngram: Option<NGramStepPorts>,
+    /// Per-row media mask (`LaunchControl::MediaMask`, `[rows] i32`), present
+    /// when a vision-capable block runs `Router::media_bias` or
+    /// `NGramMedia::Blocking`.
+    pub media_mask: Option<NativePort>,
     /// What a run binds of a graph that sets its step word: its sequence and,
     /// of a decode graph, its token rows (`StreamedLayer::step`).
     pub step_inputs: Option<crate::operators::routed::streamed::StepInputs>,
@@ -443,6 +450,7 @@ impl SealedBlockGraph {
                     taps: parts.taps,
                     per_layer: parts.per_layer,
                     ngram: parts.ngram,
+                    media_mask: parts.media_mask,
                     step_inputs: parts.step_inputs,
                     ports: $ports,
                     residual: parts.residual,
@@ -613,6 +621,7 @@ impl<R, T, F> Numbers<R> for BlockShape<R, T, F> {
             exit: self.exit.map(|exit| match exit {
                 ExitTopology::LowRank { epsilon } => ExitTopology::LowRank { epsilon: f(epsilon) },
                 ExitTopology::Collapse(exit) => ExitTopology::Collapse(exit),
+                ExitTopology::Static => ExitTopology::Static,
             }),
             sublayers: self.sublayers.map(f),
             carries: self.carries,
@@ -628,6 +637,7 @@ impl<R, T, F> Numbers<R> for BlockShape<R, T, F> {
 enum ExitTopology<R> {
     LowRank { epsilon: R },
     Collapse(SinkhornExit),
+    Static,
 }
 
 /// Every number a block graph is sized by: the rows a pass groups, its
@@ -721,6 +731,7 @@ impl<'a> BlockGraphInputs<'a> {
                     (mix, StreamsMixing::Sinkhorn { .. }) => ExitTopology::Collapse(
                         SinkhornExit::of(mix).ok_or("the decoder's exit disagrees with its streams' mixing")?,
                     ),
+                    (ExitMix::Static(_), StreamsMixing::Static) => ExitTopology::Static,
                     _ => return Err("the decoder's exit disagrees with its streams' mixing".into()),
                 })
             }
@@ -857,6 +868,8 @@ struct BlockGraphParts<F> {
     per_layer: Option<NativePort>,
     /// What each step binds of a block with an n-gram input.
     ngram: Option<NGramStepPorts>,
+    /// Per-row media mask shared by routed selection and blocking n-gram input.
+    media_mask: Option<NativePort>,
     /// What a run of a graph that sets its step word binds (`StepInputs`).
     step_inputs: Option<crate::operators::routed::streamed::StepInputs>,
     ports: StagePorts,
@@ -937,6 +950,7 @@ fn block_graph<'a, G: GraphDraft + 'a>(
                 taps: None,
                 per_layer: None,
                 ngram: None,
+                media_mask: None,
                 step_inputs: None,
                 ports,
                 span: None,
@@ -993,13 +1007,33 @@ fn block_graph<'a, G: GraphDraft + 'a>(
         return Err("a block reads a carried operand of residual streams".into());
     }
     let mut operand_in = None;
+    // Under low-rank gated hyper-connections (e.g. Qwen4), a sublayer's draft
+    // tap captures the `[M, H]` mixed input produced by that sublayer's mix site
+    // (`hc_attn.mix` / `hc_ffn.mix`), not the unweighted mean of the raw streams.
+    // Sinkhorn hyper-connections tap the unweighted stream mean (`tap_streams`).
+    let low_rank_streams = streams.is_some_and(|s| s.low_rank().is_some());
+    let mut feed_forward = feed_forward;
+    let needs_ffn_mask = !matches!(stage, RunStage::Combine)
+        && matches!(
+            &shape.sublayers.feed_forward,
+            Some((_, block::FeedForwardTopology::GeneralRouted(topology))) if topology.form.media_bias
+        );
+    let needs_ngram_mask = !matches!(stage, RunStage::Front)
+        && shape
+            .sublayers
+            .ngram
+            .as_ref()
+            .is_some_and(|topology| topology.rule.media_blocking != 0);
+    let media_mask = (needs_ffn_mask || needs_ngram_mask)
+        .then(|| graph.port(Element::i32(), &[rows.clone()]))
+        .transpose()?;
     // A back reads the carry its front's mixer left, if needed.
-    let (mixed, mut state_ports) = match stage {
-        RunStage::Combine => (hidden, BlockState::default()),
+    let (mixed, shortcut_input, pre_front, mut state_ports) = match stage {
+        RunStage::Combine => (hidden, None, None, BlockState::default()),
         RunStage::Whole | RunStage::Resident | RunStage::Front => {
             let hidden_ports = hidden_ports.ok_or("a block graph of no input rows")?;
             let hidden = hidden.expect("hidden ports imply hidden carry");
-            if let Some(taps) = taps.as_mut().filter(|taps| taps.positions.entry) {
+            if let Some(taps) = taps.as_mut().filter(|taps| taps.positions.entry && !low_rank_streams) {
                 taps.ports.entry = Some(if streams.is_some() && !shape.first {
                     taps.tap_streams(graph, &hidden.rows, constants)?
                 } else {
@@ -1013,8 +1047,56 @@ fn block_graph<'a, G: GraphDraft + 'a>(
                 }
                 _ => hidden,
             };
-            let (mixed, state_ports) =
-                sublayers.mixer(graph, mixer_entries, streams_entries, &hidden, weights, constants)?;
+            // Shortcut MoE reads its routed/router input from the pre-mixer
+            // residual before sublayer 0 mutates it. Under static wide streams,
+            // fuse the mixer's site read and the shortcut read into a single
+            // `stream_read_static (W=1, D=1)` launch.
+            let (pre_mixer_read, shortcut_input) = if shape.sublayers.has_shortcut_routed() {
+                match (streams, streams_entries) {
+                    (Some(_), Some(entries)) if entries.static_mix().is_some() => {
+                        let (mixer_read, shortcut) =
+                            sublayers.read_mixer_with_shortcut(graph, entries, &hidden, weights)?;
+                        (Some(mixer_read), Some(shortcut))
+                    }
+                    (None, None) => (None, Some(hidden.rows.clone())),
+                    _ => return Err("shortcut routed feed-forward requires single residual or static wide streams".into()),
+                }
+            } else {
+                (None, None)
+            };
+            // For unified-streamed shortcut MoE decode, hoist `routed_select_streamed`,
+            // `ffn_latent_down`, `site_request`, and `routed_stage_host` ahead of
+            // the mixer so `DecodeReactor` PCIe CE DMA overlaps with the entire mixer.
+            let pre_front = match (stage, shortcut_input.as_ref()) {
+                (RunStage::Whole, Some(shortcut)) => sublayers.begin_shortcut_unified_decode(
+                    graph,
+                    &mut feed_forward,
+                    shortcut,
+                    weights,
+                    constants,
+                    media_mask.as_ref().map(NativePort::tensor),
+                )?,
+                _ => None,
+            };
+            let block::MixerOutput {
+                carry: mixed,
+                state: state_ports,
+                mixed_input: mixer_input,
+            } = sublayers.mixer(
+                graph,
+                mixer_entries,
+                streams_entries,
+                &hidden,
+                pre_mixer_read,
+                weights,
+                constants,
+            )?;
+            if let Some(taps) = taps.as_mut().filter(|taps| taps.positions.entry && low_rank_streams) {
+                let input = mixer_input
+                    .as_ref()
+                    .ok_or("low-rank streams mixer produced no mixed tap input")?;
+                taps.ports.entry = Some(taps.tap(graph, input)?);
+            }
             // The mixer's projection reads the operand the block before
             // formed under this block's input norm, the port it bound.
             if let Some(side) = carries.carry_in {
@@ -1028,7 +1110,7 @@ fn block_graph<'a, G: GraphDraft + 'a>(
                 graph.carry_in(hidden_ports.rows, &carry, side.reader, &port, side.epsilon())?;
                 operand_in = Some(CarryPorts { carry, forms: side.reader, norm });
             }
-            if let Some(taps) = taps.as_mut().filter(|taps| taps.positions.middle) {
+            if let Some(taps) = taps.as_mut().filter(|taps| taps.positions.middle && !low_rank_streams) {
                 if shape.sublayers.feed_forward.is_none() {
                     return Err("a draft taps the feed-forward of a lone mixer block".into());
                 }
@@ -1038,7 +1120,7 @@ fn block_graph<'a, G: GraphDraft + 'a>(
                     taps.tap(graph, &mixed.rows)?
                 });
             }
-            (Some(mixed), state_ports)
+            (Some(mixed), shortcut_input, pre_front, state_ports)
         }
     };
     // The output forms the next block's operand under that block's input
@@ -1052,11 +1134,21 @@ fn block_graph<'a, G: GraphDraft + 'a>(
             Ok::<_, GraphError>((side, CarryPorts { carry, forms: side.reader, norm }, port))
         })
         .transpose()?;
-    let (output, step_inputs) = sublayers.feed_forward(
+    let routed_input = match (pre_front, shortcut_input.as_ref()) {
+        (Some(front), _) => crate::operators::routed::graph::RoutedInput::Prepared(Box::new(front)),
+        (None, Some(shortcut)) => crate::operators::routed::graph::RoutedInput::Shortcut(shortcut),
+        (None, None) => crate::operators::routed::graph::RoutedInput::Residual,
+    };
+    let block::FeedForwardOutput {
+        carry: output,
+        step_inputs,
+        mixed_input: ffn_input,
+    } = sublayers.feed_forward(
         graph,
         feed_forward,
         streams_entries,
         mixed,
+        routed_input,
         weights,
         constants,
         split.as_mut().map(SplitBuild::split),
@@ -1066,7 +1158,17 @@ fn block_graph<'a, G: GraphDraft + 'a>(
             norm: norm.tensor(),
             epsilon: side.epsilon(),
         }),
+        media_mask.as_ref().map(NativePort::tensor),
     )?;
+    if let Some(taps) = taps.as_mut().filter(|taps| taps.positions.middle && low_rank_streams) {
+        if shape.sublayers.feed_forward.is_none() {
+            return Err("a draft taps the feed-forward of a lone mixer block".into());
+        }
+        let input = ffn_input
+            .as_ref()
+            .ok_or("low-rank streams feed-forward produced no mixed tap input")?;
+        taps.ports.middle = Some(taps.tap(graph, input)?);
+    }
     let operand = operand.map(|(_, ports, _)| ports);
     let ports = StagePorts::Run(split.map(SplitBuild::into_ports));
     // A front ends before post-FFN sublayers: its output is the residual carry it mixed.
@@ -1078,6 +1180,7 @@ fn block_graph<'a, G: GraphDraft + 'a>(
             taps: taps.map(|taps| taps.ports),
             per_layer: None,
             ngram: None,
+            media_mask,
             step_inputs,
             ports,
             span: None,
@@ -1089,7 +1192,15 @@ fn block_graph<'a, G: GraphDraft + 'a>(
     let (output, per_layer) = sublayers.per_layer(graph, per_layer, output, weights, constants)?;
     // The n-gram input's windows follow the mixer's bank components, or are
     // the block's bank, over the slot tables it takes as inputs.
-    let (output, ngram) = sublayers.ngram(graph, ngram, &mut state_ports, output, weights, constants)?;
+    let (output, ngram) = sublayers.ngram(
+        graph,
+        ngram,
+        &mut state_ports,
+        output,
+        weights,
+        constants,
+        media_mask.as_ref().map(NativePort::tensor),
+    )?;
     let residual = shape.residual.then(|| output.clone());
     // The decoder's last block ends with its exit: a low-rank exit site,
     // whose partials the readout sums, or the collapse of Sinkhorn streams
@@ -1113,6 +1224,7 @@ fn block_graph<'a, G: GraphDraft + 'a>(
                 epsilon.f32(),
                 false,
                 weights,
+                constants,
             )?
             .partials;
             ResidualCarry::rows(partials)
@@ -1125,6 +1237,20 @@ fn block_graph<'a, G: GraphDraft + 'a>(
                 &carry,
                 exit,
                 rows.clone(),
+                constants,
+            )?)
+        }
+        (Some(ExitTopology::Static), Some(streams), Some(MixingEntries::Static(entries))) => {
+            ResidualCarry::rows(static_read(
+                graph,
+                entries.read_only,
+                planned,
+                WeightScope::Target,
+                WeightKind::HyperConnectionRead,
+                streams.clone(),
+                &carry.rows,
+                rows.clone(),
+                weights,
                 constants,
             )?)
         }
@@ -1145,6 +1271,7 @@ fn block_graph<'a, G: GraphDraft + 'a>(
         taps: taps.map(|taps| taps.ports),
         per_layer,
         ngram,
+        media_mask,
         step_inputs,
         ports,
         span,
@@ -1229,6 +1356,7 @@ fn checked_block_graph<G: ElementBoundDraft + 'static>(
                     .sublayers
                     .streams
                     .as_ref()
+                    .filter(|streams| streams.low_rank().is_none())
                     .map(|streams| (streams.streams, G::bind(&[][..]))),
                 positions,
             }),
@@ -1404,12 +1532,17 @@ pub(super) fn checked_block_graph_draft(
 struct PortAuditDraft {
     inner: NativeGraphMetadata,
     declared: std::collections::BTreeSet<u32>,
+    launches: Vec<(&'static str, Vec<(String, Dim)>)>,
 }
 
 #[cfg(test)]
 impl PortAuditDraft {
     fn new(backend: BackendName) -> Self {
-        Self { inner: NativeGraphMetadata::new(backend), declared: std::collections::BTreeSet::new() }
+        Self {
+            inner: NativeGraphMetadata::new(backend),
+            declared: std::collections::BTreeSet::new(),
+            launches: Vec::new(),
+        }
     }
 }
 
@@ -1433,6 +1566,12 @@ impl GraphDraft for PortAuditDraft {
         let port = GraphDraft::port(&mut self.inner, element, extents)?;
         self.declared.insert(port.ordinal());
         Ok(port)
+    }
+    fn local<D: Clone>(&mut self, element: Element, extents: &[D]) -> Result<NativePort, GraphError>
+    where
+        Dim: From<D>,
+    {
+        GraphDraft::local(&mut self.inner, element, extents)
     }
     fn local_for<'a, E: seismic::EntryContract + 'a>(
         &mut self,
@@ -1468,6 +1607,11 @@ impl GraphDraft for PortAuditDraft {
         dimensions: &[(&str, impl Clone + Into<Dim>)],
         args: E::WorkflowArgs<'_>,
     ) -> Result<E::WorkflowResults, GraphError> {
+        let dims = dimensions
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), value.clone().into()))
+            .collect();
+        self.launches.push((E::NAME, dims));
         GraphDraft::enqueue::<E>(&mut self.inner, entry, dimensions, args)
     }
     fn enqueue_under<'a, E: seismic::EntryContract + 'a>(
@@ -1489,6 +1633,14 @@ impl GraphDraft for PortAuditDraft {
     }
     fn store(&mut self, result: &WorkflowTensor, port: &NativePort) -> Result<(), GraphError> {
         GraphDraft::store(&mut self.inner, result, port)
+    }
+    fn store_slice(
+        &mut self,
+        result: &WorkflowTensor,
+        port: &NativePort,
+        leading_offset: u64,
+    ) -> Result<(), GraphError> {
+        GraphDraft::store_slice(&mut self.inner, result, port, leading_offset)
     }
     fn operand_carry(&mut self, rows: u64, width: &Dim, activation: Element) -> Result<OperandCarry, GraphError> {
         let carry = GraphDraft::operand_carry(&mut self.inner, rows, width, activation)?;
@@ -1548,6 +1700,69 @@ pub(super) fn checked_block_graph_audit_ports(
     checked_block_graph_audit_ports_and_parks(backend, slot, tap, inputs).map(|(draft, _)| draft)
 }
 
+/// Build the block graph for `inputs` and return its drafted launch names and
+/// dimension bindings (`(entry_name, [(dim_name, Dim)])`).
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+pub(super) fn checked_block_graph_launches(
+    backend: BackendName,
+    slot: TargetBlockProgramSlot,
+    tap: Option<(u64, TapPositions)>,
+    inputs: BlockGraphInputs<'_>,
+) -> Result<Vec<(&'static str, Vec<(String, Dim)>)>, GraphError> {
+    let entries = CheckedBlockEntries::new(inputs.state, backend, slot)?;
+    let mut graph = PortAuditDraft::new(backend);
+    let (mut weights, mut constants, mut banks, mut parks) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let use_unified = inputs.bank_unified_decode(backend);
+    let mut unified_decode = None;
+    let bank = layer_bank(
+        inputs.stage,
+        entries.bank.as_ref().map(CheckedBankEntries::entries::<PortAuditDraft>),
+        &mut banks,
+        &mut parks,
+        use_unified.then_some(&mut unified_decode),
+    );
+    let (shape, numbers) = inputs.constant_split(slot, &bank, tap, |_| Ok(()))?;
+    let planned = inputs.weights()?;
+    let rows = &numbers.sublayers.rows;
+    let hidden = numbers
+        .input
+        .clone()
+        .map(|carry| carry.try_map(|width| GraphDraft::port(&mut graph, Element::f32(), &[rows, &width])))
+        .transpose()?;
+    let tap_elements = [("A", shape.activation)];
+    let _ = block_graph(
+        &mut graph,
+        BlockEntries {
+            tap: shape.tap.map(|positions| TapEntry {
+                entry: &tap_elements[..],
+                collapse: numbers
+                    .sublayers
+                    .streams
+                    .as_ref()
+                    .filter(|streams| streams.low_rank().is_none())
+                    .map(|streams| (streams.streams, &[][..])),
+                positions,
+            }),
+            mixer: entries.mixer.entries()?,
+            feed_forward: FeedForwardGraph {
+                entries: entries.feed_forward.as_ref().map(block::CheckedFeedForwardEntries::entries::<PortAuditDraft>),
+                bank,
+            },
+            per_layer: entries.per_layer.as_ref().map(CheckedPerLayerEntries::entries::<PortAuditDraft>),
+            ngram: entries.ngram.as_ref().map(CheckedNGramEntries::entries::<PortAuditDraft>),
+            streams: entries.streams.as_ref().map(CheckedStreamsEntries::entries::<PortAuditDraft>),
+        },
+        hidden.as_ref().map(ResidualCarry::as_ref),
+        &shape,
+        &numbers,
+        &planned,
+        &mut weights,
+        &mut constants,
+    )?;
+    Ok(graph.launches)
+}
+
 /// Build the block graph for `inputs`, verifying every external/input port is
 /// bound at runtime, and return both the metadata draft and its ordered park
 /// and publication timeline entries.
@@ -1589,6 +1804,7 @@ pub(super) fn checked_block_graph_audit_ports_and_parks(
                     .sublayers
                     .streams
                     .as_ref()
+                    .filter(|streams| streams.low_rank().is_none())
                     .map(|streams| (streams.streams, &[][..])),
                 positions,
             }),
@@ -1655,6 +1871,7 @@ pub(super) fn checked_block_graph_audit_ports_and_parks(
         back_sources,
         file_sources,
         ready_slot,
+        front_done: _,
         land_gate: _,
         host_done: _,
         completed_gen: _,
@@ -1678,10 +1895,14 @@ pub(super) fn checked_block_graph_audit_ports_and_parks(
         bound.insert(history.read.visible.ordinal());
         bound.insert(history.read.fresh.ordinal());
         if let Some(idx) = &history.indexer {
-            bound.insert(idx.planes.window_keys.ordinal());
-            bound.insert(idx.planes.window_coordinates.ordinal());
+            if let Some(win) = &idx.planes.window {
+                bound.insert(win.keys.ordinal());
+                bound.insert(win.coordinates.ordinal());
+            }
             bound.insert(idx.planes.block_keys.ordinal());
-            bound.insert(idx.tables.window_visible.ordinal());
+            if let Some(win) = &idx.tables.window {
+                bound.insert(win.visible.ordinal());
+            }
         }
         if let Some(p) = &history.picked {
             bound.insert(p.picks.ordinal());
@@ -1710,6 +1931,9 @@ pub(super) fn checked_block_graph_audit_ports_and_parks(
     }
     if let Some(ngram) = &parts.ngram {
         bound.insert(ngram.tokens.ordinal());
+    }
+    if let Some(p) = &parts.media_mask {
+        bound.insert(p.ordinal());
     }
     if let Some(step) = &parts.step_inputs {
         bound.insert(step.sequence.ordinal());

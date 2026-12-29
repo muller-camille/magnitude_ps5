@@ -1004,7 +1004,9 @@ pub(crate) struct DomainRows {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct HeadHistoryGeometry {
     pub tokens: DomainRows,
-    pub indexer: Option<[DomainRows; 2]>,
+    /// Optional indexer domains: optional pending-key Window (`None` at rate 1)
+    /// and unit-key Block.
+    pub indexer: Option<(Option<DomainRows>, DomainRows)>,
     pub span_limit: usize,
 }
 
@@ -1114,14 +1116,30 @@ impl StateStorePlan {
             .map_err(|error| error.to_string())
     }
 
-    /// The raw keys' (Window) and block keys' (Block) domains of target
-    /// block `block`'s indexer over its token rows
+    /// The optional raw keys' (Window, absent at rate 1) and block keys'
+    /// (Block) domains of target block `block`'s indexer over its token rows
     /// (`LayerRef::IndexKeys { block, part: 0 }`). `None` for a block
     /// without one.
-    pub fn indexer_history(&self, block: u32) -> Option<(&HistoryStorePlan, &HistoryStorePlan)> {
+    pub fn indexer_history(
+        &self,
+        block: u32,
+    ) -> Option<(Option<&HistoryStorePlan>, &HistoryStorePlan)> {
         let layer = LayerRef::IndexKeys { block, part: 0 };
         let find = |blocks: bool| self.produced_domain(layer, blocks).map(|(_, store)| store);
-        Some((find(false)?, find(true)?))
+        Some((find(false), find(true)?))
+    }
+
+    /// The `(window_domain, block_domain)` IDs of target block `block`'s
+    /// source-0 indexer (`LayerRef::IndexKeys { block, part: 0 }`).
+    /// `window_domain` is `None` at rate 1 (`Pool::Identity`).
+    pub fn indexer_domain_ids(
+        &self,
+        block: u32,
+    ) -> Option<(Option<HistoryDomainId>, HistoryDomainId)> {
+        let layer = LayerRef::IndexKeys { block, part: 0 };
+        let window = self.produced_domain(layer, false).map(|(id, _)| HistoryDomainId(id));
+        let blocks = HistoryDomainId(self.produced_domain(layer, true)?.0);
+        Some((window, blocks))
     }
 
     /// The domains of target block `block`'s pooled source `part`
@@ -1179,6 +1197,29 @@ impl StateStorePlan {
     /// The history a causal draft head's graphs bind: its own token rows and,
     /// when its attention selects, its indexer's two domains. The store
     /// holds nothing else.
+    /// Finite sliding-window bound (`Some(max_rows)`, e.g. `Some(128)` for
+    /// DeepSeek-V4.1 DSpark) when this store has zero recurrent components and
+    /// every non-shared history domain is a finite `HistoryDomainKind::Window`.
+    /// Returns `None` when the store keeps recurrent state or any layer attends
+    /// unbounded full/block history (`HistoryDomainKind::Token | Block`).
+    pub fn finite_window(&self) -> Option<usize> {
+        if !self.recurrent_components.is_empty() {
+            return None;
+        }
+        let mut max_window: Option<usize> = None;
+        for domain in &self.domains {
+            match domain.kind {
+                magnitude_state::HistoryDomainKind::Window { rows } => {
+                    max_window = Some(max_window.map_or(rows, |cur| cur.max(rows)));
+                }
+                magnitude_state::HistoryDomainKind::Shared { .. } => {}
+                magnitude_state::HistoryDomainKind::Token
+                | magnitude_state::HistoryDomainKind::Block { .. } => return None,
+            }
+        }
+        max_window
+    }
+
     pub(crate) fn head_geometry(&self) -> Result<HeadHistoryGeometry, String> {
         let rows = |read: usize, store: &HistoryStorePlan| -> Result<DomainRows, String> {
             Ok(DomainRows {
@@ -1195,12 +1236,18 @@ impl StateStorePlan {
             self.produced_domain(LayerRef::HeadIndexKeys { block: 0, part: 0 }, true),
         ) {
             (Some((window, pending)), Some((blocks, units))) => {
-                Some([rows(window, pending)?, rows(blocks, units)?])
+                Some((Some(rows(window, pending)?), rows(blocks, units)?))
             }
+            (None, Some((blocks, units))) => Some((None, rows(blocks, units)?)),
             (None, None) => None,
-            _ => return Err("a head's indexer keeps one of its two domains".into()),
+            (Some(_), None) => return Err("a head's indexer keeps a Window domain without a Block domain".into()),
         };
-        let kept = 1 + 2 * usize::from(indexer.is_some());
+        let kept = 1
+            + match indexer {
+                Some((Some(_), _)) => 2,
+                Some((None, _)) => 1,
+                None => 0,
+            };
         if self.domains.len() != kept {
             return Err(format!(
                 "a head's store has {} history domains where its block's attention keeps {kept}",
@@ -1474,6 +1521,11 @@ pub struct ResourcePlan {
     request_slot_bytes: u64,
     bytes: ResourceBytes,
     target_graph: NativeGraphCharge,
+    /// Target elastic prefill workspace arena required at this plan's pass
+    /// (`0` when covered by the shared startup workspace arena). Included in
+    /// [`Self::largest_single_allocation`] so `ExecutionPlanDraft::admit`
+    /// enforces the exact same single-allocation invariant as `MemoryBudget::fit`.
+    target_prefill_arena_bytes: u64,
     target_readout_graph: NativeGraphCharge,
     target_readout_chunk_graph: NativeGraphCharge,
     head_graph: Option<NativeGraphCharge>,
@@ -1494,6 +1546,11 @@ impl ResourcePlan {
     }
     pub fn head_state(&self) -> Option<&StateStorePlan> {
         self.head_state.as_ref()
+    }
+
+    /// Finite sliding-window bound of `head_state` ([`StateStorePlan::finite_window`]).
+    pub fn head_window(&self) -> Option<usize> {
+        self.head_state.as_ref().and_then(StateStorePlan::finite_window)
     }
     pub fn retained_entry_bytes(&self) -> u64 {
         self.retained_entry_bytes
@@ -1528,10 +1585,10 @@ impl ResourcePlan {
     }
 
     /// Largest single device/upload allocation required by this resource plan's
-    /// workspace arenas (shared startup arena and standalone vision arena),
-    /// graph slots/regions, and state stores.
+    /// workspace arenas (shared startup arena, elastic target prefill arena,
+    /// and standalone vision arena), graph slots/regions, and state stores.
     pub fn largest_single_allocation(&self) -> Result<u64, String> {
-        let mut largest = self.arena_bytes();
+        let mut largest = self.arena_bytes().max(self.target_prefill_arena_bytes);
         if let Some(vision) = &self.vision_graph {
             largest = largest.max(vision.workspace_bytes);
         }
@@ -1584,6 +1641,89 @@ impl ResourcePlan {
         let bytes = graph_cost
             .bytes(census)
             .ok_or_else(|| "the startup graphs' memory overflows".to_owned())?;
+        Ok(crate::memory::ClaimDemand {
+            device: bytes.device,
+            upload: bytes.upload,
+            ..crate::memory::ClaimDemand::default()
+        })
+    }
+
+    /// Recorded-graph [`seismic::GraphCensus`] budget for one rank of a sharded
+    /// multi-GPU load across all layers of `decoder`: concurrent row-class
+    /// `SlotGraphs`, whole-step decode `WholeStepGraphHold`s, and one
+    /// `CachedWholePrefill` multi-lane DAG (`1×M` or `2×M/2`).
+    pub fn sharded_recorded_graph_census(
+        decoder: &magnitude_family_contracts::Decoder,
+    ) -> Result<seismic::GraphCensus, String> {
+        const ROW_CLASSES: u64 = 3;
+        const DECODE_WHOLE_STEP_CLASSES: u64 = 2;
+        const DECODE_WHOLE_STEP_VARIANTS: u64 = 2;
+        const ARGUMENT_BYTES_PER_LAUNCH: u64 = 128;
+        const LARGEST_ARGUMENT_BYTES: u64 = 256;
+
+        let sublayers: u64 = decoder
+            .blocks
+            .iter()
+            .map(|b| u64::try_from(b.sublayers.len().max(1)).unwrap_or(u64::MAX))
+            .try_fold(0u64, u64::checked_add)
+            .ok_or_else(|| "sharded sublayer count overflows".to_owned())?
+            .max(1);
+
+        let slot_graphs = sublayers
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(8))
+            .and_then(|per_class| per_class.checked_mul(ROW_CLASSES))
+            .ok_or_else(|| "sharded slot graph count overflows".to_owned())?;
+        let slot_launches = sublayers
+            .checked_mul(20)
+            .and_then(|n| n.checked_add(16))
+            .and_then(|per_class| per_class.checked_mul(ROW_CLASSES))
+            .ok_or_else(|| "sharded slot launch count overflows".to_owned())?;
+
+        let decode_ws_graphs = DECODE_WHOLE_STEP_CLASSES * DECODE_WHOLE_STEP_VARIANTS;
+        let decode_ws_launches = sublayers
+            .checked_mul(24)
+            .and_then(|n| n.checked_add(16))
+            .and_then(|per_graph| per_graph.checked_mul(decode_ws_graphs))
+            .ok_or_else(|| "sharded whole-step decode launch count overflows".to_owned())?;
+
+        let prefill_dag_graphs = 1u64;
+        let prefill_dag_launches = sublayers
+            .checked_mul(68)
+            .and_then(|n| n.checked_add(64))
+            .ok_or_else(|| "sharded whole-step prefill launch count overflows".to_owned())?;
+
+        let graphs = slot_graphs
+            .checked_add(decode_ws_graphs)
+            .and_then(|n| n.checked_add(prefill_dag_graphs))
+            .ok_or_else(|| "sharded total graph count overflows".to_owned())?;
+        let launches = slot_launches
+            .checked_add(decode_ws_launches)
+            .and_then(|n| n.checked_add(prefill_dag_launches))
+            .ok_or_else(|| "sharded total launch count overflows".to_owned())?;
+        let arguments = launches
+            .checked_mul(ARGUMENT_BYTES_PER_LAUNCH)
+            .ok_or_else(|| "sharded graph argument bytes overflow".to_owned())?;
+
+        Ok(seismic::GraphCensus {
+            graphs,
+            launches,
+            arguments,
+            largest: LARGEST_ARGUMENT_BYTES,
+        })
+    }
+
+    /// Recorded-graph VRAM/upload demand on a sharded rank of `graph_cost`
+    /// (`0` for [`seismic::GraphCost::None`]), reserved before elastic
+    /// `ExpertBank` sizing so bank slots never starve CUDA/Vulkan graphs.
+    pub fn sharded_recorded_graph_demand(
+        decoder: &magnitude_family_contracts::Decoder,
+        graph_cost: seismic::GraphCost,
+    ) -> Result<crate::memory::ClaimDemand, String> {
+        let census = Self::sharded_recorded_graph_census(decoder)?;
+        let bytes = graph_cost
+            .bytes(census)
+            .ok_or_else(|| "the sharded rank graphs' memory overflows".to_owned())?;
         Ok(crate::memory::ClaimDemand {
             device: bytes.device,
             upload: bytes.upload,
@@ -1656,6 +1796,7 @@ impl ResourcePlan {
                 scratch: 0,
             },
             target_graph: empty_graph.clone(),
+            target_prefill_arena_bytes: 0,
             target_readout_graph: empty_graph.clone(),
             target_readout_chunk_graph: empty_graph.clone(),
             head_graph: None,
@@ -1793,7 +1934,7 @@ impl StateResourcePlan {
         )
         .opening(1);
         let opening_history = crate::memory::ledger::LoadShape::of_states(target_state, head_state)
-            .state_bytes(opening_rows);
+            .history_state_bytes(opening_rows);
         let history_slabs = opening_history.max(initial_history);
         if target_state.recurrent_granule.is_some() {
             target_state
@@ -1814,6 +1955,113 @@ impl StateResourcePlan {
 
     pub fn head_state(&self) -> Option<&StateStorePlan> {
         self.head_state.as_ref()
+    }
+
+    /// Finite sliding-window bound of `head_state` ([`StateStorePlan::finite_window`]).
+    pub fn head_window(&self) -> Option<usize> {
+        self.head_state.as_ref().and_then(StateStorePlan::finite_window)
+    }
+
+    /// Unsharded rank-0 workload state bytes owned by `head_state` (speculative
+    /// drafter KV/state), returning `0` when no head state store exists.
+    pub fn head_workload_state_bytes(&self) -> Result<u64, String> {
+        let Some(head) = self.head_state.as_ref() else {
+            return Ok(0);
+        };
+        let fit_depth = self.definition.decoder.context_limit;
+        let conversations = self.limits.conversations.get() as u64;
+        let slabs = crate::memory::ledger::StoreShape::of(head)
+            .history_state_bytes(conversations, fit_depth)
+            .map_err(|error| error.to_string())?;
+        let tables = head.table_bytes()?;
+        let bytes = head
+            .slab_charge(slabs)?
+            .checked_add(tables)
+            .ok_or_else(|| "head workload state bytes overflow".to_owned())?;
+        Ok(bytes.min(self.capacity.workload_state_bytes))
+    }
+
+    /// Clamp `target_state.bank_capacity` element-wise down to `min_capacity`
+    /// and invalidate cached slab layout derived under a larger capacity so
+    /// heterogeneous/asymmetric sharded ranks construct `MeshStateStore` with
+    /// matching `BankCapacity`.
+    pub fn clamp_bank_capacity(&mut self, min_capacity: BankCapacity) -> Result<(), String> {
+        let current = self.target_state.bank_capacity;
+        let clamped = BankCapacity {
+            active: current.active.min(min_capacity.active),
+            in_flight: current.in_flight.min(min_capacity.in_flight),
+            retained: current.retained.min(min_capacity.retained),
+        }
+        .validated()
+        .map_err(|error| format!("invalid clamped BankCapacity: {error}"))?;
+        if clamped != current {
+            self.target_state.bank_capacity = clamped;
+            self.target_state.cached_bank_slab = BankSlabCache::default();
+            let bank_count = clamped.storage_total().map_err(|error| error.to_string())?;
+            self.target_state.recurrent_pool_bytes = self
+                .target_state
+                .recurrent_bank_bytes
+                .checked_mul(
+                    u64::try_from(bank_count).map_err(|_| "bank capacity exceeds u64".to_owned())?,
+                )
+                .ok_or_else(|| "recurrent bank allocation byte count overflow".to_owned())?;
+            self.recurrent_banks_bytes = self.target_state.startup_bank_slab_bytes()?;
+            self.capacity.live_requests = clamped.active;
+        }
+        Ok(())
+    }
+
+    /// Clamp every stored history domain's reserved `logical_rows` (`domains[d].rows`)
+    /// down to `min_domain_rows[d]` so heterogeneous/asymmetric sharded ranks
+    /// construct `MeshStateStore` with matching per-domain logical capacity.
+    ///
+    /// Preserves every `HistoryDomainLayout::Shared` entry at `0` logical rows
+    /// and verifies each clamped stored domain remains at least its row limit
+    /// and aligned to whole pages (`page_rows`).
+    pub fn clamp_history_rows(&mut self, min_domain_rows: &[usize]) -> Result<(), String> {
+        if min_domain_rows.len() != self.target_state.domains.len() {
+            return Err(format!(
+                "clamped history domain count {} disagrees with plan's {} stored domains",
+                min_domain_rows.len(),
+                self.target_state.domains.len(),
+            ));
+        }
+        let context = self.target_state.context_rows;
+        let max_advance = self.target_state.max_advance;
+        let mut domain_index = 0usize;
+        for plan in &mut self.target_state.history {
+            if matches!(plan.layout, HistoryDomainLayout::Shared { .. }) {
+                continue;
+            }
+            let domain = &mut self.target_state.domains[domain_index];
+            let clamped = domain.rows.min(min_domain_rows[domain_index]);
+            let row_limit = domain
+                .kind
+                .row_limit(context, max_advance)
+                .map_err(|error| error.to_string())?;
+            let page_rows = domain.page_rows as usize;
+            if clamped < row_limit || page_rows == 0 || !clamped.is_multiple_of(page_rows) {
+                return Err(format!(
+                    "invalid clamped history rows {clamped} for domain {domain_index} \
+                     (row_limit={row_limit}, page_rows={page_rows})",
+                ));
+            }
+            if clamped != domain.rows {
+                plan.logical_rows = clamped;
+                domain.rows = clamped;
+                if matches!(domain.kind, HistoryDomainKind::Token) {
+                    self.capacity.history_rows = self.capacity.history_rows.min(clamped);
+                }
+            }
+            domain_index += 1;
+        }
+        if domain_index != self.target_state.domains.len() {
+            return Err(format!(
+                "stored history domain count mismatch: walked {domain_index}, expected {}",
+                self.target_state.domains.len(),
+            ));
+        }
+        Ok(())
     }
 
     /// Consume this plan into its context-invariant layout parts for sizing
@@ -2139,7 +2387,7 @@ impl ResourcePlanner {
         let mut workload_history_slabs = 0u64;
         for store in std::iter::once(&target_state).chain(head_state.as_ref()) {
             let slabs = crate::memory::ledger::StoreShape::of(store)
-                .state_bytes(conversations, fit_depth)
+                .history_state_bytes(conversations, fit_depth)
                 .map_err(|error| error.to_string())?;
             workload_history_slabs = workload_history_slabs.checked_add(slabs).ok_or("state fit charge overflows")?;
         }
@@ -2259,6 +2507,45 @@ impl ResourcePlanner {
         ))
     }
 
+    /// `((workload_state_bytes, startup_state_bytes), largest_single_allocation)`
+    /// for pre-derived state layouts at `context_limit`, avoiding
+    /// `ModelDefinition` cloning and `ModelStateLayout::derive`.
+    pub(crate) fn state_bytes_and_largest_allocation_from_layout(
+        target_history: &[HistoryDomainLayout],
+        target_recurrent: &[ComponentSpec],
+        head_history: &[HistoryDomainLayout],
+        context_limit: u64,
+        method: PlannedMethod,
+        limits: ResourceLimits,
+        capacity_bytes: ResourceCapacity,
+        seeded_banks: Option<(u64, u32)>,
+    ) -> Result<((u64, u64), u64), String> {
+        let planned = Self::plan_state_from_layout(
+            target_history.to_vec(),
+            target_recurrent.to_vec(),
+            head_history.to_vec(),
+            context_limit,
+            method,
+            limits,
+            capacity_bytes,
+            seeded_banks,
+        )?;
+        let target_largest = planned.target_state.largest_single_allocation()?;
+        let head_largest = planned
+            .head_state
+            .as_ref()
+            .map(StateStorePlan::largest_single_allocation)
+            .transpose()?
+            .unwrap_or(0);
+        Ok((
+            (
+                planned.capacity.workload_state_bytes,
+                startup_state_bytes(planned.history_bytes, planned.recurrent_banks_bytes)?,
+            ),
+            target_largest.max(head_largest),
+        ))
+    }
+
     /// `(workload_state_bytes, startup_state_bytes)` for pre-derived state
     /// layouts at `context_limit`, avoiding `ModelDefinition` cloning and
     /// `ModelStateLayout::derive`.
@@ -2272,20 +2559,79 @@ impl ResourcePlanner {
         capacity_bytes: ResourceCapacity,
         seeded_banks: Option<(u64, u32)>,
     ) -> Result<(u64, u64), String> {
-        let planned = Self::plan_state_from_layout(
-            target_history.to_vec(),
-            target_recurrent.to_vec(),
-            head_history.to_vec(),
+        let (bytes, _) = Self::state_bytes_and_largest_allocation_from_layout(
+            target_history,
+            target_recurrent,
+            head_history,
             context_limit,
             method,
             limits,
             capacity_bytes,
             seeded_banks,
         )?;
-        Ok((
-            planned.capacity.workload_state_bytes,
-            startup_state_bytes(planned.history_bytes, planned.recurrent_banks_bytes)?,
-        ))
+        Ok(bytes)
+    }
+
+    /// Incremental device pool-block bytes demanded by a single sequence
+    /// running a prompt chain of `places` launches in `Window` history domains
+    /// beyond what `state_bytes` prices for a 1-launch advance.
+    ///
+    /// Uses the same `history_granule_parts`, `seismic::block_bytes`, and
+    /// [`magnitude_state::chained_window_state_bytes`] rules as
+    /// [`Self::plan_state_from_layout`]. Returns `0` for `places <= 1` or
+    /// layouts without `Window` history domains.
+    pub(crate) fn chained_window_state_bytes_from_layout(
+        target_history: &[HistoryDomainLayout],
+        head_history: &[HistoryDomainLayout],
+        context_limit: u64,
+        limits: ResourceLimits,
+        capacity_bytes: ResourceCapacity,
+        places: usize,
+    ) -> Result<u64, String> {
+        if places <= 1 {
+            return Ok(0);
+        }
+        let has_window = target_history
+            .iter()
+            .chain(head_history)
+            .any(|domain| matches!(domain.kind(), HistoryDomainKind::Window { .. }));
+        if !has_window {
+            return Ok(0);
+        }
+        validate_state_inputs(limits, capacity_bytes)?;
+        let context = state_context(context_limit)?;
+        let max_advance = limits.max_launch_rows;
+        let granule = history_granule_parts(target_history, head_history, context, max_advance)?;
+        let target_extra = magnitude_state::chained_window_state_bytes(
+            target_history,
+            context,
+            max_advance,
+            granule,
+            places,
+        )
+        .map_err(|error| error.to_string())?;
+        let head_extra = magnitude_state::chained_window_state_bytes(
+            head_history,
+            context,
+            max_advance,
+            granule,
+            places,
+        )
+        .map_err(|error| error.to_string())?;
+        let extra_slabs = target_extra
+            .checked_add(head_extra)
+            .ok_or_else(|| "chained window state bytes overflow".to_owned())?;
+        if extra_slabs == 0 {
+            return Ok(0);
+        }
+        let block = seismic::block_bytes(seismic::BlockSizing {
+            granule,
+            allocations: capacity_bytes.allocations,
+        })
+        .map_err(|error| format!("the state pool's blocks: {error:?}"))?;
+        block
+            .charge(granule, extra_slabs.div_ceil(granule))
+            .ok_or_else(|| "chained window state block charge overflows".to_owned())
     }
 
     pub fn plan_with_state(
@@ -2396,6 +2742,14 @@ impl ResourcePlanner {
                 workspace(state_graphs.family()),
             );
         }
+        let covered_workspace = if target_graph.workspace_bytes > 0 {
+            arena_bytes(&charges).max(target_graph.workspace_bytes)
+        } else {
+            0
+        };
+        let target_places = load.expert_bank().map_or(1, |bank| bank.pass.get());
+        let target_prefill_arena_bytes =
+            target_graphs.prefill_arena_bytes_beyond(target_places, covered_workspace);
         ResourcePlan {
             domain_capacity_bytes: state.capacity_bytes.domain_bytes,
             capacity: state.capacity,
@@ -2405,6 +2759,7 @@ impl ResourcePlanner {
             request_slot_bytes: state.request_slot_bytes,
             bytes,
             target_graph,
+            target_prefill_arena_bytes,
             target_readout_graph,
             target_readout_chunk_graph,
             head_graph,
@@ -2412,6 +2767,49 @@ impl ResourcePlanner {
             state_graph,
         }
         .validate()
+    }
+
+    /// Minimal [`ResourcePlan`] for a single rank of a sharded multi-GPU load
+    /// whose per-sublayer graphs are managed directly by `ShardedMeshExecutor`.
+    pub fn plan_sharded(state: StateResourcePlan) -> Result<ResourcePlan, String> {
+        let [target_weights, head_weights, vision_weights] =
+            weight_bytes_by_component(&state.load)?;
+        let empty = NativeGraphCharge {
+            workspace_bytes: 0,
+            sync_bytes: 0,
+            output_bytes: 0,
+            upload_regions: Vec::new(),
+            mirrors_upload: false,
+            activations: 0,
+            output_slots: 0,
+            committed_bytes: 0,
+            graphs: seismic::LaunchGraphs::default(),
+        };
+        let bytes = ResourceBytes {
+            target_weights,
+            head_weights,
+            vision_weights,
+            history: state.history_bytes,
+            recurrent_banks: state.recurrent_banks_bytes,
+            prepared_programs: crate::AttestedPrograms::DEVICE_BYTES,
+            scratch: 0,
+        };
+        Ok(ResourcePlan {
+            domain_capacity_bytes: state.capacity_bytes.domain_bytes,
+            capacity: state.capacity,
+            target_state: state.target_state,
+            head_state: state.head_state,
+            retained_entry_bytes: state.retained_entry_bytes,
+            request_slot_bytes: state.request_slot_bytes,
+            bytes,
+            target_graph: empty.clone(),
+            target_prefill_arena_bytes: 0,
+            target_readout_graph: empty.clone(),
+            target_readout_chunk_graph: empty.clone(),
+            head_graph: None,
+            vision_graph: None,
+            state_graph: empty,
+        })
     }
 }
 
@@ -2448,6 +2846,25 @@ impl HistoryRows {
     }
 }
 
+/// The KV codec a model's drafter history uses: causal prediction heads
+/// (embedded MTP) run full-context causal attention over their own KV history
+/// with the same attention path as target decoder layers, so they share the
+/// target `codec` (avoiding a ~3x BF16 history surcharge at long contexts).
+/// Separate draft models (DFlash/DSpark) keep dense KV.
+pub(crate) fn drafter_kv_codec(definition: &ModelDefinition, codec: KvCodec) -> KvCodec {
+    match &definition.head {
+        Some(head)
+            if matches!(
+                crate::operators::head_form(head, &definition.decoder),
+                Ok(crate::operators::HeadForm::Causal)
+            ) =>
+        {
+            codec
+        }
+        _ => KvCodec::Dense,
+    }
+}
+
 /// The state layout of a load of `definition` planned as `load`, `method`
 /// and `codec`: its drafter's history where the load holds a head.
 fn state_layout(
@@ -2461,7 +2878,13 @@ fn state_layout(
     } else {
         Vec::new()
     };
-    ModelStateLayout::derive(&definition.decoder, &drafter, codec, method.draft_rows())
+    ModelStateLayout::derive_with_drafter_codec(
+        &definition.decoder,
+        &drafter,
+        codec,
+        drafter_kv_codec(definition, codec),
+        method.draft_rows(),
+    )
 }
 
 /// The context a load's state stores hold for a request.
@@ -2765,19 +3188,22 @@ mod slab_plan_tests {
         assert_eq!(plan.slab_charge(4 * granule).unwrap(), 2 * (3 * GRANULE + (1 << 20)));
 
         let history_depth = u64::from(plan.domains[0].slab_rows) + 1;
-        let slabs = |conversations| {
-            crate::memory::ledger::StoreShape::of(&plan)
-                .state_bytes(conversations, history_depth)
+        let shape = crate::memory::ledger::StoreShape::of(&plan);
+        let history_slabs = |conversations| {
+            shape
+                .history_state_bytes(conversations, history_depth)
                 .unwrap()
         };
-        assert_eq!(slabs(1), 2 * granule);
+        assert_eq!(history_slabs(1), 2 * granule);
+        // `StoreShape::state_bytes` includes recurrent bank slabs alongside history slabs.
+        assert_eq!(shape.recurrent_state_bytes(1, history_depth), granule);
+        assert_eq!(shape.state_bytes(1, history_depth).unwrap(), 3 * granule);
         // Each conversation's rows in pages of its own, slabs over them all.
         let page = u64::from(plan.domains[0].page_rows);
         let slab = u64::from(plan.domains[0].slab_rows);
-        assert_eq!(
-            slabs(3),
-            (3 * history_depth.div_ceil(page) * page).div_ceil(slab) * granule
-        );
+        let expected_3_history = (3 * history_depth.div_ceil(page) * page).div_ceil(slab) * granule;
+        assert_eq!(history_slabs(3), expected_3_history);
+        assert_eq!(shape.state_bytes(3, history_depth).unwrap(), expected_3_history + granule);
         assert_eq!(
             plan.bank_bytes_at_count(5).unwrap(),
             banks.address_table_bytes + 2 * granule
@@ -3079,6 +3505,8 @@ mod slab_plan_tests {
             allocations: seismic::NativeAllocations {
                 least: 0,
                 granularity: 2 << 20,
+                max_allocation: u64::MAX,
+                target_pool_objects: 0,
             },
         };
         for (label, recurrent) in [
@@ -3117,7 +3545,7 @@ mod slab_plan_tests {
             )
             .opening(1);
             let unrounded_history = shape
-                .state_bytes(warmup_rows)
+                .history_state_bytes(warmup_rows)
                 .max(ts.startup_history_slab_bytes().unwrap());
             let initial_banks = ts.startup_bank_slab_bytes().unwrap();
             let expected_slot = if ts.recurrent_granule.is_some() {
@@ -3202,6 +3630,7 @@ mod slab_plan_tests {
                 scratch: 0,
             },
             target_graph,
+            target_prefill_arena_bytes: 0,
             target_readout_graph: empty_graph.clone(),
             target_readout_chunk_graph: empty_graph.clone(),
             head_graph: None,
@@ -3230,6 +3659,39 @@ mod slab_plan_tests {
             "expected >100 MB CUDA graph reserve, got {}",
             demand.device
         );
+    }
+
+    #[test]
+    fn sharded_recorded_graph_demand_scales_through_96_layers_for_cuda_and_vulkan() {
+        let mut decoder_48 = crate::fixtures::tiny_definition().decoder;
+        let sample_block = decoder_48.blocks[0].clone();
+        decoder_48.blocks = vec![sample_block.clone(); 48];
+
+        let mut decoder_96 = decoder_48.clone();
+        decoder_96.blocks = vec![sample_block; 96];
+
+        assert_eq!(
+            ResourcePlan::sharded_recorded_graph_demand(&decoder_96, seismic::GraphCost::None)
+                .unwrap(),
+            crate::memory::ClaimDemand::default()
+        );
+
+        let cuda_cost = seismic::GraphCost::Pooled {
+            graph: 114_200,
+            launch: 2_514,
+            granule: 2 << 20,
+        };
+        let d48 = ResourcePlan::sharded_recorded_graph_demand(&decoder_48, cuda_cost).unwrap();
+        let d96 = ResourcePlan::sharded_recorded_graph_demand(&decoder_96, cuda_cost).unwrap();
+        assert!(d48.device > 100_000_000 && d48.upload == 0, "48L reserve={d48:?}");
+        assert!(d96.device > d48.device && d96.upload == 0, "96L={d96:?} <= 48L={d48:?}");
+
+        let vulkan_cost = seismic::GraphCost::Chunked {
+            launch: 64,
+            chunk: 256 << 10,
+        };
+        let v48 = ResourcePlan::sharded_recorded_graph_demand(&decoder_48, vulkan_cost).unwrap();
+        assert!(v48.device > 0 && v48.upload > 0, "Vulkan reserve={v48:?}");
     }
 
     #[test]
@@ -3583,6 +4045,7 @@ mod slab_plan_tests {
                     scratch: workspace_bytes + charge.committed_bytes,
                 },
                 target_graph: charge.clone(),
+                target_prefill_arena_bytes: 0,
                 target_readout_graph: empty.clone(),
                 target_readout_chunk_graph: empty.clone(),
                 head_graph: None,

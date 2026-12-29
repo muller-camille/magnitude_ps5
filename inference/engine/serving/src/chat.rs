@@ -15,29 +15,34 @@ use magnitude_chat::output::{
     Completion, OutputEvent, OutputJournal, Progress, Termination, TimingSnapshot,
 };
 use magnitude_chat::request::{
-    AssistantTurn, Conversation, Entry, GenerationControls, OutputFormat, PromptCache,
-    SamplingControls, ToolCall, ToolDefinition, ToolExchange, ToolResultPart, Tools, UserPart,
+    AssistantTurn, Conversation, Entry, OutputFormat, PromptCache, ToolCall, ToolDefinition,
+    ToolExchange, ToolResultPart, Tools, UserPart,
 };
 use magnitude_chat::schema::JsonSchema;
 use magnitude_chat::{
-    ChatInput, EndOfGeneration, GenerationRequest, ReasoningIntent, ToolChoice,
-    reasoning::normalize_effort,
+    ChatInput, EndOfGeneration, ReasoningIntent, TokenId, ToolChoice, reasoning::normalize_effort,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value as JsonValue};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use utoipa::openapi::Ref;
-use utoipa::openapi::schema::AnyOfBuilder;
+use utoipa::openapi::schema::{AnyOfBuilder, ObjectBuilder, SchemaType, Type};
 use utoipa::{PartialSchema, ToSchema};
 
 use crate::error::{ApiError, ApiErrorBody, ErrorResponse, ServingError};
-use crate::sampling::{SamplingRequest, sampling};
+use crate::sampling::{
+    PreparedGenerationRequest, SamplingRequest, ValidatedSamplingRequest, validate_sampling,
+};
 use crate::source::{
-    GenerationEvent, GenerationStream, LoadProgress, ModelLoadDetails, ModelLoadProgress, ModelLoadStage,
+    GenerationEvent, GenerationStream, LoadProgress, ModelLoadDetails, ModelLoadProgress,
+    ModelLoadStage, ModelLookup, normalize_model,
 };
 use magnitude_engine::chat::AppliedTemplate;
-use crate::{Serving, include_progress, media, unix_timestamp, with_request_id};
+use crate::{
+    STREAM_KEEPALIVE_INTERVAL, Serving, include_progress, media, or_shutdown, shutdown_triggered,
+    unix_timestamp, until_shutdown, wire, with_request_id,
+};
 
 fn deserialize_bool_or_false<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
@@ -48,21 +53,13 @@ where
         .unwrap_or(false))
 }
 
-const fn default_true() -> bool {
-    true
-}
-
-const fn one() -> u32 {
-    1
-}
-
 pub use schema::{
     AllowedToolRequest, AllowedToolsChoiceRequest, AllowedToolsModeRequest, AllowedToolsRequest,
     AllowedToolsType, ApplyTemplateRequest, ApplyTemplateResponse, ChatCompletionChoice,
     ChatCompletionChunk, ChatCompletionMessage, ChatCompletionProgress, ChatCompletionRequest,
     ChatCompletionResponse, ChatContentPartRequest, ChatContentRequest, ChatMessageRequest,
-    ChatToolCallRequest, ChatToolRequest, ChunkChoice, ChunkDelta, ChunkFunctionDelta,
-    ChunkToolCall, CompletionFunctionCall, CompletionToolCall, CountResponse,
+    ChatReasoningRequest, ChatToolCallRequest, ChatToolRequest, ChunkChoice, ChunkDelta,
+    ChunkFunctionDelta, ChunkToolCall, CompletionFunctionCall, CompletionToolCall, CountResponse,
     FunctionDefinitionRequest, FunctionNameRequest, FunctionToolChoiceRequest, FunctionType,
     GrammarTriggerResponse, ImageUrlRequest, JsonSchemaRequest, NamedFunctionCallRequest,
     PromptTokensDetails, ReasoningEffortRequest, ResponseFormatRequest, StopRequest, StreamOptions,
@@ -153,9 +150,13 @@ mod schema {
         #[schema(nullable = false)]
         pub frequency_penalty: Option<f32>,
         #[schema(nullable = false)]
-        pub seed: Option<u32>,
+        pub seed: Option<i64>,
+        /// Token ids the model never selects, mapped to `-100`. No other bias
+        /// value is supported.
+        #[schema(nullable = false)]
+        pub logit_bias: Option<BTreeMap<String, f32>>,
         /// Only one choice is generated.
-        #[serde(default = "one")]
+        #[serde(default = "wire::one", deserialize_with = "wire::null_as_one")]
         #[schema(default = 1)]
         pub n: u32,
         #[schema(nullable = false)]
@@ -167,7 +168,11 @@ mod schema {
         #[schema(nullable = false)]
         pub store: Option<bool>,
         #[schema(nullable = false)]
+        pub reasoning: Option<ChatReasoningRequest>,
+        #[schema(nullable = false)]
         pub reasoning_effort: Option<ReasoningEffortRequest>,
+        #[schema(nullable = false)]
+        pub enable_thinking: Option<bool>,
         #[schema(nullable = false)]
         pub thinking_budget_tokens: Option<u32>,
         #[schema(nullable = false)]
@@ -176,11 +181,11 @@ mod schema {
         pub chat_template_kwargs: Option<BTreeMap<String, JsonValue>>,
         #[schema(nullable = false)]
         pub stop: Option<StopRequest>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "wire::null_as_default")]
         pub stream: bool,
         #[schema(nullable = false)]
         pub stream_options: Option<StreamOptions>,
-        #[serde(default = "default_true")]
+        #[serde(default = "wire::default_true", deserialize_with = "wire::null_as_true")]
         #[schema(default = true)]
         pub cache_prompt: bool,
         /// Confines prefix-cache sharing to requests with the same salt, as
@@ -200,26 +205,29 @@ mod schema {
     #[serde(tag = "role", rename_all = "lowercase")]
     pub enum ChatMessageRequest {
         System {
-            content: String,
+            content: ChatContentRequest,
         },
         Developer {
-            content: String,
+            content: ChatContentRequest,
         },
         User {
             content: ChatContentRequest,
         },
         Assistant {
-            #[schema(nullable = true)]
-            content: Option<String>,
+            #[serde(default)]
+            #[schema(schema_with = nullable_chat_content)]
+            content: Option<ChatContentRequest>,
             #[serde(default)]
             #[schema(nullable = false)]
             reasoning_content: Option<String>,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "wire::null_as_default")]
             tool_calls: Vec<ChatToolCallRequest>,
         },
         Tool {
             tool_call_id: String,
-            content: ChatContentRequest,
+            #[serde(default)]
+            #[schema(schema_with = nullable_chat_content)]
+            content: Option<ChatContentRequest>,
             #[schema(nullable = false)]
             #[allow(dead_code)]
             name: Option<String>,
@@ -233,10 +241,18 @@ mod schema {
         Parts(Vec<ChatContentPartRequest>),
     }
 
+    fn nullable_chat_content() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+        AnyOfBuilder::new()
+            .item(Ref::from_schema_name(ChatContentRequest::name()))
+            .item(ObjectBuilder::new().schema_type(SchemaType::Type(Type::Null)))
+            .into()
+    }
+
     #[derive(Debug, Deserialize, ToSchema)]
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum ChatContentPartRequest {
         Text { text: String },
+        Refusal { refusal: String },
         ImageUrl { image_url: ImageUrlRequest },
     }
 
@@ -271,7 +287,9 @@ mod schema {
         pub name: String,
         #[schema(nullable = false)]
         pub description: Option<String>,
-        pub parameters: JsonValue,
+        #[serde(default)]
+        #[schema(nullable = false)]
+        pub parameters: Option<JsonValue>,
         #[schema(nullable = false)]
         #[allow(dead_code)]
         pub strict: Option<bool>,
@@ -349,6 +367,16 @@ mod schema {
     pub struct ReasoningEffortRequest(pub String);
 
     #[derive(Debug, Deserialize, ToSchema)]
+    pub struct ChatReasoningRequest {
+        #[schema(nullable = false)]
+        pub effort: Option<ReasoningEffortRequest>,
+        #[schema(nullable = false)]
+        pub enabled: Option<bool>,
+        #[schema(nullable = false)]
+        pub max_tokens: Option<u32>,
+    }
+
+    #[derive(Debug, Deserialize, ToSchema)]
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum ResponseFormatRequest {
         Text,
@@ -361,7 +389,7 @@ mod schema {
     pub struct JsonSchemaRequest {
         pub name: String,
         pub schema: JsonValue,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "wire::null_as_default")]
         pub strict: bool,
     }
 
@@ -906,12 +934,15 @@ pub(crate) fn validate_apply_template_request(
         presence_penalty: None,
         frequency_penalty: None,
         seed: None,
+        logit_bias: None,
         n: 1,
         tools: request.tools,
         tool_choice: request.tool_choice,
         parallel_tool_calls: request.parallel_tool_calls,
         store: None,
+        reasoning: None,
         reasoning_effort: None,
+        enable_thinking: None,
         thinking_budget_tokens: None,
         response_format: request.response_format,
         chat_template_kwargs: request.chat_template_kwargs,
@@ -973,31 +1004,30 @@ pub(crate) struct ValidatedChatRequest {
     tools: Vec<ToolDefinition>,
     tool_choice: ToolChoice,
     parallel_tool_calls: bool,
+    reasoning: Option<ChatReasoningRequest>,
     reasoning_effort: Option<ReasoningEffortRequest>,
+    enable_thinking: Option<bool>,
     thinking_budget_tokens: Option<u32>,
     response_format: OutputFormat,
     template_args: BTreeMap<String, JsonValue>,
     stop: Vec<String>,
     max_tokens: Option<NonZeroU32>,
-    sampling: SamplingControls,
+    sampling: ValidatedSamplingRequest,
+    suppressed_tokens: BTreeSet<TokenId>,
     prompt_cache: PromptCache,
     ignore_eos: bool,
     pub(crate) delivery: ChatDelivery,
 }
 
 pub(crate) struct AdaptedChatRequest {
-    pub(crate) model: String,
-    pub(crate) request: GenerationRequest,
+    pub(crate) model: Option<String>,
+    pub(crate) request: PreparedGenerationRequest,
     pub(crate) delivery: ChatDelivery,
 }
 
 pub(crate) fn adapt_request(request: ChatCompletionRequest) -> Result<AdaptedChatRequest, ApiError> {
     let validated = validate_request(request)?;
-    let model = validated
-        .model
-        .clone()
-        .filter(|model| !model.is_empty())
-        .ok_or_else(|| ApiError::invalid("model is required"))?;
+    let model = normalize_model(validated.model.clone());
     let delivery = validated.delivery;
     let request = finalize_request(validated)?;
     Ok(AdaptedChatRequest {
@@ -1026,9 +1056,6 @@ pub(crate) fn validate_request(
     if request.messages.is_empty() {
         return Err(ApiError::invalid("messages must not be empty"));
     }
-    if request.model.as_deref().is_some_and(str::is_empty) {
-        return Err(ApiError::invalid("model must not be empty"));
-    }
     if request.max_tokens.is_some() && request.max_completion_tokens.is_some() {
         return Err(ApiError::invalid(
             "max_tokens and max_completion_tokens cannot both be set",
@@ -1042,7 +1069,7 @@ pub(crate) fn validate_request(
                 .ok_or_else(|| ApiError::invalid("max tokens must be greater than zero"))
         })
         .transpose()?;
-    let sampling = sampling(SamplingRequest {
+    let sampling = validate_sampling(SamplingRequest {
         temperature: request.temperature,
         top_p: request.top_p,
         top_k: request.top_k,
@@ -1052,6 +1079,7 @@ pub(crate) fn validate_request(
         frequency_penalty: request.frequency_penalty,
         seed: request.seed,
     })?;
+    let suppressed_tokens = suppressed_tokens(request.logit_bias.unwrap_or_default())?;
     // A request that does not cache its prompt shares nothing, so its salt
     // is moot once validated.
     let partition = cache_salt(request.cache_salt)?;
@@ -1089,26 +1117,50 @@ pub(crate) fn validate_request(
         tools,
         tool_choice,
         parallel_tool_calls: request.parallel_tool_calls.unwrap_or(true),
+        reasoning: request.reasoning,
         reasoning_effort: request.reasoning_effort,
+        enable_thinking: request.enable_thinking,
         thinking_budget_tokens: request.thinking_budget_tokens,
         response_format,
         template_args,
         stop,
         max_tokens,
         sampling,
+        suppressed_tokens,
         prompt_cache,
         ignore_eos: request.ignore_eos,
         delivery,
     })
 }
 
+/// The tokens a `logit_bias` map forbids. Only `-100` is supported: it is the
+/// one bias that excludes a token outright.
+fn suppressed_tokens(logit_bias: BTreeMap<String, f32>) -> Result<BTreeSet<TokenId>, ApiError> {
+    logit_bias
+        .into_iter()
+        .map(|(key, bias)| {
+            let token = key.parse().map(TokenId).map_err(|_| {
+                ApiError::invalid(format!("logit_bias key {key:?} is not a token id"))
+            })?;
+            if bias != -100.0 {
+                return Err(ApiError::invalid(format!(
+                    "logit_bias only supports -100, got {bias} for token {key}"
+                )));
+            }
+            Ok(token)
+        })
+        .collect()
+}
+
 pub(crate) fn finalize_request(
     mut validated: ValidatedChatRequest,
-) -> Result<GenerationRequest, ApiError> {
+) -> Result<PreparedGenerationRequest, ApiError> {
     let (reasoning, budget) = reasoning_intent(
         validated.reasoning_effort,
+        validated.reasoning,
+        validated.enable_thinking,
         validated.thinking_budget_tokens,
-        &validated.template_args,
+        &mut validated.template_args,
     )?;
     let tools = Tools::new(
         validated.tools,
@@ -1119,7 +1171,7 @@ pub(crate) fn finalize_request(
     let template_arguments = std::mem::take(&mut validated.template_args)
         .into_iter()
         .collect::<Map<_, _>>();
-    Ok(GenerationRequest {
+    Ok(PreparedGenerationRequest {
         input: ChatInput {
             conversation: validated.conversation,
             tools,
@@ -1127,22 +1179,23 @@ pub(crate) fn finalize_request(
             output: validated.response_format,
             template_arguments,
         },
-        controls: GenerationControls {
-            max_output_tokens: validated.max_tokens,
-            sampling: validated.sampling,
-            stops: validated.stop,
-            end_of_generation: if validated.ignore_eos {
-                EndOfGeneration::Suppress
-            } else {
-                EndOfGeneration::Stop
-            },
-            reasoning_budget: budget,
-            prompt_cache: validated.prompt_cache,
+        max_output_tokens: validated.max_tokens,
+        sampling: validated.sampling,
+        stops: validated.stop,
+        end_of_generation: if validated.ignore_eos {
+            EndOfGeneration::Suppress
+        } else {
+            EndOfGeneration::Stop
         },
+        reasoning_budget: budget,
+        suppressed_tokens: validated.suppressed_tokens,
+        prompt_cache: validated.prompt_cache,
     })
 }
 
-fn take_leading_instruction(messages: &mut VecDeque<ChatMessageRequest>) -> Option<String> {
+fn take_leading_instruction(
+    messages: &mut VecDeque<ChatMessageRequest>,
+) -> Option<ChatContentRequest> {
     match messages.pop_front()? {
         ChatMessageRequest::System { content } | ChatMessageRequest::Developer { content } => {
             Some(content)
@@ -1156,7 +1209,7 @@ fn take_leading_instruction(messages: &mut VecDeque<ChatMessageRequest>) -> Opti
 
 fn take_tool_result(
     messages: &mut VecDeque<ChatMessageRequest>,
-) -> Option<(String, ChatContentRequest)> {
+) -> Option<(String, Option<ChatContentRequest>)> {
     match messages.pop_front()? {
         ChatMessageRequest::Tool {
             tool_call_id,
@@ -1174,18 +1227,23 @@ fn chat_context(messages: Vec<ChatMessageRequest>) -> Result<Conversation, ApiEr
     let mut messages = VecDeque::from(messages);
     let mut instructions = Vec::new();
     while let Some(content) = take_leading_instruction(&mut messages) {
-        if !content.is_empty() {
-            instructions.push(content);
+        let text = text_content(content, false)?;
+        if !text.is_empty() {
+            instructions.push(text);
         }
     }
     let system = (!instructions.is_empty()).then(|| instructions.join("\n"));
     let mut entries = Vec::new();
     while let Some(message) = messages.pop_front() {
         match message {
-            ChatMessageRequest::System { .. } | ChatMessageRequest::Developer { .. } => {
-                return Err(ApiError::invalid(
-                    "system and developer messages must precede conversation entries",
-                ));
+            // Mid-conversation system/developer messages cannot live in the
+            // single leading system prompt, so project them into user entries
+            // at their original position (matching Anthropic and Responses).
+            ChatMessageRequest::System { content } | ChatMessageRequest::Developer { content } => {
+                let text = text_content(content, false)?;
+                if !text.is_empty() {
+                    entries.push(Entry::User(vec![UserPart::Text(text)]));
+                }
             }
             ChatMessageRequest::User { content } => {
                 entries.push(Entry::User(user_content(content)?));
@@ -1201,7 +1259,10 @@ fn chat_context(messages: Vec<ChatMessageRequest>) -> Result<Conversation, ApiEr
                 tool_calls,
             } => {
                 let reasoning = reasoning_content.filter(|value| !value.is_empty());
-                let text = content.filter(|value| !value.is_empty());
+                let text = content
+                    .map(|content| text_content(content, true))
+                    .transpose()?
+                    .filter(|value| !value.is_empty());
                 // An assistant turn with nothing in it (a client's record of a
                 // step that failed before any output) contributes nothing.
                 if text.is_none() && reasoning.is_none() && tool_calls.is_empty() {
@@ -1264,19 +1325,54 @@ fn canonical_tool_calls(calls: Vec<ChatToolCallRequest>) -> Result<Vec<ToolCall>
                     call.id
                 )));
             }
-            let arguments = serde_json::from_str::<Map<String, JsonValue>>(&call.function.arguments)
-                .map_err(|error| {
-                    ApiError::invalid(format!(
-                        "assistant tool-call arguments must be a JSON object: {error}"
-                    ))
-                })?;
             Ok(ToolCall {
                 id: call.id,
                 name: call.function.name,
-                arguments,
+                arguments: replayed_arguments(&call.function.arguments),
             })
         })
         .collect()
+}
+
+/// A replayed call's arguments as the object templates render. The model wrote
+/// the text, so it need not be one: a stream publishes the partial arguments of
+/// a call the output limit cut off, and refusing them would fail every later
+/// request of that conversation. Other text is kept whole under one key, so the
+/// model still reads what it wrote.
+pub(crate) fn replayed_arguments(text: &str) -> Map<String, JsonValue> {
+    if text.trim().is_empty() {
+        return Map::new();
+    }
+    serde_json::from_str(text)
+        .unwrap_or_else(|_| Map::from_iter([("INVALID_JSON".to_owned(), text.into())]))
+}
+
+fn text_content(content: ChatContentRequest, allow_refusal: bool) -> Result<String, ApiError> {
+    match content {
+        ChatContentRequest::Text(text) => Ok(text),
+        ChatContentRequest::Parts(parts) => {
+            let mut text = String::new();
+            for part in parts {
+                match part {
+                    ChatContentPartRequest::Text { text: part } => text.push_str(&part),
+                    ChatContentPartRequest::Refusal { refusal } if allow_refusal => {
+                        text.push_str(&refusal);
+                    }
+                    ChatContentPartRequest::Refusal { .. } => {
+                        return Err(ApiError::invalid(
+                            "refusal parts are only valid in assistant messages",
+                        ));
+                    }
+                    ChatContentPartRequest::ImageUrl { .. } => {
+                        return Err(ApiError::invalid(
+                            "images are not valid in system, developer, or assistant message content",
+                        ));
+                    }
+                }
+            }
+            Ok(text)
+        }
+    }
 }
 
 fn user_content(content: ChatContentRequest) -> Result<Vec<UserPart>, ApiError> {
@@ -1298,6 +1394,11 @@ fn user_content(content: ChatContentRequest) -> Result<Vec<UserPart>, ApiError> 
                     ChatContentPartRequest::ImageUrl { image_url } => {
                         values.push(UserPart::Image(decoded_image(image_url)?));
                     }
+                    ChatContentPartRequest::Refusal { .. } => {
+                        return Err(ApiError::invalid(
+                            "refusal parts are only valid in assistant messages",
+                        ));
+                    }
                 }
             }
         }
@@ -1305,7 +1406,10 @@ fn user_content(content: ChatContentRequest) -> Result<Vec<UserPart>, ApiError> 
     Ok(values)
 }
 
-fn tool_result(content: ChatContentRequest) -> Result<Vec<ToolResultPart>, ApiError> {
+fn tool_result(content: Option<ChatContentRequest>) -> Result<Vec<ToolResultPart>, ApiError> {
+    let Some(content) = content else {
+        return Ok(Vec::new());
+    };
     let mut values = Vec::new();
     match content {
         ChatContentRequest::Text(text) => {
@@ -1323,6 +1427,11 @@ fn tool_result(content: ChatContentRequest) -> Result<Vec<ToolResultPart>, ApiEr
                     }
                     ChatContentPartRequest::ImageUrl { image_url } => {
                         values.push(ToolResultPart::Image(decoded_image(image_url)?));
+                    }
+                    ChatContentPartRequest::Refusal { .. } => {
+                        return Err(ApiError::invalid(
+                            "refusal parts are only valid in assistant messages",
+                        ));
                     }
                 }
             }
@@ -1354,10 +1463,14 @@ fn tools(requests: Vec<ChatToolRequest>) -> Result<(Vec<ToolDefinition>, BTreeSe
                     function.name
                 )));
             }
-            let JsonValue::Object(parameters) = function.parameters else {
-                return Err(ApiError::invalid(
-                    "tool function parameters must be a JSON Schema object",
-                ));
+            let parameters = match function.parameters {
+                None | Some(JsonValue::Null) => Map::new(),
+                Some(JsonValue::Object(parameters)) => parameters,
+                Some(_) => {
+                    return Err(ApiError::invalid(
+                        "tool function parameters must be a JSON Schema object",
+                    ));
+                }
             };
             Ok(ToolDefinition {
                 name: function.name,
@@ -1433,41 +1546,115 @@ const RAW_REASONING_CONTROLS: &[&str] = &[
 ];
 
 fn reasoning_intent(
-    effort: Option<ReasoningEffortRequest>,
-    budget_tokens: Option<u32>,
-    template_args: &BTreeMap<String, JsonValue>,
+    reasoning_effort: Option<ReasoningEffortRequest>,
+    reasoning: Option<ChatReasoningRequest>,
+    enable_thinking: Option<bool>,
+    thinking_budget_tokens: Option<u32>,
+    template_args: &mut BTreeMap<String, JsonValue>,
 ) -> Result<(ReasoningIntent, Option<NonZeroU32>), ApiError> {
+    if reasoning_effort.is_some() && reasoning.is_some() {
+        return Err(ApiError::invalid(
+            "reasoning_effort and reasoning cannot both be set",
+        ));
+    }
+    if enable_thinking.is_some() && (reasoning.is_some() || reasoning_effort.is_some()) {
+        return Err(ApiError::invalid(
+            "enable_thinking cannot be combined with reasoning or reasoning_effort",
+        ));
+    }
+    if let Some(et) = enable_thinking {
+        let other_raw_reasoning = template_args
+            .keys()
+            .any(|key| key != "enable_thinking" && RAW_REASONING_CONTROLS.contains(&key.as_str()));
+        if other_raw_reasoning {
+            return Err(ApiError::invalid(
+                "enable_thinking conflicts with reasoning controls in chat_template_kwargs",
+            ));
+        }
+        if let Some(raw_value) = template_args.get("enable_thinking") {
+            if raw_value == &JsonValue::Bool(et) {
+                // Both controls agree on the exact boolean value; let
+                // `ReasoningIntent` be the single owner of `enable_thinking`.
+                template_args.remove("enable_thinking");
+            } else {
+                return Err(ApiError::invalid(
+                    "enable_thinking conflicts with reasoning controls in chat_template_kwargs",
+                ));
+            }
+        }
+    }
     let raw_reasoning_controls = template_args
         .keys()
         .any(|key| RAW_REASONING_CONTROLS.contains(&key.as_str()));
-    let budget = budget_tokens
-        .map(|value| {
-            NonZeroU32::new(value)
-                .ok_or_else(|| ApiError::invalid("thinking_budget_tokens must be positive"))
-        })
-        .transpose()?;
-    match effort {
-        Some(effort) => {
-            if raw_reasoning_controls {
-                return Err(ApiError::invalid(
-                    "reasoning_effort conflicts with reasoning controls in chat_template_kwargs",
-                ));
-            }
-            let effort = effort.normalize()?;
-            if budget.is_some() && effort == "none" {
-                return Err(ApiError::invalid(
-                    "thinking_budget_tokens cannot be used when reasoning is disabled (reasoning_effort none)",
-                ));
-            }
-            Ok((
-                ReasoningIntent::Effort {
-                    effort: effort.into(),
-                },
-                budget,
-            ))
+    if raw_reasoning_controls {
+        if reasoning_effort.is_some() {
+            return Err(ApiError::invalid(
+                "reasoning_effort conflicts with reasoning controls in chat_template_kwargs",
+            ));
         }
-        None => {
-            let explicitly_disabled = matches!(
+        if reasoning.is_some() {
+            return Err(ApiError::invalid(
+                "reasoning conflicts with reasoning controls in chat_template_kwargs",
+            ));
+        }
+    }
+    let (reasoning_obj_effort, reasoning_obj_enabled, reasoning_obj_max_tokens) = match reasoning {
+        Some(ChatReasoningRequest {
+            effort,
+            enabled,
+            max_tokens,
+        }) => (effort, enabled, max_tokens),
+        None => (None, None, None),
+    };
+    if thinking_budget_tokens.is_some() && reasoning_obj_max_tokens.is_some() {
+        return Err(ApiError::invalid(
+            "thinking_budget_tokens and reasoning.max_tokens cannot both be set",
+        ));
+    }
+    let budget = match (thinking_budget_tokens, reasoning_obj_max_tokens) {
+        (Some(value), None) => Some(
+            NonZeroU32::new(value)
+                .ok_or_else(|| ApiError::invalid("thinking_budget_tokens must be positive"))?,
+        ),
+        (None, Some(value)) => Some(
+            NonZeroU32::new(value)
+                .ok_or_else(|| ApiError::invalid("reasoning.max_tokens must be positive"))?,
+        ),
+        (None, None) => None,
+        (Some(_), Some(_)) => unreachable!("checked above"),
+    };
+    let effort = reasoning_effort
+        .or(reasoning_obj_effort)
+        .map(|value| value.normalize())
+        .transpose()?;
+    let enabled = enable_thinking.or(reasoning_obj_enabled);
+    match (enabled, effort) {
+        (Some(false), Some(e)) if e != "none" => {
+            return Err(ApiError::invalid(
+                "reasoning.enabled false conflicts with reasoning.effort",
+            ));
+        }
+        (Some(true), Some("none")) => {
+            return Err(ApiError::invalid(
+                "reasoning.enabled true conflicts with reasoning.effort none",
+            ));
+        }
+        _ => {}
+    }
+    let explicitly_disabled_by_api = enabled == Some(false) || effort == Some("none");
+    if budget.is_some() && explicitly_disabled_by_api {
+        return Err(ApiError::invalid(
+            "reasoning budget cannot be used when reasoning is disabled",
+        ));
+    }
+    let intent = match (effort, enabled) {
+        (Some(effort), _) => ReasoningIntent::Effort {
+            effort: effort.into(),
+        },
+        (None, Some(false)) => ReasoningIntent::Disabled,
+        (None, Some(true)) => ReasoningIntent::Enabled,
+        (None, None) => {
+            let raw_disabled = matches!(
                 template_args
                     .get("enable_thinking")
                     .or_else(|| template_args.get("thinking")),
@@ -1482,14 +1669,15 @@ fn reasoning_intent(
                 .and_then(JsonValue::as_str)
                 .and_then(normalize_effort)
                 == Some("none");
-            if budget.is_some() && explicitly_disabled {
+            if budget.is_some() && raw_disabled {
                 return Err(ApiError::invalid(
                     "thinking_budget_tokens cannot be used when raw template controls disable reasoning",
                 ));
             }
-            Ok((ReasoningIntent::ModelDefault, budget))
+            ReasoningIntent::ModelDefault
         }
-    }
+    };
+    Ok((intent, budget))
 }
 
 fn response_format(request: Option<ResponseFormatRequest>) -> Result<OutputFormat, ApiError> {
@@ -1603,21 +1791,26 @@ pub async fn chat_completions(
     headers: HeaderMap,
     payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(request) = payload.map_err(|error| ApiError::invalid(error.body_text()))?;
+    let Json(request) = payload.map_err(ApiError::from_json_rejection)?;
     let adapted = adapt_request(request)?;
     let id = state.next_id("chatcmpl-icn-");
     let created = unix_timestamp();
     let span = tracing::Span::current();
     span.record("completion.id", id.as_str());
-    span.record("model.id", adapted.model.as_str());
+    if let Some(model) = adapted.model.as_deref() {
+        span.record("model.id", model);
+    }
     match adapted.delivery.with_progress(include_progress(&headers)) {
         ChatDelivery::Stream(plan) if plan.include_progress => {
+            if state.is_shutting_down() {
+                return Err(ApiError::shutting_down());
+            }
             // The stream commits before the model is bound so loading progress
             // reaches the client; every later failure is an in-stream error.
             let (sender, receiver) = mpsc::channel::<Result<Event, Infallible>>(16);
             let progress_sender = sender.clone();
             let progress_id = id.clone();
-            let progress_model = adapted.model.clone();
+            let progress_model = adapted.model.clone().unwrap_or_default();
             let progress: LoadProgress = std::sync::Arc::new(move |load| {
                 let chunk = ChatCompletionChunk {
                     progress: Some(ChatCompletionProgress::model_loading(load)),
@@ -1627,45 +1820,56 @@ pub async fn chat_completions(
                     let _ = progress_sender.try_send(Ok(Event::default().data(data)));
                 }
             });
-            let frame = Frame {
-                id: id.clone(),
-                created,
-                model: adapted.model.clone(),
-            };
+            let stream_id = id.clone();
+            let sse_shutdown = state.shutdown();
+            let mut task_shutdown = state.shutdown();
             tokio::spawn(async move {
-                let invocation = tokio::select! {
-                    result = state.models.invoke(&adapted.model, Some(progress)) => result,
-                    _ = sender.closed() => return,
+                let bound = tokio::select! {
+                    biased;
+                    () = shutdown_triggered(&mut task_shutdown) => return,
+                    result = state.models.invoke(adapted.model.as_deref(), Some(progress)) => result,
+                    () = sender.closed() => return,
                 };
-                match invocation {
-                    Ok(invocation) => {
-                        let stream = invocation.generate(adapted.request);
-                        stream_chat(stream, Vec::new(), frame, sender, plan).await;
+                match bound {
+                    Ok(bound) => {
+                        let frame = Frame {
+                            id: stream_id,
+                            created,
+                            model: bound.model,
+                        };
+                        let stream = bound
+                            .invocation
+                            .generate(adapted.request.into_generation_request(bound.sampling_defaults));
+                        stream_chat(stream, Vec::new(), frame, sender, plan, task_shutdown).await;
                     }
                     Err(error) => emit_error(&sender, ApiError::from(error).body).await,
                 }
             });
-            let response = Sse::new(ReceiverStream::new(receiver))
+            let response = Sse::new(until_shutdown(ReceiverStream::new(receiver), sse_shutdown))
                 .keep_alive(KeepAlive::default())
                 .into_response();
             Ok(with_request_id(response, &id))
         }
         delivery => {
-            let invocation = state
-                .models
-                .invoke(&adapted.model, None)
-                .await
-                .map_err(|error| ApiError::from(error).with_param("model"))?;
-            let mut stream = invocation.generate(adapted.request);
+            let bound = or_shutdown(
+                state.shutdown(),
+                state.models.invoke(adapted.model.as_deref(), None),
+            )
+            .await?
+            .map_err(|error| ApiError::from(error).with_param("model"))?;
+            span.record("model.id", bound.model.as_str());
+            let mut stream = bound
+                .invocation
+                .generate(adapted.request.into_generation_request(bound.sampling_defaults));
             match delivery {
                 ChatDelivery::Complete => {
-                    let (output, completion) = collect(stream)
-                        .await
+                    let (output, completion) = or_shutdown(state.shutdown(), collect(stream))
+                        .await?
                         .map_err(|error| ApiError::from(error).with_param("messages"))?;
                     let response = Json(chat_completion_response(
                         id.clone(),
                         created,
-                        adapted.model,
+                        bound.model,
                         output,
                         &completion,
                     ))
@@ -1675,19 +1879,29 @@ pub async fn chat_completions(
                 ChatDelivery::Stream(plan) => {
                     // An ordinary stream commits only once the engine admitted the request,
                     // so preparation and admission failures keep their HTTP status.
-                    let (_, before) = admitted(&mut stream)
-                        .await
+                    let (_, before) = or_shutdown(state.shutdown(), admitted(&mut stream))
+                        .await?
                         .map_err(|error| ApiError::from(error).with_param("messages"))?;
                     let (sender, receiver) = mpsc::channel::<Result<Event, Infallible>>(16);
                     let frame = Frame {
                         id: id.clone(),
                         created,
-                        model: adapted.model,
+                        model: bound.model,
                     };
-                    tokio::spawn(stream_chat(stream, before, frame, sender, plan));
-                    let response = Sse::new(ReceiverStream::new(receiver))
-                        .keep_alive(KeepAlive::default())
-                        .into_response();
+                    let sse_shutdown = state.shutdown();
+                    let task_shutdown = state.shutdown();
+                    tokio::spawn(stream_chat(
+                        stream,
+                        before,
+                        frame,
+                        sender,
+                        plan,
+                        task_shutdown,
+                    ));
+                    let response =
+                        Sse::new(until_shutdown(ReceiverStream::new(receiver), sse_shutdown))
+                            .keep_alive(KeepAlive::default())
+                            .into_response();
                     Ok(with_request_id(response, &id))
                 }
             }
@@ -1702,20 +1916,31 @@ struct Frame {
 }
 
 /// Frame one generation as Chat Completions chunks. A disconnected client
-/// drops the stream, which cancels the request.
+/// or server shutdown drops the stream, which cancels the request.
 async fn stream_chat(
     mut stream: GenerationStream,
     before: Vec<GenerationEvent>,
     frame: Frame,
     sender: SseSender,
     plan: StreamPlan,
+    mut shutdown: Option<tokio::sync::watch::Receiver<bool>>,
 ) {
     let Frame { id, created, model } = frame;
     let mut pending = before.into_iter();
+    let mut last_sent = tokio::time::Instant::now();
     loop {
         let event = match pending.next() {
             Some(event) => Some(event),
             None => tokio::select! {
+                biased;
+                () = shutdown_triggered(&mut shutdown) => return,
+                () = tokio::time::sleep_until(last_sent + STREAM_KEEPALIVE_INTERVAL) => {
+                    if !emit_chunk(&sender, chunk(&id, created, &model)).await {
+                        return;
+                    }
+                    last_sent = tokio::time::Instant::now();
+                    continue;
+                }
                 event = stream.next() => event,
                 () = sender.closed() => return,
             },
@@ -1804,6 +2029,7 @@ async fn stream_chat(
         if !emit_chunk(&sender, chunk).await {
             return;
         }
+        last_sent = tokio::time::Instant::now();
     }
 }
 
@@ -1813,11 +2039,11 @@ pub async fn count_chat_tokens(
     State(state): State<Serving>,
     payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Result<Json<CountResponse>, ApiError> {
-    let Json(request) = payload.map_err(|error| ApiError::invalid(error.body_text()))?;
+    let Json(request) = payload.map_err(ApiError::from_json_rejection)?;
     let adapted = adapt_request(request)?;
     let host = state
         .models
-        .host(&adapted.model)
+        .host(ModelLookup::Inference(adapted.model.as_deref()))
         .await
         .map_err(ApiError::from)?;
     let input = adapted.request.input;
@@ -1848,7 +2074,7 @@ pub async fn apply_template(
     State(state): State<Serving>,
     payload: Result<Json<ApplyTemplateRequest>, JsonRejection>,
 ) -> Result<Json<ApplyTemplateResponse>, ApiError> {
-    let Json(request) = payload.map_err(|error| ApiError::invalid(error.body_text()))?;
+    let Json(request) = payload.map_err(ApiError::from_json_rejection)?;
     let model = request
         .model
         .clone()
@@ -1856,7 +2082,11 @@ pub async fn apply_template(
         .ok_or_else(|| ApiError::invalid("model is required"))?;
     tracing::Span::current().record("model.id", model.as_str());
     let input = validate_apply_template_request(request)?;
-    let host = state.models.host(&model).await.map_err(ApiError::from)?;
+    let host = state
+        .models
+        .host(ModelLookup::Exact(&model))
+        .await
+        .map_err(ApiError::from)?;
     let applied = magnitude_service_utils::blocking::run(move || host.apply_template(&input))
         .await
         .map_err(ApiError::from)?;
@@ -1872,9 +2102,10 @@ mod tests {
     use axum::http::StatusCode;
     use futures_util::future::BoxFuture;
     use http_body_util::BodyExt;
+    use magnitude_chat::GenerationRequest;
     use magnitude_chat::output::{GenerationTimings, TokenUsage};
 
-    use crate::source::{HostChat, ModelInvocation, ServedModels};
+    use crate::source::{BoundInvocation, HostChat, ModelInvocation, ModelLookup, ServedModels};
 
     struct NonStreamingInvocation;
 
@@ -1925,17 +2156,27 @@ mod tests {
     impl ServedModels for AssertNoProgressSource {
         fn invoke(
             &self,
-            _model: &str,
+            model: Option<&str>,
             progress: Option<LoadProgress>,
-        ) -> BoxFuture<'_, Result<Box<dyn ModelInvocation>, ServingError>> {
+        ) -> BoxFuture<'_, Result<BoundInvocation, ServingError>> {
             assert!(
                 progress.is_none(),
                 "non-streaming chat completion must not attach a load-progress callback"
             );
-            Box::pin(async { Ok(Box::new(NonStreamingInvocation) as Box<dyn ModelInvocation>) })
+            let model = model.unwrap_or("test-model").to_owned();
+            Box::pin(async move {
+                Ok(BoundInvocation {
+                    model,
+                    invocation: Box::new(NonStreamingInvocation) as Box<dyn ModelInvocation>,
+                    sampling_defaults: crate::SamplingDefaults::default(),
+                })
+            })
         }
 
-        fn host(&self, _model: &str) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>> {
+        fn host(
+            &self,
+            _lookup: ModelLookup<'_>,
+        ) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>> {
             Box::pin(async { Err(ServingError::Internal("unused".into())) })
         }
     }

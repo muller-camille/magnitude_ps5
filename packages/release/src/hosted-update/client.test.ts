@@ -3,7 +3,7 @@ import { FetchHttpClient } from "@effect/platform"
 import { Effect, Either, Option, Schema } from "effect"
 import { generateKeyPairSync } from "node:crypto"
 import { describe, expect, it } from "vitest"
-import { checkHostedUpdate, resolveHostedDownload, UpdateClientMetadata, type UpdateCheck } from "./client"
+import { checkHostedUpdate, HostedUpdateCheckFailed, resolveHostedDownload, UpdateClientMetadata, type UpdateCheck } from "./client"
 import { signUpdateRequest, verifyUpdateRequest, installationId } from "./request-auth"
 import { decodeUpdateRequest } from "./request"
 import { PublisherKeyId, signUpdateManifest, UpdateManifest } from "./manifest"
@@ -54,10 +54,10 @@ describe("hosted update client", () => {
     await Effect.runPromise(check(fetch, { reason: "launch", outcome: Option.some({ outcome: "failed", version: "1.0.1", from: Option.some("1.0.0"), reason: Option.some("verify") }), hardware: Option.none() }))
     await Effect.runPromise(check(fetch, { reason: "scheduled", outcome: Option.some({ outcome: "applied", version: "1.0.0", from: Option.some("0.9.0"), reason: Option.none() }), hardware: Option.some(hardware) }))
     await Effect.runPromise(check(fetch, { reason: "scheduled", outcome: Option.some({ outcome: "applied", version: "1.0.0", from: Option.none(), reason: Option.none() }), hardware: Option.none() }))
-    await Effect.runPromise(check(fetch, { reason: "manual", outcome: Option.none(), hardware: Option.none() }))
-    expect(seen.map(url => [url.searchParams.get("reason"), url.searchParams.get("outcome"), url.searchParams.get("outcome_version"), url.searchParams.get("outcome_reason"), url.searchParams.get("outcome_from")])).toEqual([
-      ["launch", "failed", "1.0.1", "verify", "1.0.0"], ["scheduled", "applied", "1.0.0", null, "0.9.0"],
-      ["scheduled", "applied", "1.0.0", null, null], ["manual", null, null, null, null],
+    await Effect.runPromise(check(fetch, { reason: "manual", outcome: Option.none(), hardware: Option.none(), pinned: true }))
+    expect(seen.map(url => [url.searchParams.get("reason"), url.searchParams.get("outcome"), url.searchParams.get("outcome_version"), url.searchParams.get("outcome_reason"), url.searchParams.get("outcome_from"), url.searchParams.get("pinned")])).toEqual([
+      ["launch", "failed", "1.0.1", "verify", "1.0.0", null], ["scheduled", "applied", "1.0.0", null, "0.9.0", null],
+      ["scheduled", "applied", "1.0.0", null, null, null], ["manual", null, null, null, null, "1"],
     ])
     expect(seen.map(url => [url.searchParams.get("backend"), url.searchParams.get("gpu_name"), url.searchParams.get("gpu_memory_gb"), url.searchParams.get("cpu_cores"), url.searchParams.has("gpu_unused_reason")])).toEqual([
       [null, null, null, null, false], ["cuda", "NVIDIA A10-8Q", "8", "12", false], [null, null, null, null, false], [null, null, null, null, false],
@@ -112,6 +112,24 @@ describe("hosted update client", () => {
     const result = await Effect.runPromise(Effect.either(check(async () => { calls++; return new Response(null, { status, headers: { location: "https://other.invalid" } }) })))
     expect(Either.isLeft(result)).toBe(true)
     expect(calls).toBe(1)
+  })
+  it.each([401, 403, 500])("reports the HTTP status on rejected checks (%s)", async status => {
+    const result = await Effect.runPromise(Effect.either(check(async () => new Response(null, { status }))))
+    expect(Either.isLeft(result)).toBe(true)
+    if (Either.isLeft(result)) {
+      expect(result.left._tag).toBe("HostedUpdateCheckFailed")
+      expect((result.left as HostedUpdateCheckFailed).status).toBe(status)
+    }
+  })
+  it("keeps the cause of a check that never got an answer", async () => {
+    const cause = async (fetch: () => Promise<Response>) => {
+      const failure = await Effect.runPromise(Effect.flip(check(fetch))) as HostedUpdateCheckFailed
+      return [failure.reason, failure.category, failure.detail]
+    }
+    expect(await cause(async () => { throw Object.assign(new Error("getaddrinfo"), { code: "ENOTFOUND" }) })).toEqual(["network", "dns", "DNS lookup failed (ENOTFOUND)"])
+    expect(await cause(async () => new Response(null, { status: 407 }))).toEqual(["network", "proxy-auth", "proxy authentication required (HTTP 407)"])
+    expect(await cause(async () => new Response(new ReadableStream({ pull: controller => controller.error(new Error("net::ERR_CONNECTION_RESET")) }))))
+      .toEqual(["network", "network", "request failed (ERR_CONNECTION_RESET)"])
   })
   it("bounds the response and rejects malformed JSON", async () => {
     for (const body of ["x".repeat(33000), "not JSON", "{}"]) {

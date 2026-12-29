@@ -4,9 +4,11 @@ import { Result, useAtomSet } from "@effect-atom/atom-react"
 import type { HuggingFaceFormModelId } from "@magnitudedev/sdk"
 import { deriveHardwareRoles, formatStorageSize, useLocalInferenceHardware, useLocalModelMutations, useLocalModels } from "@magnitudedev/client-common"
 import { useSession } from "../../session"
-import { useServiceObservation } from "../../service-view"
+import { formatStartupRetryDescription, useRetryNowMillis, useServiceObservation } from "../../service-view"
+import { ErrorNotice, NoticeAction } from "../error-notice"
 import { discoveredModel, onThisComputer, unrunnableFile } from "./data"
 import { machineView } from "./machine"
+import { useMachineGpuPicker } from "./gpu-picker"
 import { ModelStorageInline } from "./model-storage-picker"
 import { Onboarding, preparationLabels, type PreparationStep } from "./onboarding"
 import { recordOnboardingCompleted } from "./onboarding-record"
@@ -27,6 +29,18 @@ export function OnboardingScreen() {
   const owned = new Set((local?.models ?? []).filter(onThisComputer).map(model => String(model.modelId)))
   const offered = recommendedForYourMachine(recommendations.offered, owned)
   const observation = useServiceObservation()
+  const retryService = useAtomSet(session.retryService)
+  const service = Result.isSuccess(observation.service) ? observation.service.value : null
+  const startupRetry = service?._tag === "Starting" ? service.retry : undefined
+  const now = useRetryNowMillis(startupRetry !== undefined)
+  const startupAlert = startupRetry
+    ? <ErrorNotice severity="warning" title="Magnitude is having trouble starting" description={formatStartupRetryDescription(startupRetry, now)} />
+    : service?._tag === "Failed"
+      ? <ErrorNotice title="Magnitude’s service couldn’t start" description={service.message}
+          actions={observation.canRetry ? <NoticeAction onClick={() => retryService()}>Retry</NoticeAction> : undefined} />
+      : service?._tag === "Unreachable"
+        ? <ErrorNotice title="Can’t reach Magnitude" description="This page can’t connect to the Magnitude service and keeps trying." />
+        : undefined
   const preparation = local?.preparation
   const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`
   const benchmark = recommendations.benchmark
@@ -46,9 +60,12 @@ export function OnboardingScreen() {
     : progress.map((step, index) => ({ label: step.label, subtitle: step.subtitle, detail: step.detail, fraction: step.fraction, state: step.done ? "done" : index === active ? "active" : "pending" }))
   const measuring = steps !== null
   const machine = Result.isSuccess(hardware) ? machineView(hardware.value) : null
+  const gpuPicker = useMachineGpuPicker(Result.isSuccess(hardware) ? hardware.value : null)
   return <Onboarding
     machine={machine}
+    {...(gpuPicker ? { gpuPicker } : {})}
     preparation={steps}
+    startupAlert={startupAlert}
     discovered={found.flatMap(model => { const view = discoveredModel(model); return view ? [view] : [] })}
     unrunnable={(local?.unsupported ?? []).map(unrunnableFile)}
     recommendations={offered}
@@ -61,5 +78,6 @@ export function OnboardingScreen() {
     storage={<ModelStorageInline freeDiskBytes={machine?.freeDiskBytes ?? null} />}
     onDownload={(_, quant) => { install(quant.key as HuggingFaceFormModelId); recordOnboardingCompleted(true); complete(Option.some(quant.key as HuggingFaceFormModelId)) }}
     onUse={quant => { recordOnboardingCompleted(true); complete(Option.some(quant.key as HuggingFaceFormModelId)) }}
+    onExploreHuggingFace={() => { recordOnboardingCompleted(true); complete("explore") }}
     onFinish={() => { recordOnboardingCompleted(true); complete(Option.none()) }} />
 }

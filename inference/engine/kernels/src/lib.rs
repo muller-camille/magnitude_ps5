@@ -33,6 +33,17 @@ pub fn situ_limit_word(gate_cap: f32, up_cap: f32) -> u64 {
     (g << 16) | u
 }
 
+/// Encode clamped ReLU² (`(cap · tanh(max(x, 0) / cap))²`) as the `activation`
+/// code passed to `activate` (`functions.seismic`): upper 16 bits hold the
+/// positive finite BF16 bit pattern of `cap`, lower 8 bits hold `4`.
+pub fn clamped_relu2_code(cap_bf16: u16) -> i32 {
+    assert!(
+        cap_bf16 > 0 && cap_bf16 < 0x7F80,
+        "clamped ReLU² cap must be positive finite BF16, got 0x{cap_bf16:04x}"
+    );
+    ((u32::from(cap_bf16) << 16) | 4) as i32
+}
+
 /// The threadgroups of a decode landing launch (`routed_land`) as the grid
 /// word its route writes while it lands (`resolve`'s `land_groups`):
 /// streaming_words.seismic's LAND_THREADGROUPS, which every backend's
@@ -144,7 +155,12 @@ const _: () = {
         "a landing launch's window follows its group words, 16-byte aligned"
     );
     assert!(
-        (constants::SLOT_PAYLOAD + SCRATCH_PAYLOAD).next_multiple_of(2) == constants::SCRATCH_SLOT,
+        constants::SLOT_CACHE_LINE_WORDS > 0 && constants::SLOT_CACHE_LINE_WORDS % 2 == 0,
+        "a slot cache line is a positive even word count"
+    );
+    assert!(
+        (constants::SLOT_PAYLOAD + SCRATCH_PAYLOAD).next_multiple_of(constants::SLOT_CACHE_LINE_WORDS)
+            == constants::SCRATCH_SLOT,
         "a scratch lane is SCRATCH_SLOT words"
     );
 };
@@ -156,8 +172,10 @@ const SCRATCH_PAYLOAD: u64 = constants::SCRATCH_FOLLOWED + 1 - constants::SLOT_P
 /// SLOT_*), the one statement of it the host and every graph read: `slots`
 /// slots (step q's the slot q mod `slots`) of `lanes` lanes each, a lane
 /// `width` i32 words, the table's rows its slots, `[slots, lanes width]`.
-/// A lane's width is even by construction, so every lane, and with it its
-/// SLOT_REQUEST and SLOT_ANSWER, begins at a whole u64.
+/// A lane's width is rounded to `SLOT_CACHE_LINE_WORDS` (32 words = 128 bytes)
+/// by construction, so every lane and every step slot begins on a disjoint
+/// cache line (and a whole u64) and adjacent lanes/slots never false-share
+/// between CPU and GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SlotTable {
     slots: u64,
@@ -168,7 +186,11 @@ pub struct SlotTable {
 impl SlotTable {
     fn new(slots: u64, lanes: u64, payload: u64) -> Self {
         assert!(slots > 0 && lanes > 0, "a slot table of {slots} slots of {lanes} lanes");
-        Self { slots, lanes, width: (constants::SLOT_PAYLOAD + payload).next_multiple_of(2) }
+        Self {
+            slots,
+            lanes,
+            width: (constants::SLOT_PAYLOAD + payload).next_multiple_of(constants::SLOT_CACHE_LINE_WORDS),
+        }
     }
 
     /// The site kind's table (`site[FLIGHT, R]`), its requests of at most
@@ -266,6 +288,7 @@ mod tests {
             let weights = graph.port(f32, &[m, k]).unwrap();
             let expert_down = graph.port(edw, &[e, h, f]).unwrap();
             let tier_down = graph.port(edw, &[tr, h, f]).unwrap();
+            let down_scale = graph.port(f32, &[0, 0]).unwrap();
             let policy = graph.port(i32, &[constants::POLICY_WORDS]).unwrap();
             graph
                 .enqueue::<routed_down::Entry>(
@@ -276,6 +299,8 @@ mod tests {
                         ("E", e),
                         ("K", k),
                         ("F", f),
+                        ("DS", 0),
+                        ("DR", 0),
                         ("XS", xs),
                         ("TR", tr),
                     ],
@@ -287,6 +312,7 @@ mod tests {
                         weights: weights.tensor().into(),
                         expert_down: expert_down.tensor().into(),
                         tier_down: tier_down.tensor().into(),
+                        down_scale: down_scale.tensor().into(),
                         policy: policy.tensor().into(),
                     },
                 )
@@ -297,5 +323,266 @@ mod tests {
                 panic!("routed_down Metal graph seal failed for {label}: {error}")
             });
         }
+    }
+
+    #[test]
+    fn attention_output_unrounded_partials_and_single_round_witness() {
+        let devices = seismic_native_tests::devices(&[
+            seismic::BackendName::Metal,
+            seismic::BackendName::Cuda,
+            seismic::BackendName::Vulkan,
+            seismic::BackendName::Cpu,
+        ]);
+        assert!(!devices.is_empty(), "expected at least one device (CPU)");
+        for device in devices {
+            attention_output_unrounded_witness_on(&device);
+        }
+    }
+
+    fn attention_output_unrounded_witness_on(device: &seismic::Device) {
+        let charges = seismic::Charges::tally(device);
+        let bf16 = seismic::Element::bf16();
+        let f32_el = seismic::Element::f32();
+        let to_bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter()
+                .flat_map(|&v| {
+                    let bits = v.to_bits();
+                    let lsb = (bits >> 16) & 1;
+                    let rounded = (bits.wrapping_add(0x7FFF + lsb) >> 16) as u16;
+                    rounded.to_le_bytes()
+                })
+                .collect()
+        };
+        let round_bf16 = |v: f32| -> f32 {
+            let bits = v.to_bits();
+            let lsb = (bits >> 16) & 1;
+            let rounded = (bits.wrapping_add(0x7FFF + lsb) >> 16) as u32;
+            f32::from_bits(rounded << 16)
+        };
+        let f32_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let read_f32 = |t: &seismic::Tensor| -> Vec<f32> {
+            t.read_to_host()
+                .unwrap()
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+
+        // D = 16, W = 32; full P = 1 has Q = 2 heads (K = 64), P = 2 splits Q = 1 per rank (K = 32).
+        let (m, d, w) = (1u64, 16u64, 32u64);
+        let run = |q: u64, hidden: &[f32], gated: &[f32], weight: &[f32], unrounded: i32| -> Vec<f32> {
+            let entry = attention_output::native_entry_with(attention_output::Elements {
+                OW: bf16,
+                A: bf16,
+            });
+            let offered = entry.offered(device).unwrap().unwrap();
+            let statics = offered.statics.iter().fold(
+                seismic::NativeSpecialization::new(),
+                |acc, name| {
+                    let v = match name.as_str() {
+                        "D" => d,
+                        "SN" => 1,
+                        "IN" => 0,
+                        "Q" => q,
+                        "W" => w,
+                        "OS" | "OB" | "RHT" => 0,
+                        other => panic!("unexpected static {other}"),
+                    };
+                    acc.with_static(name.clone(), v)
+                },
+            );
+            let mut spec = offered.default_specialization(&statics).unwrap();
+            if offered.params.iter().any(|p| p.name == "INT8") {
+                spec = spec.with_param("INT8", 0);
+            }
+            let compiled = entry.prepare(device, &spec).unwrap();
+            let hidden_t = seismic::Tensor::from_host(&charges, f32_el, &[m, d], &f32_bytes(hidden)).unwrap();
+            let inject_t = seismic::Tensor::from_host(&charges, f32_el, &[m, 0], &[]).unwrap();
+            let gated_t = seismic::Tensor::from_host(&charges, bf16, &[m, q, w], &to_bf16_bytes(gated)).unwrap();
+            let weight_t = seismic::Tensor::from_host(&charges, bf16, &[d, q * w], &to_bf16_bytes(weight)).unwrap();
+            let absent_t = seismic::Tensor::from_host(&charges, f32_el, &[0], &[]).unwrap();
+            let rht_t = seismic::Tensor::from_host(&charges, seismic::Element::i32(), &[0, 0], &[]).unwrap();
+            let out = compiled
+                .call(
+                    &charges,
+                    attention_output::Args {
+                        hidden: &hidden_t,
+                        inject: &inject_t,
+                        gated: &gated_t,
+                        output_weight: &weight_t,
+                        unrounded,
+                        output_scale: &absent_t,
+                        output_bound: &absent_t,
+                        rht: &rht_t,
+                    },
+                )
+                .unwrap()
+                .value;
+            read_f32(&out)
+        };
+
+        // Construct gated [1, 2, 32] (head 0 = rank 0, head 1 = rank 1) and weight [16, 64]:
+        // - Channel 0: canceling large partials O_0 = +(10.0 + 2^-5 + 2^-10) = +10.0322265625,
+        //   O_1 = -(10.0 + 2^-5) + 2^-10 = -10.0302734375.
+        //   Exact F32 sum = +2^-9 = 0.001953125; BF16 partial sum = +10.0625 + (-10.0) = +0.0625 (~6e-2 error!).
+        // - Channel 1: Astra's exact rounding witness:
+        //   p0 = 1.0 + 2^-8, p1 = 2^-9, residual = 2^-10.
+        //   Distinguishes per-rank rounding, missing final round, and rounding after residual!
+        let mut gated_r0 = vec![0.0f32; w as usize];
+        let mut gated_r1 = vec![0.0f32; w as usize];
+        // Rank 0 inputs: [10.0, 2^-5, 2^-10, 1.0, 2^-8]
+        gated_r0[0] = 10.0;
+        gated_r0[1] = 2.0f32.powi(-5);
+        gated_r0[2] = 2.0f32.powi(-10);
+        gated_r0[3] = 1.0;
+        gated_r0[4] = 2.0f32.powi(-8);
+        // Rank 1 inputs: [-10.0, -2^-5, 2^-10, 2^-9]
+        gated_r1[0] = -10.0;
+        gated_r1[1] = -(2.0f32.powi(-5));
+        gated_r1[2] = 2.0f32.powi(-10);
+        gated_r1[3] = 2.0f32.powi(-9);
+
+        let mut gated_full = Vec::with_capacity(2 * w as usize);
+        gated_full.extend_from_slice(&gated_r0);
+        gated_full.extend_from_slice(&gated_r1);
+
+        let mut weight_r0 = vec![0.0f32; (d * w) as usize];
+        let mut weight_r1 = vec![0.0f32; (d * w) as usize];
+        // Channel 0: dot with indices 0, 1, 2
+        weight_r0[0] = 1.0;
+        weight_r0[1] = 1.0;
+        weight_r0[2] = 1.0;
+        weight_r1[0] = 1.0;
+        weight_r1[1] = 1.0;
+        weight_r1[2] = 1.0;
+        // Channel 1: rank 0 dot with indices 3, 4 (-> 1 + 2^-8); rank 1 dot with index 3 (-> 2^-9)
+        weight_r0[w as usize + 3] = 1.0;
+        weight_r0[w as usize + 4] = 1.0;
+        weight_r1[w as usize + 3] = 1.0;
+
+        let mut weight_full = vec![0.0f32; (d * 2 * w) as usize];
+        for row in 0..d as usize {
+            let dst = row * (2 * w as usize);
+            let src = row * (w as usize);
+            weight_full[dst..dst + w as usize].copy_from_slice(&weight_r0[src..src + w as usize]);
+            weight_full[dst + w as usize..dst + 2 * w as usize]
+                .copy_from_slice(&weight_r1[src..src + w as usize]);
+        }
+
+        let mut residual = vec![0.0f32; d as usize];
+        residual[1] = 2.0f32.powi(-10);
+        let zeros = vec![0.0f32; d as usize];
+
+        // 1. P = 1 (`unrounded = 0`): rounds scaled projection to BF16 before adding residual.
+        let p1_out = run(2, &residual, &gated_full, &weight_full, 0);
+        let expected_c0 = 2.0f32.powi(-9);
+        let p0_w = 1.0f32 + 2.0f32.powi(-8);
+        let p1_w = 2.0f32.powi(-9);
+        let res_w = 2.0f32.powi(-10);
+        let expected_c1 = res_w + round_bf16(p0_w + p1_w);
+        assert_eq!(
+            p1_out[0].to_bits(),
+            expected_c0.to_bits(),
+            "backend={:?} p1_out[0]={} ({:#x}) expected={} ({:#x}) p1_out[1]={} ({:#x}) expected_c1={} ({:#x})",
+            device.backend(),
+            p1_out[0],
+            p1_out[0].to_bits(),
+            expected_c0,
+            expected_c0.to_bits(),
+            p1_out[1],
+            p1_out[1].to_bits(),
+            expected_c1,
+            expected_c1.to_bits(),
+        );
+        assert_eq!(p1_out[1].to_bits(), expected_c1.to_bits());
+
+        // 2. Old buggy P = 2 (`unrounded = 0` per rank): exhibits ~6e-2 cancellation error on ch 0
+        //    and wrong BF16 rounding on ch 1!
+        let old_r0 = run(1, &zeros, &gated_r0, &weight_r0, 0);
+        let old_r1 = run(1, &zeros, &gated_r1, &weight_r1, 0);
+        let old_err_c0 = ((old_r0[0] + old_r1[0]) - expected_c0).abs();
+        assert!(
+            old_err_c0 > 5.0e-2,
+            "expected ~6e-2 BF16 double-rounding cancellation error, got {old_err_c0}"
+        );
+        assert_ne!(
+            (residual[1] + old_r0[1] + old_r1[1]).to_bits(),
+            p1_out[1].to_bits(),
+            "per-rank BF16 rounding must differ on the witness"
+        );
+
+        // 3. Fixed P = 2 (`unrounded = 1` per rank + one round_bf16 after F32 sum, before residual):
+        let new_r0 = run(1, &zeros, &gated_r0, &weight_r0, 1);
+        let new_r1 = run(1, &zeros, &gated_r1, &weight_r1, 1);
+        let new_c0 = residual[0] + round_bf16(new_r0[0] + new_r1[0]);
+        let new_c1 = residual[1] + round_bf16(new_r0[1] + new_r1[1]);
+        assert!(
+            (new_c0 - expected_c0).abs() < 1e-6,
+            "unrounded F32 partials must cancel cleanly: got {new_c0} vs {expected_c0}"
+        );
+        assert_eq!(
+            new_c0.to_bits(),
+            p1_out[0].to_bits(),
+            "P = 2 must match P = 1 bit-for-bit on canceling partials"
+        );
+        assert_eq!(
+            new_c1.to_bits(),
+            p1_out[1].to_bits(),
+            "P = 2 must match P = 1 bit-for-bit on witness (p0=1+2^-8, p1=2^-9, residual=2^-10)"
+        );
+        // Verify witness also distinguishes missing final round and rounding after residual:
+        assert_ne!(
+            (residual[1] + (new_r0[1] + new_r1[1])).to_bits(),
+            p1_out[1].to_bits(),
+            "missing final round_bf16 must differ on the witness"
+        );
+        assert_ne!(
+            round_bf16(residual[1] + new_r0[1] + new_r1[1]).to_bits(),
+            p1_out[1].to_bits(),
+            "rounding after residual must differ on the witness"
+        );
+    }
+
+    /// Issue #676: every lane and every step slot in `ScratchTable`,
+    /// `FileTable`, and `SiteTable` must begin on a disjoint 128-byte cache
+    /// line (`SLOT_CACHE_LINE_WORDS = 32` i32 words) so concurrent CPU and GPU
+    /// writes to adjacent lanes (e.g. `Round(0)` `SLOT_VIOLATED` vs `Round(1)`
+    /// `SLOT_ANSWER`) or pipelined step slots never false-share.
+    #[test]
+    fn slot_tables_isolate_every_lane_to_disjoint_cache_lines() {
+        const CACHE_LINE_BYTES: u64 = 128;
+        let tables = [
+            SlotTable::scratch(4, 64),
+            SlotTable::file(4, 8),
+            SlotTable::site(4, 8),
+        ];
+        for table in tables {
+            assert_eq!(table.width() % constants::SLOT_CACHE_LINE_WORDS, 0);
+            assert_eq!((table.width() * 4) % CACHE_LINE_BYTES, 0);
+            let mut seen_lines = std::collections::HashSet::new();
+            for slot in 0..table.slots() {
+                for lane in 0..table.lanes() {
+                    let base_bytes = table.lane(slot, lane) * 4;
+                    assert_eq!(base_bytes % CACHE_LINE_BYTES, 0);
+                    let first_line = base_bytes / CACHE_LINE_BYTES;
+                    let last_line = (base_bytes + table.width() * 4 - 1) / CACHE_LINE_BYTES;
+                    for line in first_line..=last_line {
+                        assert!(
+                            seen_lines.insert(line),
+                            "slot {slot} lane {lane} shares cache line {line}"
+                        );
+                    }
+                }
+            }
+        }
+        // Explicitly verify the exact Issue #676 coordinates: step 2, Round(0)
+        // `SLOT_VIOLATED` vs Round(1) `SLOT_ANSWER`.
+        let scratch = SlotTable::scratch(4, 64);
+        let r0_violated = (scratch.lane(2, constants::ROUND_LANE(0)) + constants::SLOT_VIOLATED) * 4;
+        let r1_answer = (scratch.lane(2, constants::ROUND_LANE(1)) + constants::SLOT_ANSWER) * 4;
+        assert_ne!(r0_violated / CACHE_LINE_BYTES, r1_answer / CACHE_LINE_BYTES);
+        assert_ne!(r0_violated / 64, r1_answer / 64);
     }
 }

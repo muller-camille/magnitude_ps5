@@ -496,6 +496,14 @@ impl CatalogSource {
                         .map(move |source| (source.repository.to_lowercase(), LabId(model.lab.clone())))
                 })
                 .collect(),
+            self.families
+                .iter()
+                .flat_map(|family| {
+                    family.architectures.iter().map(move |architecture| {
+                        (architecture.to_lowercase(), LabId(family.lab.clone()))
+                    })
+                })
+                .collect(),
         )
     }
 }
@@ -686,6 +694,8 @@ impl CatalogModel {
 struct CatalogModelSource {
     repository: String,
     variants: Vec<CatalogVariant>,
+    #[serde(default)]
+    shared_shards: Vec<PathBuf>,
     #[serde(default)]
     projector: Option<CatalogProjectorSource>,
     license: String,
@@ -937,9 +947,23 @@ fn catalog_source() -> Result<CatalogSource, InventoryError> {
                     .iter()
                     .map(|variant| variant.format.as_str())
                     .collect::<BTreeSet<_>>();
+                let shared_shards = source
+                    .shared_shards
+                    .iter()
+                    .map(PathBuf::as_path)
+                    .collect::<BTreeSet<_>>();
                 source.repository.is_empty()
                     || source.variants.is_empty()
                     || formats.len() != source.variants.len()
+                    || shared_shards.len() != source.shared_shards.len()
+                    || source.shared_shards.iter().any(|path| {
+                        path.as_os_str().is_empty()
+                            || path.is_absolute()
+                            || !path
+                                .extension()
+                                .and_then(|extension| extension.to_str())
+                                .is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))
+                    })
                     || source
                         .projector
                         .as_ref()
@@ -2090,6 +2114,7 @@ impl ReleaseCatalog {
 
 /// One catalog bundle's assessment headers served directly from the release planner bundle in
 /// memory, without materializing temporary sparse files on disk.
+#[derive(Clone)]
 pub struct ReleaseBundleHeaders {
     target_shards: Vec<PathBuf>,
     projector: Option<PathBuf>,
@@ -2117,6 +2142,17 @@ impl ReleaseBundleHeaders {
     #[must_use]
     pub fn contains(&self, path: &Path) -> bool {
         self.files.contains_key(path)
+    }
+
+    /// Retains only the separate draft component's virtual `draft/...` headers so a curated
+    /// drafter can be paired with any target header source without path overlap.
+    #[must_use]
+    pub fn into_draft_only(mut self) -> Option<Self> {
+        self.draft.as_ref()?;
+        self.target_shards.clear();
+        self.projector = None;
+        self.files.retain(|path, _| path.starts_with("draft"));
+        Some(self)
     }
 }
 
@@ -2665,7 +2701,7 @@ impl ResolvingRecommendableCatalog {
             .collect();
         let target_shards = self
             .models
-            .resolve_snapshot_shards(snapshot, &primary.path)
+            .resolve_snapshot_shards_with_shared(snapshot, &primary.path, &source.shared_shards)
             .await?;
         let target_prepared = self
             .models

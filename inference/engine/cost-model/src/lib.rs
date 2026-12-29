@@ -36,6 +36,7 @@ pub mod expert_lines;
 pub mod launch;
 pub mod lines;
 mod miss_model;
+pub mod placement;
 pub mod regime;
 pub mod speculative;
 pub mod step;
@@ -47,22 +48,38 @@ pub use bank::{BankPrices, PassForm, PassLayers, PathRecords, Prior, PriorOverfl
 pub use census::{Census, Kind, LayerCall, LaunchCounts, RoutedCall, RoutedKind};
 pub use compute::{step_seconds, ExpertPass, HostReads};
 pub use expert_lines::{
-    CpuLines, CpuLinesError, Exposed, ExpertLines, GpuLines, Hits, HostLines, LandingLine, LineError, Miss, Moves, Nanoseconds, Pass, PassLine,
+    BusBaseline, CpuLines, CpuLinesError, Exposed, ExpertLines, GpuLines, Hits, HostLines, LandingLine, LineError, Miss, Moves, Nanoseconds, Pass, PassLine,
     PolicyLayout, RowCost, RowLine, Sample, ServedMisses, Site, SiteLines,
 };
 pub use launch::{FrontRoutes, LaunchPrices, TargetCensus};
 pub use lines::{FileLine, ReadLine, RecordLine};
 pub use miss_model::MissModel;
+pub use placement::{
+    apportion_weighted, attention_q_head_align, break_even, expected_attention_kv_range,
+    partition_experts, partition_recurrent_heads, partition_recurrent_heads_rect,
+    price_expert_owned, solve_placement, validate_attention_head_partition,
+    validate_attention_q_range_for_layer, validate_expert_partition,
+    validate_recurrent_head_partition, validate_recurrent_head_partition_rect,
+    AttentionLayerGeometry,
+    AttentionPlacement, BreakEvenAnalysis, DeviceCapability, DeviceFfnResidency, ExpertOwnedPrice,
+    ExpertPlacement, FfnPlacement, IndexRange, LinkCurve, LinkRegime, ModelGeometry, MoeGeometry,
+    PhysicalWeightLayers, PlacementError, PlacementInput, PlacementPlan, PlacementShortage,
+    RateSource,
+    RecurrentGeometry, RecurrentPlacement, RowClassDispatch, SpareVramEntry, SpareVramKind,
+    SpareVramOrder, SublayerPlacement, VocabPlacement, WorkloadPrior, DISPATCH_ROW_CLASSES,
+    LINK_REGIME_CROSSOVER_BYTES, VOCAB_BITMASK_ALIGN,
+};
 pub use regime::{
     pipeline_front_stall_saved, Bytes, BytesPerSecond, Form, Needed, NeededByForm, PathAdmission,
     PathQueueSnapshot, PathTerm, ReadAdmission, Regime, Seconds, SecondsPerByte, VerifyOverhead,
     VerifyRoutes, VramWorkingSet, Waste,
 };
 pub use speculative::{
-    expected_tokens, prior_expected_tokens, sigma_prior, DraftCensus, DraftMethod, DraftWidthCensus, SpeculativePrice, SpeculativeRate,
+    expected_tokens, prior_expected_tokens, sigma_prior, DraftCensus, DraftMethod, DraftWidthCensus,
+    SpeculativePrice, SpeculativeRate,
 };
 pub use step::{LayerLoad, LayerRun, Lead, ReadAhead, StepInputs, StepTime};
-pub use terms::{ContentionDomain, PathKind, ResourceTerms, Terms};
+pub use terms::{ContentionDomain, InterconnectKind, MeshContentionDomain, MeshTerms, PathKind, ResourceTerms, Terms};
 pub use streamed::{step_inputs, DecodePrice, FormSeconds, HeldSlots, LayerReads, LiveDecode, StreamedLayer, StreamedLayers, StreamedPartition, StreamedStep};
 pub use wall_model::{CeLatency, DECODE_STAGE_SLOTS_MAX, TierServicePrices, WallModel, decode_stage_slots_for};
 

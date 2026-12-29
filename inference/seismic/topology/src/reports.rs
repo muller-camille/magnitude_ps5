@@ -14,11 +14,11 @@
 use crate::kind::{KindMemory, KindReport};
 use crate::model::{
     AllocationLimit, Availability, Builder, CacheSize, DeviceMemory, DeviceTopology, Diagnostic,
-    ExecutorBuilder, ExecutorKind, ExecutorReport, Grant, GrantKind, GrantSource, Host, Limits,
-    NativeAllocations, OwnKind, OwnPath, PhysicalDeviceId, PhysicalIdentity, Reported, ReportedBy,
-    Revision, StoreId, StoreKind, VolumeId,
+    ExecutorBuilder, ExecutorKind, ExecutorReport, Grant, GrantKind, GrantSource, Host,
+    InterconnectKind, Limits, NativeAllocations, OwnKind, OwnPath, PhysicalDeviceId,
+    PhysicalIdentity, Reported, ReportedBy, Revision, StoreId, StoreKind, VolumeId,
 };
-use crate::placement::{is_window, place, Contract};
+use crate::placement::{is_usable_unified_heap, is_window, place, Contract};
 use crate::processors::{HostNode, Processors};
 use crate::selector::ExecutorSelector;
 use crate::system::SystemIdentity;
@@ -122,6 +122,39 @@ pub struct CudaReport {
     pub kinds: Vec<KindReport>,
     /// Hardware properties queried from the CUDA device, when reported.
     pub properties: Option<seismic_lang::device::DeviceProperties>,
+    /// Peer-to-peer capabilities to other discovered CUDA devices, queried via
+    /// `cuDeviceCanAccessPeer` and `cuDeviceGetP2PAttribute`.
+    pub peers: Vec<CudaPeerReport>,
+}
+
+/// Peer-to-peer capability from one CUDA device to `peer_uuid`, as reported
+/// by `cuDeviceCanAccessPeer` and `cuDeviceGetP2PAttribute`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CudaPeerReport {
+    /// Target peer device UUID (`cuDeviceGetUuid_v2`).
+    pub peer_uuid: [u8; 16],
+    /// `cuDeviceCanAccessPeer != 0`.
+    pub can_access_peer: bool,
+    /// `CU_DEVICE_P2P_ATTRIBUTE_NATIVE_ATOMIC_SUPPORTED != 0`.
+    pub native_atomic_supported: bool,
+    /// `CU_DEVICE_P2P_ATTRIBUTE_PERFORMANCE_RANK`, when reported.
+    pub performance_rank: Option<i32>,
+    /// `CU_DEVICE_P2P_ATTRIBUTE_CUDA_ARRAY_ACCESS_SUPPORTED != 0`.
+    pub cuda_array_access_supported: bool,
+}
+
+impl CudaPeerReport {
+    /// Classify the physical interconnect fabric from standard CUDA driver
+    /// P2P capability queries without vendor/model hardcoding.
+    pub fn interconnect_kind(&self) -> InterconnectKind {
+        if !self.can_access_peer {
+            InterconnectKind::HostStaged
+        } else if self.native_atomic_supported {
+            InterconnectKind::NvLink
+        } else {
+            InterconnectKind::PcieP2p
+        }
+    }
 }
 
 /// Whose memory a CUDA device reports its memory is.
@@ -167,6 +200,26 @@ pub struct VulkanReport {
     pub has_side_queue: bool,
 }
 
+impl VulkanReport {
+    /// The persistent executor [`crate::Identity`] that [`build`] assigns to this
+    /// Vulkan report (`PhysicalIdentity::Host` for software CPU devices,
+    /// `PhysicalIdentity::Uuid` for GPUs).
+    pub fn executor_identity(&self, host_identity: &str) -> crate::Identity {
+        let physical = if self.kind == ExecutorKind::Cpu {
+            PhysicalIdentity::Host {
+                machine: host_identity.to_owned(),
+            }
+        } else {
+            PhysicalIdentity::Uuid(self.uuid)
+        };
+        crate::Identity {
+            physical,
+            backend: crate::BackendName::Vulkan,
+            driver: self.driver.clone(),
+        }
+    }
+}
+
 /// A Vulkan device's memory as the backend reports it.
 #[derive(Debug)]
 pub struct VulkanMemory {
@@ -174,6 +227,23 @@ pub struct VulkanMemory {
     /// the device to the dedicated memory the OS reports for its adapter.
     pub luid: Option<[u8; 8]>,
     pub heaps: Vec<VulkanHeap>,
+    /// Structural DRM memory limits read from Linux sysfs (`mem_info_vram_total`
+    /// and `mem_info_gtt_total`), when reported by the kernel driver (e.g.
+    /// `amdgpu` APUs). Static kernel/BIOS ceilings, never transient live
+    /// cross-process dips (#382, #492).
+    pub drm: Option<DrmMemory>,
+}
+
+/// Structural GPU memory limits reported by the Linux DRM kernel driver in
+/// sysfs (`mem_info_vram_total`, `mem_info_gtt_total`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrmMemory {
+    /// Dedicated / BIOS-carved VRAM (`mem_info_vram_total`), excluded from
+    /// Linux `/proc/meminfo` `MemTotal`.
+    pub vram_total: u64,
+    /// Host-backed GTT aperture ceiling (`mem_info_gtt_total`, bounded by
+    /// `ttm.pages_limit` / `amdgpu.gttsize`).
+    pub gtt_total: u64,
 }
 
 #[derive(Debug)]
@@ -181,12 +251,6 @@ pub struct VulkanHeap {
     pub bytes: u64,
     /// `VK_MEMORY_HEAP_DEVICE_LOCAL_BIT`.
     pub device_local: bool,
-    /// `VK_EXT_memory_budget` `heapBudget` observed at discovery (`None` when
-    /// unreported, e.g. in static fixtures). On Windows WDDM this is
-    /// permanently below `bytes` even on an idle GPU (~10–15% OS carve-out);
-    /// static `Grant` sizing caps at this budget so catalog assessment agrees
-    /// with live `VK_EXT_memory_budget` headroom.
-    pub budget: Option<u64>,
 }
 
 /// One display adapter as the OS reports it.
@@ -197,10 +261,9 @@ pub struct AdapterReport {
     /// Memory the OS reports as dedicated to the adapter, which it does not
     /// manage.
     pub dedicated: u64,
-    /// WDDM's per-process local video memory budget
-    /// (`IDXGIAdapter3::QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)`
-    /// `Budget`), when available on Windows.
-    pub local_budget: Option<u64>,
+    /// Shared system memory WDDM permits the adapter to map
+    /// (`DXGI_ADAPTER_DESC1::SharedSystemMemory`), typically 50% of RAM.
+    pub shared: u64,
 }
 
 #[derive(Debug)]
@@ -311,10 +374,18 @@ fn undecided(reports: &Reports, uuid: [u8; 16]) -> String {
     }
 }
 
+impl Reports {
+    /// The persistent machine identity [`build`] assigns to
+    /// [`PhysicalIdentity::Host`].
+    pub fn host_identity(&self) -> String {
+        format!("{};ram={}", self.cpu.identity, self.host.value)
+    }
+}
+
 /// The revision `revision` of the machine `reports` describe.
 pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
     let host_info = Host {
-        identity: format!("{};ram={}", reports.cpu.identity, reports.host.value),
+        identity: reports.host_identity(),
         cpu_model: reports.cpu_model.clone(),
         os_build: reports.os_build.clone(),
         page_bytes: reports.page,
@@ -402,6 +473,10 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             (DeviceMemory::Host, PhysicalIdentity::Uuid(uuid)) => {
                 dedicated(&reports.adapters, adapter_luid(reports, *uuid))
                     .map(|bytes| Reported::new(bytes, ReportedBy::DxgiDedicatedMemory))
+                    .or_else(|| {
+                        drm_vram_total(reports, *uuid)
+                            .map(|bytes| Reported::new(bytes, ReportedBy::LinuxDrmVramTotal))
+                    })
             }
             (DeviceMemory::Own, identity) => own
                 .iter()
@@ -425,17 +500,30 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
     }
 
     // CPU: both kinds on host RAM, ungranted.
-    let cpu = {
+    let (cpu, cpu_available) = {
+        let placements = match &reports.cpu.availability {
+            Availability::Available => {
+                plan_placements(std::slice::from_ref(&reports.cpu.kind), true)
+            }
+            Availability::Unavailable { reason } => Err(reason.clone()),
+        };
+        let cpu_availability = availability(placements.as_ref().map(|_| ()).map_err(Clone::clone));
+        let is_available = cpu_availability == Availability::Available;
         let mut executor = builder.executor(ExecutorReport {
             physical: host,
             selector: ExecutorSelector::HostCpu,
             kind: ExecutorKind::Cpu,
             name: reports.cpu.name.clone(),
-            availability: reports.cpu.availability.clone(),
+            availability: cpu_availability,
             driver: reports.os_build.clone(),
             limits: Limits {
                 max_allocation: AllocationLimit::AddressSpace(reports.cpu.max_allocation),
-                allocations: Ok(NativeAllocations { least: 0, granularity: reports.page }),
+                allocations: Ok(NativeAllocations {
+                    least: 0,
+                    granularity: reports.page,
+                    max_allocation: reports.cpu.max_allocation,
+                    target_pool_objects: 0,
+                }),
             },
             tensor_operations: false,
             prefers_direct_prefill: false,
@@ -443,16 +531,16 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             wddm: false,
             properties: reports.cpu.properties,
         });
-        if reports.cpu.availability == Availability::Available {
+        if let Ok(placements) = placements {
             let path = executor.ungranted(host_ram);
             place_kinds(
                 &mut executor,
                 std::slice::from_ref(&reports.cpu.kind),
-                true,
+                &placements,
                 |executor, kind| executor.kind(kind, &[path]),
             );
         }
-        executor.id()
+        (executor.id(), is_available)
     };
 
     // Metal: a device whose memory is the host's places as every such
@@ -463,6 +551,10 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
     for metal in &reports.metal {
         let physical = builder.device(&PhysicalIdentity::Registry(metal.registry_id));
         let own = own_memory(&builder, physical);
+        let placements = metal
+            .admission
+            .clone()
+            .and_then(|()| plan_placements(&metal.kinds, metal.unified));
         let mut executor = builder.executor(ExecutorReport {
             physical,
             selector: ExecutorSelector::Metal {
@@ -474,7 +566,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                 ExecutorKind::DiscreteGpu
             },
             name: metal.name.clone(),
-            availability: availability(metal.admission.clone()),
+            availability: availability(placements.as_ref().map(|_| ()).map_err(Clone::clone)),
             driver: reports.os_build.clone(),
             limits: Limits {
                 max_allocation: AllocationLimit::Device {
@@ -482,7 +574,12 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                     by: ReportedBy::MetalMaxBufferLength,
                 },
                 // Its buffers are mappings of whole host pages.
-                allocations: Ok(NativeAllocations { least: 0, granularity: reports.page }),
+                allocations: Ok(NativeAllocations {
+                    least: 0,
+                    granularity: reports.page,
+                    max_allocation: metal.max_allocation,
+                    target_pool_objects: 0,
+                }),
             },
             tensor_operations: metal.tensor_operations,
             prefers_direct_prefill: false,
@@ -490,9 +587,9 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             wddm: false,
             properties: metal.properties,
         });
-        if metal.admission.is_err() {
+        let Ok(placements) = placements else {
             continue;
-        }
+        };
         let working_set = Reported::new(metal.working_set, ReportedBy::MetalRecommendedWorkingSet);
         let status = Some(GrantSource::MetalWorkingSet { registry_id: metal.registry_id, before: 0 });
         let paths = match metal.unified {
@@ -510,7 +607,9 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                 host: executor.ungranted(host_ram),
             },
         };
-        place_kinds(&mut executor, &metal.kinds, metal.unified, |executor, kind| executor.kind(kind, &paths.along(kind)));
+        place_kinds(&mut executor, &metal.kinds, &placements, |executor, kind| {
+            executor.kind(kind, &paths.along(kind))
+        });
     }
 
     // CUDA: a device whose memory is its own places device storage on it
@@ -527,13 +626,15 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             if memory == DeviceMemory::Undecided {
                 return Err(undecided(reports, cuda.uuid));
             }
-            match &cuda.memory {
-                CudaMemory::Host => Ok(None),
-                CudaMemory::Own { usable: Ok(usable) } => Ok(Some(*usable)),
+            let usable = match &cuda.memory {
+                CudaMemory::Host => None,
+                CudaMemory::Own { usable: Ok(usable) } => Some(*usable),
                 CudaMemory::Own { usable: Err(error) } => {
-                    Err(format!("its CUDA context could not be created: {error}"))
+                    return Err(format!("its CUDA context could not be created: {error}"));
                 }
-            }
+            };
+            let contracts = plan_placements(&cuda.kinds, memory == DeviceMemory::Host)?;
+            Ok((usable, contracts))
         });
         let mut executor = builder.executor(ExecutorReport {
             physical,
@@ -544,23 +645,33 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                 ExecutorKind::DiscreteGpu
             },
             name: cuda.name.clone(),
-            availability: availability(placement.clone().map(|_| ())),
+            availability: availability(placement.as_ref().map(|_| ()).map_err(Clone::clone)),
             driver: cuda.driver.clone(),
             limits: Limits {
                 max_allocation: AllocationLimit::Device {
                     bytes: cuda.max_allocation,
                     by: ReportedBy::CudaTotalMemory,
                 },
-                allocations: Ok(NativeAllocations { least: 0, granularity: cuda.allocation_granularity }),
+                allocations: Ok(NativeAllocations {
+                    least: 0,
+                    granularity: cuda.allocation_granularity,
+                    max_allocation: cuda.max_allocation,
+                    target_pool_objects: 0,
+                }),
             },
             tensor_operations: false,
             prefers_direct_prefill: cuda.prefers_direct_prefill,
             has_side_queue: true,
-            wddm: cuda.luid.is_some(),
+            wddm: cuda
+                .luid
+                .is_some_and(|luid| reports.adapters.iter().any(|adapter| adapter.luid == luid)),
             properties: cuda.properties,
         });
-        let paths = match placement {
-            Ok(None) => KindPaths::Alike(host_class_paths(
+        let Ok((usable, contracts)) = placement else {
+            continue;
+        };
+        let paths = match usable {
+            None => KindPaths::Alike(host_class_paths(
                 &mut executor,
                 own,
                 host_ram,
@@ -571,41 +682,57 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                 // knows (`RuntimeStatus`).
                 |_| None,
             )),
-            Ok(Some(usable)) => {
-                // On Windows WDDM, `cuMemGetInfo` does not enforce WDDM's
-                // per-process local VRAM budget; cap usable VRAM at DXGI's
-                // `Budget` and attach a live `DxgiLocalBudget` grant source so
-                // `cuMemAlloc` never triggers silent CUDA Sysmem Fallback.
-                let wddm_budget = local_budget(&reports.adapters, cuda.luid);
-                let grant_bytes = match wddm_budget {
-                    Some(budget) if budget < usable => {
-                        Reported::new(budget, ReportedBy::DxgiLocalBudget)
-                    }
-                    _ => Reported::new(usable, ReportedBy::CudaUsableMemory),
-                };
+            Some(usable) => {
+                // Static `DeviceTopology` capacity stays equal to physical
+                // usable VRAM (`CudaUsableMemory`) so a momentary dip at
+                // discovery time never permanently caps usable VRAM (#382).
+                // On Windows WDDM (`cuda.luid` matched to a DXGI adapter),
+                // attach a live `GrantSource::DxgiLocalBudget` so status
+                // readings enforce WDDM's per-process local VRAM budget
+                // dynamically at runtime.
                 let status = cuda
                     .luid
-                    .filter(|_| wddm_budget.is_some())
+                    .filter(|luid| reports.adapters.iter().any(|adapter| adapter.luid == *luid))
                     .map(|luid| GrantSource::DxgiLocalBudget { luid });
+                // On Windows WDDM (`cuda.luid` matched to a DXGI adapter with
+                // `SharedSystemMemory > 0`), bound the discrete `HostRam`
+                // access path (`Contract::Shared`/`Upload`/`Words`) by WDDM's
+                // static `SharedSystemMemory` ceiling and attach a live
+                // `GrantSource::DxgiNonLocalBudget` so static assessment, live
+                // preview, and runtime enforcement share the same non-local
+                // aperture ceiling. Non-WDDM CUDA (Linux, Windows TCC) stays
+                // ungranted.
+                let host = match cuda.luid.and_then(|luid| {
+                    shared_system_memory(&reports.adapters, Some(luid)).map(|shared| (luid, shared))
+                }) {
+                    Some((luid, shared)) => executor.granted(
+                        host_ram,
+                        Grant {
+                            bytes: Reported::new(shared, ReportedBy::DxgiSharedSystemMemory),
+                            kind: GrantKind::DiscreteHostAperture,
+                        },
+                        Some(GrantSource::DxgiNonLocalBudget { luid }),
+                    ),
+                    None => executor.ungranted(host_ram),
+                };
                 KindPaths::Own {
                     device: executor.granted(
                         own.expect("a CUDA device whose memory is its own has a store")
                             .0,
                         Grant {
-                            bytes: grant_bytes,
+                            bytes: Reported::new(usable, ReportedBy::CudaUsableMemory),
                             kind: GrantKind::DeviceOpened,
                         },
                         status,
                     ),
-                    host: executor.ungranted(host_ram),
+                    host,
                 }
             }
-            Err(_) => continue,
         };
         place_kinds(
             &mut executor,
             &cuda.kinds,
-            memory == DeviceMemory::Host,
+            &contracts,
             |executor, kind| executor.kind(kind, &paths.along(kind)),
         );
     }
@@ -619,32 +746,59 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
         };
         let own = own_memory(&builder, physical);
         let heaps = &vulkan.memory;
-        // A device without a least memory object is unavailable for it.
-        let placement = vulkan.floor.clone().and(vulkan.least_object.clone().map(drop)).and_then(|()| match memory {
-            DeviceMemory::Host => Ok(Decided::Host),
-            DeviceMemory::Own => Ok(Decided::Own),
-            DeviceMemory::Undecided => Err(undecided(reports, vulkan.uuid)),
-        });
+        // A device without a least memory object or a complete placement
+        // across every contract is unavailable for it.
+        let placement = vulkan
+            .floor
+            .clone()
+            .and(vulkan.least_object.clone().map(drop))
+            .and_then(|()| {
+                let decided = match memory {
+                    DeviceMemory::Host => Decided::Host,
+                    DeviceMemory::Own => Decided::Own,
+                    DeviceMemory::Undecided => return Err(undecided(reports, vulkan.uuid)),
+                };
+                let contracts =
+                    plan_placements(&vulkan.kinds, matches!(decided, Decided::Host))?;
+                Ok((decided, contracts))
+            });
+        let wddm = vulkan.kind != ExecutorKind::Cpu
+            && vulkan
+                .memory
+                .luid
+                .is_some_and(|luid| reports.adapters.iter().any(|adapter| adapter.luid == luid));
         let mut executor = builder.executor(ExecutorReport {
             physical,
             selector: ExecutorSelector::Vulkan { uuid: vulkan.uuid },
             kind: vulkan.kind,
             name: vulkan.name.clone(),
-            availability: availability(placement.clone().map(|_| ())),
+            availability: availability(placement.as_ref().map(|_| ()).map_err(Clone::clone)),
             driver: vulkan.driver.clone(),
             limits: Limits {
                 max_allocation: AllocationLimit::Device {
                     bytes: vulkan.max_allocation,
                     by: ReportedBy::VulkanMaxAllocation,
                 },
-                allocations: vulkan.least_object.clone().map(|least| NativeAllocations { least, granularity: 1 }),
+                allocations: vulkan.least_object.clone().map(|least| NativeAllocations {
+                    least,
+                    granularity: 1,
+                    max_allocation: vulkan.max_allocation,
+                    target_pool_objects: if wddm {
+                        crate::WDDM_TARGET_POOL_OBJECTS
+                    } else {
+                        0
+                    },
+                }),
             },
             tensor_operations: false,
             prefers_direct_prefill: false,
             has_side_queue: vulkan.has_side_queue,
-            wddm: false,
+            wddm,
             properties: vulkan.properties,
         });
+        let Ok((decided, contracts)) = placement else {
+            continue;
+        };
         // A device whose memory is the host's: its heaps together state one
         // total, split across heaps only as a presentation; the heaps'
         // live budget is attributed along the placement, which every kind is
@@ -653,20 +807,22 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
         // granted the heap's size; one to host RAM, ungranted, for every kind
         // on a host heap, on a small BAR window (<= WINDOW_BYTES), and for
         // imported host pages.
-        let alike = match placement {
-            Ok(Decided::Host) => {
-                let raw_total = heaps.heaps.iter().map(|heap| heap.bytes).sum::<u64>();
-                let budgeted_total = heaps
-                    .heaps
+        let alike = match decided {
+            Decided::Host => {
+                let included = (0..heaps.heaps.len())
+                    .filter(|&index| is_usable_unified_heap(&vulkan.kinds, index))
+                    .collect::<Vec<_>>();
+                let raw_total = included
                     .iter()
-                    .map(|heap| heap.budget.map_or(heap.bytes, |budget| budget.min(heap.bytes)))
+                    .map(|&index| heaps.heaps[index].bytes)
                     .sum::<u64>();
-                let total = if budgeted_total < raw_total {
-                    Reported::new(budgeted_total, ReportedBy::VulkanHeapBudget)
-                } else {
-                    Reported::new(raw_total, ReportedBy::VulkanHeaps)
+                let bounded_total = match heaps.drm {
+                    Some(drm) if drm.vram_total > 0 || drm.gtt_total > 0 => {
+                        raw_total.min(drm.vram_total.saturating_add(drm.gtt_total))
+                    }
+                    _ => raw_total,
                 };
-                let all = (0..heaps.heaps.len()).collect::<Vec<_>>();
+                let total = Reported::new(bounded_total, ReportedBy::VulkanHeaps);
                 Some(host_class_paths(
                     &mut executor,
                     own,
@@ -677,20 +833,21 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                     |before| {
                         Some(GrantSource::VulkanHeaps {
                             uuid: vulkan.uuid,
-                            heaps: all.clone(),
+                            heaps: included.clone(),
                             before,
                         })
                     },
                 ))
             }
-            Ok(Decided::Own) => None,
-            Err(_) => continue,
+            Decided::Own => None,
         };
         let mut local: HashMap<usize, OwnPath> = HashMap::new();
+        let mut host_heaps: HashMap<usize, OwnPath> = HashMap::new();
+        let dxgi_shared = shared_system_memory(&reports.adapters, vulkan.memory.luid);
         place_kinds(
             &mut executor,
             &vulkan.kinds,
-            memory == DeviceMemory::Host,
+            &contracts,
             |executor, kind| {
                 let along = match (&alike, kind.memory) {
                     (Some(paths), _) => paths.clone(),
@@ -698,17 +855,28 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                         if !is_window(kind) =>
                     {
                         vec![*local.entry(index).or_insert_with(|| {
-                            let granted = match heaps.heaps.get(index).and_then(|heap| heap.budget) {
-                                Some(budget) if budget < bytes => {
-                                    Reported::new(budget, ReportedBy::VulkanHeapBudget)
-                                }
-                                _ => Reported::new(bytes, ReportedBy::VulkanHeap),
-                            };
                             executor.granted(
                                 own.expect("a device-local heap is its own memory").0,
                                 Grant {
-                                    bytes: granted,
+                                    bytes: Reported::new(bytes, ReportedBy::VulkanHeap),
                                     kind: GrantKind::DeviceUnopened,
+                                },
+                                Some(GrantSource::VulkanHeaps {
+                                    uuid: vulkan.uuid,
+                                    heaps: vec![index],
+                                    before: 0,
+                                }),
+                            )
+                        })]
+                    }
+                    (None, KindMemory::Heap { index, device_local: false, bytes }) => {
+                        let cap = dxgi_shared.map_or(bytes, |shared| bytes.min(shared));
+                        vec![*host_heaps.entry(index).or_insert_with(|| {
+                            executor.granted(
+                                host_ram,
+                                Grant {
+                                    bytes: Reported::new(cap, ReportedBy::VulkanHeap),
+                                    kind: GrantKind::DiscreteHostAperture,
                                 },
                                 Some(GrantSource::VulkanHeaps {
                                     uuid: vulkan.uuid,
@@ -731,8 +899,10 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
     }
 
     // Transfer paths: each executor's copies between host RAM and the other
-    // stores it reaches, and the CPU's file reads from each volume.
-    let mut transfers = Vec::new();
+    // stores it reaches, the CPU's file reads from each volume, and pairwise
+    // GPU-to-GPU transfers between discrete device-memory stores.
+    let mut transfers: Vec<(StoreId, StoreId, crate::model::ExecutorId, Option<InterconnectKind>)> =
+        Vec::new();
     let topology = builder.topology();
     for executor in topology.executors() {
         let mut reached: Vec<StoreId> = Vec::new();
@@ -745,19 +915,52 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             }
         }
         for store in reached {
-            transfers.push((host_ram, store, executor.id()));
-            transfers.push((store, host_ram, executor.id()));
+            transfers.push((host_ram, store, executor.id(), None));
+            transfers.push((store, host_ram, executor.id(), None));
         }
     }
-    if reports.cpu.availability == Availability::Available {
+    if cpu_available {
         for store in topology.stores() {
             if let StoreKind::Volume(_) = store.kind() {
-                transfers.push((store.id(), host_ram, cpu));
+                transfers.push((store.id(), host_ram, cpu, None));
             }
         }
     }
-    for (from, to, by) in transfers {
-        builder.transfer(from, to, by);
+    // Pairwise GPU-to-GPU transfer paths between available discrete GPU
+    // executors owning distinct `DeviceMemory` stores on the same backend.
+    let gpu_stores: Vec<(&crate::model::Executor, StoreId)> = topology
+        .executors()
+        .iter()
+        .filter(|executor| *executor.availability() == Availability::Available)
+        .filter_map(|executor| {
+            let store = topology.stores().iter().find(|store| {
+                matches!(store.kind(), StoreKind::DeviceMemory(physical) if *physical == executor.physical())
+            })?;
+            Some((executor, store.id()))
+        })
+        .collect();
+    for &(src_exec, src_store) in &gpu_stores {
+        for &(dst_exec, dst_store) in &gpu_stores {
+            if src_store == dst_store || src_exec.backend() != dst_exec.backend() {
+                continue;
+            }
+            let interconnect = match (src_exec.selector(), dst_exec.selector()) {
+                (
+                    ExecutorSelector::Cuda { uuid: src_uuid },
+                    ExecutorSelector::Cuda { uuid: dst_uuid },
+                ) => reports
+                    .cuda
+                    .iter()
+                    .find(|cuda| cuda.uuid == src_uuid)
+                    .and_then(|cuda| cuda.peers.iter().find(|peer| peer.peer_uuid == dst_uuid))
+                    .map_or(InterconnectKind::HostStaged, CudaPeerReport::interconnect_kind),
+                _ => InterconnectKind::HostStaged,
+            };
+            transfers.push((src_store, dst_store, src_exec.id(), Some(interconnect)));
+        }
+    }
+    for (from, to, by, interconnect) in transfers {
+        builder.transfer(from, to, by, interconnect);
     }
 
     for diagnostic in &reports.diagnostics {
@@ -814,20 +1017,40 @@ impl KindPaths {
     }
 }
 
-/// Apply the placement rule to a backend's `kinds`: every contract
-/// is placed, and every kind placed anywhere joins the executor by `add`, in
-/// the order the placements name them, which is the order their paths are
-/// made in.
+/// Compute each contract's placement among `kinds`, returning an
+/// unavailability reason if any contract in [`Contract::ALL`] receives no
+/// storage kind. Checked before marking an executor [`Availability::Available`]
+/// so every available executor places every contract by construction.
+fn plan_placements(
+    kinds: &[KindReport],
+    memory_is_host: bool,
+) -> Result<[Vec<u32>; Contract::COUNT], String> {
+    let mut placements = std::array::from_fn(|_| Vec::new());
+    for contract in Contract::ALL {
+        let placed = place(kinds, memory_is_host, contract);
+        if placed.is_empty() {
+            return Err(format!(
+                "no reported storage kind satisfies the {contract:?} contract"
+            ));
+        }
+        placements[contract as usize] = placed;
+    }
+    Ok(placements)
+}
+
+/// Apply pre-verified contract `placements` to `executor`: every kind placed
+/// anywhere joins the executor by `add`, in the order the placements name
+/// them, which is the order their paths are made in.
 fn place_kinds(
     executor: &mut ExecutorBuilder<'_>,
     kinds: &[KindReport],
-    memory_is_host: bool,
+    placements: &[Vec<u32>; Contract::COUNT],
     mut add: impl FnMut(&mut ExecutorBuilder<'_>, &KindReport) -> OwnKind,
 ) {
     let mut added: Vec<(u32, OwnKind)> = Vec::new();
     for contract in Contract::ALL {
         let mut placed = Vec::new();
-        for id in place(kinds, memory_is_host, contract) {
+        for &id in &placements[contract as usize] {
             let own = match added.iter().find(|(kind, _)| *kind == id) {
                 Some((_, own)) => *own,
                 None => {
@@ -901,14 +1124,26 @@ fn dedicated(adapters: &[AdapterReport], luid: Option<[u8; 8]>) -> Option<u64> {
         .filter(|bytes| *bytes > 0)
 }
 
-/// WDDM's per-process local video memory budget for the adapter of `luid`,
-/// when DXGI reported a positive budget.
-fn local_budget(adapters: &[AdapterReport], luid: Option<[u8; 8]>) -> Option<u64> {
+/// The shared system memory WDDM permits the adapter of `luid` to map
+/// (`DXGI_ADAPTER_DESC1::SharedSystemMemory`), when non-zero.
+fn shared_system_memory(adapters: &[AdapterReport], luid: Option<[u8; 8]>) -> Option<u64> {
     let luid = luid?;
     adapters
         .iter()
         .find(|adapter| adapter.luid == luid)
-        .and_then(|adapter| adapter.local_budget)
+        .map(|adapter| adapter.shared)
+        .filter(|bytes| *bytes > 0)
+}
+
+/// The BIOS-carved VRAM (`mem_info_vram_total`) reported by the Linux DRM
+/// driver for `uuid`, when non-zero.
+fn drm_vram_total(reports: &Reports, uuid: [u8; 16]) -> Option<u64> {
+    reports
+        .vulkan
+        .iter()
+        .filter(|vulkan| vulkan.uuid == uuid)
+        .find_map(|vulkan| vulkan.memory.drm)
+        .map(|drm| drm.vram_total)
         .filter(|bytes| *bytes > 0)
 }
 
@@ -919,7 +1154,7 @@ mod tests {
     use crate::placement::WINDOW_BYTES;
 
     #[test]
-    fn vulkan_window_only_device_routes_window_heap_to_host_ram_without_panicking() {
+    fn vulkan_window_only_device_is_unavailable_without_panicking() {
         let mut reports = crate::fixtures::rtx3090_host();
         let uuid = [0x42; 16];
         reports.vulkan.push(VulkanReport {
@@ -937,8 +1172,8 @@ mod tests {
                 heaps: vec![VulkanHeap {
                     bytes: WINDOW_BYTES,
                     device_local: true,
-                    budget: None,
                 }],
+                drm: None,
             },
             kinds: vec![KindReport {
                 id: 0,
@@ -957,10 +1192,18 @@ mod tests {
         });
 
         let topology = build(Revision::next(), &reports);
+        crate::fixtures::assert_consistent(&topology);
         let executor = topology
             .resolve(ExecutorSelector::Vulkan { uuid })
             .expect("window-only Vulkan executor should be present");
-        assert_eq!(executor.availability(), &Availability::Available);
+        assert!(
+            matches!(
+                executor.availability(),
+                Availability::Unavailable { reason } if reason.contains("DeviceOnly")
+            ),
+            "discrete GPU with no own heap must be Unavailable (not Available with empty DeviceOnly), got {:?}",
+            executor.availability()
+        );
         assert!(
             topology
                 .stores()
@@ -968,19 +1211,203 @@ mod tests {
                 .all(|store| !matches!(store.kind(), StoreKind::DeviceMemory(id) if *id == executor.physical())),
             "a device whose only device-local heap is a BAR window has no own DeviceMemory store"
         );
+        for contract in Contract::ALL {
+            assert!(executor.paths(contract).is_empty());
+        }
+    }
+
+    #[test]
+    fn vulkan_discrete_bar_window_routes_window_heap_to_host_ram_without_panicking() {
+        let mut reports = crate::fixtures::rtx3090_host();
+        let uuid = [0x43; 16];
+        let vram_bytes = 8 * crate::fixtures::GB;
+        reports.vulkan.push(VulkanReport {
+            uuid,
+            kind: ExecutorKind::DiscreteGpu,
+            memory_is_host: Some(false),
+            name: "Discrete GPU with VRAM + BAR window".into(),
+            floor: Ok(()),
+            driver: "vulkan driver 1".into(),
+            max_allocation: vram_bytes,
+            least_object: Ok(4096),
+            host_node: HostNode::Any,
+            memory: VulkanMemory {
+                luid: None,
+                heaps: vec![
+                    VulkanHeap {
+                        bytes: vram_bytes,
+                        device_local: true,
+                    },
+                    VulkanHeap {
+                        bytes: WINDOW_BYTES,
+                        device_local: true,
+                    },
+                ],
+                drm: None,
+            },
+            kinds: vec![
+                KindReport {
+                    id: 0,
+                    name: "device local".into(),
+                    reach: Reach::Device,
+                    memory: KindMemory::Heap {
+                        index: 0,
+                        device_local: true,
+                        bytes: vram_bytes,
+                    },
+                },
+                KindReport {
+                    id: 1,
+                    name: "bar window".into(),
+                    reach: Reach::Mapped {
+                        reads: HostReads::Uncached,
+                    },
+                    memory: KindMemory::Heap {
+                        index: 1,
+                        device_local: true,
+                        bytes: WINDOW_BYTES,
+                    },
+                },
+            ],
+            properties: None,
+            has_side_queue: false,
+        });
+
+        let topology = build(Revision::next(), &reports);
+        crate::fixtures::assert_consistent(&topology);
+        let executor = topology
+            .resolve(ExecutorSelector::Vulkan { uuid })
+            .expect("Vulkan executor should be present");
+        assert_eq!(executor.availability(), &Availability::Available);
         let host_ram = topology.host_ram().id();
+        for contract in [Contract::Upload, Contract::Shared, Contract::Words] {
+            let paths = executor.paths(contract);
+            assert_eq!(paths.len(), 1);
+            let path = topology.access_path(paths[0]).expect("path belongs to topology");
+            assert_eq!(path.store(), host_ram, "BAR window kind routes to host_ram for {contract:?}");
+            assert!(path.grant().is_none(), "host_ram fallback path is ungranted");
+        }
+    }
+
+    /// Issue #670: Qualcomm Adreno X2-90 exposes a protected-only `DEVICE_LOCAL`
+    /// heap (`heap[1]`, type 8 `0x0021 = DEVICE_LOCAL | PROTECTED`) alongside
+    /// its main unified heap (`heap[0]`). Heaps with no reported usable kinds
+    /// must be excluded from both static `VulkanHeaps` capacity and live
+    /// `GrantSource::VulkanHeaps` sampling, and must never be placed for any
+    /// buffer contract.
+    #[test]
+    fn vulkan_unified_protected_only_heap_excluded_from_capacity_and_budget() {
+        let reports = crate::fixtures::adreno_x2_90_windows();
+        let topology = build(Revision::next(), &reports);
+        crate::fixtures::assert_consistent(&topology);
+        let uuid = crate::fixtures::uuid(crate::fixtures::ADRENO_X2_90_WINDOWS_UUID);
+        let executor = topology
+            .resolve(ExecutorSelector::Vulkan { uuid })
+            .expect("Adreno X2-90 Vulkan executor should be present");
+        assert_eq!(executor.availability(), &Availability::Available);
+
+        // No protected or lazily-allocated memory type (e.g. type 8 on heap 1,
+        // types 9..=10 on heap 2) may appear in any contract's placement.
         let placed_kinds: Vec<_> = topology
             .kinds()
             .iter()
             .filter(|kind| kind.executor() == executor.id())
             .collect();
-        assert_eq!(placed_kinds.len(), 1, "BAR window kind is placed for Upload");
+        assert!(!placed_kinds.is_empty(), "Adreno X2-90 must place usable kinds");
         for kind in placed_kinds {
-            for &path_id in kind.paths() {
-                let path = topology.access_path(path_id).expect("path belongs to topology");
-                assert_eq!(path.store(), host_ram, "window kind routes to host_ram");
-                assert!(path.grant().is_none(), "host_ram fallback path is ungranted");
-            }
+            assert_ne!(kind.native().id, 8, "protected memory type 8 must never be placed");
+            assert!(
+                matches!(kind.memory(), KindMemory::Heap { index: 0, .. }),
+                "Adreno X2-90 must place only on usable heap 0, got {:?}",
+                kind.memory()
+            );
         }
+
+        // Static VulkanHeaps grant sums ONLY usable heap 0, never protected heap 1 or heap 2.
+        let heap0_bytes = crate::fixtures::ADRENO_X2_90_WINDOWS_HEAPS[0];
+        let total_granted: u64 = topology
+            .grant_sources()
+            .filter(|(path, _, _)| path.executor() == executor.id())
+            .map(|(_, bytes, source)| {
+                match source {
+                    GrantSource::VulkanHeaps { heaps, .. } => {
+                        assert_eq!(
+                            heaps,
+                            &[0],
+                            "live VulkanHeaps budget must track only usable heap 0, excluding protected heap 1 and unusable heap 2"
+                        );
+                    }
+                    other => panic!("unexpected grant source on unified Vulkan device: {other:?}"),
+                }
+                bytes
+            })
+            .sum();
+        assert_eq!(
+            total_granted, heap0_bytes,
+            "static grant must equal heap 0 alone (not heap 0 + protected heap 1 + heap 2)"
+        );
+    }
+
+    #[test]
+    fn vulkan_discrete_protected_only_heap_excluded_from_vram_capacity() {
+        let mut reports = crate::fixtures::rtx3090_host();
+        let uuid = [0x44; 16];
+        let vram_bytes = 16 * crate::fixtures::GB;
+        let protected_bytes = 2 * crate::fixtures::GB;
+        let host_bytes = 32 * crate::fixtures::GB;
+        reports.vulkan.push(VulkanReport {
+            uuid,
+            kind: ExecutorKind::DiscreteGpu,
+            memory_is_host: Some(false),
+            name: "Discrete GPU with protected heap".into(),
+            floor: Ok(()),
+            driver: "vulkan driver 1".into(),
+            max_allocation: vram_bytes,
+            least_object: Ok(4096),
+            host_node: HostNode::Any,
+            memory: VulkanMemory {
+                luid: None,
+                heaps: vec![
+                    VulkanHeap { bytes: vram_bytes, device_local: true },
+                    VulkanHeap { bytes: protected_bytes, device_local: true },
+                    VulkanHeap { bytes: host_bytes, device_local: false },
+                ],
+                drm: None,
+            },
+            // Only usable kinds are reported by seismic-vulkan (protected heap 1 has no kinds).
+            kinds: vec![
+                KindReport {
+                    id: 0,
+                    name: "memory type 0".into(),
+                    reach: Reach::Device,
+                    memory: KindMemory::Heap { index: 0, device_local: true, bytes: vram_bytes },
+                },
+                KindReport {
+                    id: 2,
+                    name: "memory type 2".into(),
+                    reach: Reach::Mapped { reads: HostReads::Cached },
+                    memory: KindMemory::Heap { index: 2, device_local: false, bytes: host_bytes },
+                },
+            ],
+            properties: None,
+            has_side_queue: false,
+        });
+
+        let topology = build(Revision::next(), &reports);
+        crate::fixtures::assert_consistent(&topology);
+        let executor = topology
+            .resolve(ExecutorSelector::Vulkan { uuid })
+            .expect("discrete Vulkan executor should be present");
+        assert_eq!(executor.availability(), &Availability::Available);
+        let own_store = topology
+            .stores()
+            .iter()
+            .find(|s| matches!(s.kind(), StoreKind::DeviceMemory(id) if *id == executor.physical()))
+            .expect("discrete GPU must have a DeviceMemory store");
+        assert_eq!(
+            own_store.capacity().value,
+            vram_bytes,
+            "discrete VRAM capacity must exclude protected-only heap 1"
+        );
     }
 }

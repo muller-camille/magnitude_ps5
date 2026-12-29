@@ -19,7 +19,7 @@ use magnitude_executor::{
     CatalogError, CatalogFailure, ResourcePlan, ResourcePlanner, StateResourcePlan, SEARCH_VERSION, StateBindings,
     TokenId, TracedWork, TunedEntry, TuningCacheKey, TuningContext, TuningEvent, TuningObserver,
     TuningOrigin, TuningSettings, TuningTrace, UnpreparedUnits, WorkKind,
-    memory::{ClaimDemand, ledger::{Claim, CommittedKind, DeviceLedgers, DeviceReading, Held, Ledgers, LoadShape, OpenChange, OpenPoolError, Recorded, Short}},
+    memory::{ClaimDemand, ledger::{Claim, CommittedKind, DeviceLedgers, DeviceReading, Held, Ledgers, LoadShape, OpenChange, OpenPoolError, Recorded, Sample, Short}},
     platform::{self, DeviceRequest, OpenedPlatform, PlatformConfig, PlatformError},
 };
 use magnitude_family_contracts::{HeadHistory, InputLayout, PreparedModelInput, TokenPlan};
@@ -37,6 +37,9 @@ pub(crate) struct NativeDomain {
     pub bindings: StateBindings,
     pub plan: ResourcePlan,
     pub device: ExecutorSelector,
+    /// Opened device handle reused by `load_mesh_domain` (`P == 1`) without
+    /// opening a duplicate platform handle.
+    pub opened_device: seismic::Device,
     /// What prices the load again.
     pub pricing: LoadPricing,
     /// Dropped last so its ledger owner and teardown change cover every other
@@ -48,6 +51,68 @@ fn internal(reason: impl Into<String>) -> LoadError {
     LoadError::Internal {
         reason: reason.into(),
     }
+}
+
+/// Classify a program preparation / tuning / qualification failure against the
+/// live `device`: if the logical device has entered device loss (e.g. Windows
+/// TDR during tuning), preserve `LoadError::DeviceLost` so `prepare()` aborts
+/// instead of swallowing it and launching a default load into a resetting GPU.
+fn catalog_load_error(device: &seismic::Device, error: magnitude_executor::CatalogError) -> LoadError {
+    if device.is_lost() {
+        return LoadError::DeviceLost {
+            reason: error.to_string(),
+        };
+    }
+    LoadError::from(classify_catalog(error))
+}
+
+fn open_pool_error(error: OpenPoolError, ledgers: &DeviceLedgers) -> LoadError {
+    match error {
+        OpenPoolError::Short { purpose, short } => refused(&purpose, short, ledgers),
+        OpenPoolError::Internal(reason) => internal(reason),
+    }
+}
+
+fn plan_load_error(
+    error: magnitude_executor::PlanError,
+    selected: &platform::SelectedDevice,
+) -> LoadError {
+    classify_plan_on(error, &selected.reading.topology, &selected.info).into()
+}
+
+pub(crate) fn planning_load_error(
+    error: crate::planning::ExecutionPlanningError,
+    selected: &platform::SelectedDevice,
+) -> LoadError {
+    match error {
+        crate::planning::ExecutionPlanningError::Plan(error) => plan_load_error(error, selected),
+        error => internal(error.to_string()),
+    }
+}
+
+/// Partition shared host-RAM and discrete host-aperture budgets across `ranks`
+/// mesh ranks in one process so banked `host_slots` never over-subscribe
+/// physical `HostRam` by `P`x or Windows WDDM's shared non-local aperture (#714).
+fn partition_mesh_host_budget(budget: MemoryBudget, ranks: usize, is_wddm: bool) -> MemoryBudget {
+    budget.partition_for_mesh(ranks, is_wddm)
+}
+
+/// Shared check before device opening for all `P >= 1` loads: a load asked to
+/// report unprepared units stops before opening any device when no finished
+/// `Prepare` marker exists for `manifest` or `manifest.tuning.fresh` is set.
+fn prepared_marker_ready(
+    manifest: &ExecutionManifest,
+    unprepared: UnpreparedUnits,
+) -> Result<bool, LoadError> {
+    if unprepared != UnpreparedUnits::Report {
+        return Ok(true);
+    }
+    let Some(root) = &manifest.kernel_cache else {
+        return Ok(true);
+    };
+    let cache = KernelCache::open(root.clone(), DEFAULT_KERNEL_CACHE_BYTES)
+        .map_err(|error| internal(error.to_string()))?;
+    Ok(!manifest.tuning.fresh && cache.prepared(&prepared_key(manifest)?).map_err(internal)?)
 }
 
 fn platform_error(error: PlatformError) -> LoadError {
@@ -65,15 +130,2069 @@ pub fn load_native_domain(
     package: Arc<Package>,
     unprepared: UnpreparedUnits,
 ) -> Result<LoadAttempt<(Box<ExecutorDomain>, StateBindings, ResourcePlan)>, LoadError> {
-    let catalog = Devices::discover(&[]).map_err(|error| internal(error.to_string()))?;
+    let catalog = Rc::new(
+        Devices::discover_with_limits(&[], manifest.memory_limits.clone())
+            .map_err(|error| internal(error.to_string()))?,
+    );
     Ok(
         match build(catalog, manifest, package, unprepared, Rc::new(|_| {}))? {
             LoadAttempt::Loaded(built) => {
                 LoadAttempt::Loaded(Box::new((built.domain, built.bindings, built.plan)))
             }
-            LoadAttempt::Unprepared => LoadAttempt::Unprepared,
+            LoadAttempt::Unprepared { planned_prefill_rows } => {
+                LoadAttempt::Unprepared { planned_prefill_rows }
+            }
         },
     )
+}
+
+/// Active runtime inside a [`MeshLoadedDomain`].
+///
+/// Correct by construction:
+/// - `Single` (`P == 1`): untouched single-device `ExecutorDomain` with
+///   `CollectiveGroup::Local` and 0 host submission threads.
+/// - `Sharded` (`P >= 2`): real per-rank sharded [`magnitude_executor::ShardedMeshExecutor`]
+///   with sliced GGUF weights (`1/P` VRAM per GPU), [`magnitude_state::MeshStateStore`],
+///   and live `CollectiveGroup` (CUDA `DirectP2p`/`HostStaged` as well as Vulkan/mixed-vendor
+///   `HostStaged`; never loads a duplicate unsharded rank-0 model).
+pub enum MeshRuntime {
+    Single {
+        domain: Box<ExecutorDomain>,
+        bindings: Box<StateBindings>,
+        plan: Box<ResourcePlan>,
+        device_group: Box<magnitude_executor::DeviceGroup>,
+    },
+    Sharded(Box<magnitude_executor::ShardedMeshExecutor>),
+}
+
+/// A loaded unified `P >= 1` execution domain pairing its [`MeshRuntime`]
+/// with its [`magnitude_executor::MeshShardPlan`], [`magnitude_cost_model::PlacementPlan`],
+/// [`magnitude_executor::MeshBudget`], requested KV budget, and measured group links.
+pub struct MeshLoadedDomain {
+    pub runtime: MeshRuntime,
+    pub shard_plan: magnitude_executor::MeshShardPlan,
+    pub placement: magnitude_cost_model::PlacementPlan,
+    pub budget: magnitude_executor::MeshBudget,
+    pub target_kv_budget_bytes: u64,
+    pub admitted_history_rows: usize,
+    pub measured_group_links:
+        std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve>,
+    pub device: seismic::ExecutorSelector,
+    /// Ordered participating execution devices (`[device]` when `P == 1`,
+    /// all active ranks when `P >= 2`).
+    pub active_devices: Vec<seismic::ExecutorSelector>,
+    /// Number of candidate devices considered by the placement solver.
+    pub candidate_count: usize,
+    /// Physical interconnect class between the active devices, when `P >= 2`
+    /// or when multi-GPU candidates were compared against single-GPU.
+    pub interconnect: Option<seismic::InterconnectKind>,
+    pub backend: seismic::BackendName,
+    pub(crate) pricing: Option<LoadPricing>,
+    pub(crate) sharded_pricings: Vec<Option<LoadPricing>>,
+}
+
+/// Single-owner admitted history capacity for multi-GPU serving:
+/// bounded by `context_limit` (never inflated above `context_limit` when
+/// `context_limit < 512`, and never artificially capped by `prefill_tokens * 8`
+/// so multi-chunk conversations crossing 4096 tokens work seamlessly).
+pub fn admitted_mesh_history_rows(
+    context_limit: u64,
+    kv_capacity_rows: Option<usize>,
+) -> usize {
+    let model_limit = (context_limit as usize).max(1);
+    match kv_capacity_rows {
+        Some(cap) => model_limit.min(cap.max(1)),
+        None => model_limit,
+    }
+}
+
+/// Convert a measured [`seismic_collectives::LinkCurve`] into a cost-model
+/// [`magnitude_cost_model::LinkCurve`], preserving both low-latency decode and
+/// high-bandwidth prefill regimes and the detected [`seismic::InterconnectKind`].
+fn cost_model_link_curve(
+    measured: &seismic_collectives::LinkCurve,
+) -> magnitude_cost_model::LinkCurve {
+    let dec = measured.decode_terms();
+    let pre = measured.prefill_terms();
+    let dec_bw = if dec.slope() > 0.0 {
+        1.0 / dec.slope()
+    } else {
+        measured.bandwidth_bytes_per_sec()
+    };
+    let pre_bw = if pre.slope() > 0.0 {
+        1.0 / pre.slope()
+    } else {
+        dec_bw
+    };
+    let dec_lat = dec.fixed().max(1e-9);
+    let pre_lat = pre.fixed().max(1e-9);
+    let exposed_host_submit = dec_lat;
+    let interconnect = match measured.interconnect() {
+        seismic::InterconnectKind::NvLink => magnitude_cost_model::InterconnectKind::NvLink,
+        seismic::InterconnectKind::PcieP2p => magnitude_cost_model::InterconnectKind::PcieP2p,
+        seismic::InterconnectKind::HostStaged => magnitude_cost_model::InterconnectKind::HostStaged,
+    };
+    magnitude_cost_model::LinkCurve::two_regime(
+        interconnect,
+        seismic_collectives::LOW_LATENCY_THRESHOLD_BYTES as u64,
+        magnitude_cost_model::LinkRegime::new(dec_lat, dec_bw),
+        magnitude_cost_model::LinkRegime::new(pre_lat, pre_bw),
+        exposed_host_submit,
+    )
+}
+
+pub(crate) use crate::planning::{
+    candidate_mesh_groups, sharded_mesh_unsupported_feature,
+};
+
+/// Measure candidate ordered groups and install every actually measured group
+/// key into `group_links`. Under `auto_mesh`, a failed probe on one subset
+/// (e.g. a 3-GPU group containing one incompatible device) is logged and
+/// skipped so viable subsets (e.g. `[0, 1]`) remain available to placement.
+fn collect_measured_group_links<F>(
+    device_count: usize,
+    auto_mesh: bool,
+    mut measure_group: F,
+) -> Result<std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve>, LoadError>
+where
+    F: FnMut(&[usize]) -> Result<Option<magnitude_cost_model::LinkCurve>, LoadError>,
+{
+    let mut out = std::collections::BTreeMap::new();
+    for group in candidate_mesh_groups(device_count, auto_mesh) {
+        match measure_group(&group) {
+            Ok(Some(curve)) => {
+                // Install ONLY the actually measured ordered key; never alias an
+                // unmeasured reverse device ordering as if it were measured.
+                out.insert(group, curve);
+            }
+            Ok(None) => {}
+            Err(err) if auto_mesh => {
+                tracing::warn!(
+                    ?group,
+                    error = %err,
+                    "skipping AutoMesh candidate group after link measurement failure"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(out)
+}
+
+/// Discover the peer interconnect kind from `catalog.topology()` and measure
+/// real ordered group [`magnitude_cost_model::LinkCurve`]s on the candidate
+/// devices via [`seismic_collectives::measure_links`] (or host-staged probes).
+///
+/// Persists measured link records under `manifest.kernel_cache` when present
+/// (`mesh_links.json`) so subsequent loads reuse cached measurements in <1 ms.
+/// Open a sharded mesh device embedded in [`Ledgers::process()`] (matching
+/// [`platform::open_selected`]) so `device.memory.embedded == true` and any
+/// unledgered [`seismic::Charges::tally`] bypass panics immediately by
+/// construction.
+fn open_sharded_device(
+    catalog: &Devices,
+    sel: &platform::SelectedDevice,
+) -> Result<seismic::Device, LoadError> {
+    let id = sel.info.id();
+    let stores = Ledgers::process().stores(catalog.reached_stores(id));
+    catalog
+        .open_in(
+            id,
+            seismic::DeviceOptions {
+                artifacts: None,
+                graph_cost: Some(sel.graph_cost.cost()),
+            },
+            stores,
+        )
+        .map_err(|e| platform_error(PlatformError::Open(e)))
+}
+
+pub fn discover_and_measure_group_links(
+    catalog: &Devices,
+    manifest: &ExecutionManifest,
+    selected: &[magnitude_executor::platform::SelectedDevice],
+    opened_devices: &[seismic::Device],
+) -> Result<std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve>, LoadError> {
+    if selected.len() < 2 || sharded_mesh_unsupported_feature(&manifest.definition).is_some() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    if opened_devices.len() != selected.len() {
+        return Err(internal(format!(
+            "mesh link probe device count {} differs from selected count {}",
+            opened_devices.len(),
+            selected.len()
+        )));
+    }
+    let auto_mesh = matches!(
+        manifest.device_selection,
+        crate::options::DeviceSelection::AutoMesh { .. }
+    );
+    let topology = catalog.topology();
+    let options = seismic_collectives::MeasureLinksOptions {
+        measure_directed_pairs: false,
+        ..seismic_collectives::MeasureLinksOptions::default()
+    };
+    let file_store = manifest.kernel_cache.as_deref().map(|cache_dir| {
+        let store_path = cache_dir.join("mesh_links");
+        seismic::measure::JsonFileStore::scoped_unobtainable(
+            &store_path,
+            magnitude_executor::executor_build(),
+        )
+    });
+    let held_store = seismic::measure::HeldStore::default();
+
+    collect_measured_group_links(selected.len(), auto_mesh, |group| {
+        let sub_selected: Vec<magnitude_executor::platform::SelectedDevice> =
+            group.iter().map(|&i| selected[i].clone()).collect();
+        let sub_opened: Vec<seismic::Device> =
+            group.iter().map(|&i| opened_devices[i].clone()).collect();
+        if !sub_selected
+            .iter()
+            .all(|s| s.info.backend() == seismic::BackendName::Cuda)
+        {
+            return measure_host_staged_group_link_curve(catalog, &sub_opened);
+        }
+
+        // Discover peer interconnect class from topology transfer paths where BOTH
+        // endpoints and the copy executor belong to this subset.
+        let interconnect = mesh_peer_interconnect(&topology, &sub_selected);
+        let mut participants = Vec::with_capacity(sub_selected.len());
+        for (pos, (sel, dev)) in sub_selected.iter().zip(&sub_opened).enumerate() {
+            let ordinal = dev.cuda_ordinal().ok_or_else(|| {
+                internal(format!(
+                    "candidate rank {} (device {}) is not an opened CUDA device",
+                    pos, group[pos]
+                ))
+            })?;
+            participants.push(seismic_collectives::LinkParticipant {
+                ordinal,
+                identity: sel.identity.clone(),
+            });
+        }
+
+        let measured = if let Some(store) = file_store.as_ref() {
+            seismic_collectives::measure_links(&participants, interconnect, store, &options)
+                .map_err(|e| internal(format!("measure mesh links: {e}")))?
+        } else {
+            seismic_collectives::measure_links(&participants, interconnect, &held_store, &options)
+                .map_err(|e| internal(format!("measure mesh links: {e}")))?
+        };
+        let ordered_ids: Vec<seismic::Identity> =
+            participants.iter().map(|p| p.identity.clone()).collect();
+        Ok(measured.group(&ordered_ids).map(cost_model_link_curve))
+    })
+}
+
+fn peer_interconnect_over_paths(
+    paths: impl Iterator<
+        Item = (
+            seismic::StoreId,
+            seismic::StoreId,
+            seismic::ExecutorId,
+            Option<seismic::InterconnectKind>,
+        ),
+    >,
+    selected_ids: &[seismic::ExecutorId],
+    selected_stores: &[seismic::StoreId],
+) -> seismic::InterconnectKind {
+    let mut interconnect = seismic::InterconnectKind::HostStaged;
+    for (from, to, by, kind) in paths {
+        if from != to
+            && selected_stores.contains(&from)
+            && selected_stores.contains(&to)
+            && selected_ids.contains(&by)
+        {
+            if let Some(kind) = kind {
+                interconnect = match (interconnect, kind) {
+                    (seismic::InterconnectKind::NvLink, _)
+                    | (_, seismic::InterconnectKind::NvLink) => seismic::InterconnectKind::NvLink,
+                    (seismic::InterconnectKind::PcieP2p, _)
+                    | (_, seismic::InterconnectKind::PcieP2p) => {
+                        seismic::InterconnectKind::PcieP2p
+                    }
+                    _ => seismic::InterconnectKind::HostStaged,
+                };
+            }
+        }
+    }
+    interconnect
+}
+
+fn mesh_peer_interconnect_for(
+    topology: &seismic::DeviceTopology,
+    selected_ids: &[seismic::ExecutorId],
+    selected_stores: &[seismic::StoreId],
+) -> seismic::InterconnectKind {
+    peer_interconnect_over_paths(
+        topology
+            .transfer_paths()
+            .iter()
+            .map(|p| (p.from(), p.to(), p.by(), p.interconnect())),
+        selected_ids,
+        selected_stores,
+    )
+}
+
+fn mesh_peer_interconnect(
+    topology: &seismic::DeviceTopology,
+    selected: &[magnitude_executor::platform::SelectedDevice],
+) -> seismic::InterconnectKind {
+    let selected_ids: Vec<seismic::ExecutorId> = selected.iter().map(|s| s.info.id()).collect();
+    let selected_stores: Vec<seismic::StoreId> = selected
+        .iter()
+        .filter_map(|s| {
+            s.info
+                .paths(seismic::Contract::DeviceOnly)
+                .first()
+                .and_then(|id| topology.access_path(*id))
+                .map(seismic::AccessPath::store)
+        })
+        .collect();
+    mesh_peer_interconnect_for(topology, &selected_ids, &selected_stores)
+}
+
+#[derive(Debug)]
+enum HostStagedProbeError {
+    Unsupported,
+    Failed(String),
+}
+
+fn measure_host_staged_samples_with<F>(
+    probe_bytes: &[usize],
+    mut run_probe: F,
+) -> Result<Option<magnitude_cost_model::LinkCurve>, LoadError>
+where
+    F: FnMut(usize) -> Result<f64, HostStagedProbeError>,
+{
+    let mut samples: Vec<(usize, f64)> = Vec::with_capacity(probe_bytes.len());
+    for &payload_bytes in probe_bytes {
+        match run_probe(payload_bytes) {
+            Ok(seconds) => samples.push((payload_bytes, seconds)),
+            Err(HostStagedProbeError::Unsupported) => return Ok(None),
+            Err(HostStagedProbeError::Failed(reason)) => return Err(internal(reason)),
+        }
+    }
+    let fitted = seismic_collectives::LinkCurve::fit(
+        seismic::InterconnectKind::HostStaged,
+        &samples,
+    )
+    .map_err(|e| {
+        internal(format!(
+            "fit host-staged link curve from {} samples: {e}",
+            samples.len()
+        ))
+    })?;
+    Ok(Some(cost_model_link_curve(&fitted)))
+}
+
+fn classify_probe_tensor_error(stage: &str, payload_bytes: usize, error: seismic::TensorError) -> HostStagedProbeError {
+    match error {
+        seismic::TensorError::UnsupportedRepresentation { .. } => HostStagedProbeError::Unsupported,
+        _ => HostStagedProbeError::Failed(format!(
+            "host-staged link probe {stage} failed at {payload_bytes} bytes: {error}"
+        )),
+    }
+}
+
+fn classify_probe_collective_error(
+    payload_bytes: usize,
+    error: seismic_collectives::CollectiveError,
+) -> HostStagedProbeError {
+    match error {
+        seismic_collectives::CollectiveError::InvalidParticipant(_)
+        | seismic_collectives::CollectiveError::DuplicateParticipant { .. }
+        | seismic_collectives::CollectiveError::RankCountMismatch { .. } => {
+            HostStagedProbeError::Unsupported
+        }
+        _ => HostStagedProbeError::Failed(format!(
+            "host-staged link probe collective reduce failed at {payload_bytes} bytes: {error}"
+        )),
+    }
+}
+
+/// Measure a real two-regime `HostStaged` [`magnitude_cost_model::LinkCurve`]
+/// for non-CUDA or mixed-vendor (`CUDA + Vulkan`, `Vulkan`, `Metal`, `CPU`)
+/// device groups via [`magnitude_executor::DeviceGroup::from_devices`].
+///
+/// Returns `Ok(None)` when the device pair does not support the probe transfer
+/// or collective, `Err(LoadError)` on D2H/reduce/H2D/allocation/fit failure,
+/// and never fabricates a fallback curve on failure.
+fn measure_host_staged_group_link_curve(
+    catalog: &Devices,
+    opened_devices: &[seismic::Device],
+) -> Result<Option<magnitude_cost_model::LinkCurve>, LoadError> {
+    use seismic_collectives::{CollectiveDType, ReduceWriteMode};
+
+    const PROBE_BYTES: &[usize] = &[8 * 1024, 64 * 1024, 512 * 1024, 2 * 1024 * 1024];
+    const TIMED_ITERS: usize = 3;
+
+    let mut group = magnitude_executor::DeviceGroup::from_devices(opened_devices.to_vec())
+        .map_err(|e| internal(format!("construct host-staged collective group: {e}")))?;
+
+    let mut charges: Vec<seismic::Charges> = Vec::with_capacity(opened_devices.len());
+    for dev in opened_devices {
+        let unread = DeviceLedgers::open(dev, Arc::new(LoadShape { stores: Vec::new() }));
+        let sample = Sample::settled(unread.changes(), dev, Instant::now, || {
+            catalog.device_status(dev)
+        });
+        let (ledgers, _reading) = unread.read(dev, &sample);
+        charges.push(ledgers.growing_charges(dev, CommittedKind::Measurement));
+    }
+
+    measure_host_staged_samples_with(PROBE_BYTES, |payload_bytes| {
+        let count = payload_bytes / 4;
+        let mut tensors = Vec::with_capacity(opened_devices.len());
+        for c in &charges {
+            let t = seismic::Tensor::zeros(c, seismic::Element::f32(), &[count as u64])
+                .map_err(|e| classify_probe_tensor_error("buffer allocation", payload_bytes, e))?;
+            tensors.push(t);
+        }
+
+        let mut dst_bufs: Vec<Vec<u8>> = vec![vec![0u8; payload_bytes]; opened_devices.len()];
+        let mut iter_secs = Vec::with_capacity(TIMED_ITERS);
+
+        for iter in 0..=TIMED_ITERS {
+            let start = std::time::Instant::now();
+            let mut partials: Vec<Vec<u8>> = Vec::with_capacity(tensors.len());
+            for t in &tensors {
+                let bytes = t
+                    .read_to_host()
+                    .map_err(|e| classify_probe_tensor_error("D2H transfer", payload_bytes, e))?;
+                partials.push(bytes);
+            }
+            let partial_refs: Vec<&[u8]> = partials.iter().map(|b| b.as_slice()).collect();
+            let mut dst_refs: Vec<&mut [u8]> =
+                dst_bufs.iter_mut().map(|b| b.as_mut_slice()).collect();
+            group
+                .collectives_mut()
+                .all_reduce_host_slices_with_mode(
+                    CollectiveDType::F32,
+                    count,
+                    &partial_refs,
+                    &mut dst_refs,
+                    ReduceWriteMode::OverwriteDst,
+                )
+                .map_err(|e| classify_probe_collective_error(payload_bytes, e))?;
+            for (t, dst) in tensors.iter_mut().zip(&dst_bufs) {
+                t.write_from_host(dst)
+                    .map_err(|e| classify_probe_tensor_error("H2D transfer", payload_bytes, e))?;
+            }
+            if iter > 0 {
+                iter_secs.push(start.elapsed().as_secs_f64().max(1e-9));
+            }
+        }
+        iter_secs.sort_by(|a, b| a.total_cmp(b));
+        Ok(iter_secs[iter_secs.len() / 2])
+    })
+}
+
+struct CountingTuningObserver {
+    stored: std::sync::atomic::AtomicUsize,
+    searched: std::sync::atomic::AtomicUsize,
+    unprepared: std::sync::atomic::AtomicUsize,
+    optional_active_start: std::sync::Mutex<Option<Instant>>,
+    optional_elapsed: std::sync::Mutex<std::time::Duration>,
+}
+
+impl CountingTuningObserver {
+    fn new() -> Self {
+        Self {
+            stored: std::sync::atomic::AtomicUsize::new(0),
+            searched: std::sync::atomic::AtomicUsize::new(0),
+            unprepared: std::sync::atomic::AtomicUsize::new(0),
+            optional_active_start: std::sync::Mutex::new(None),
+            optional_elapsed: std::sync::Mutex::new(std::time::Duration::ZERO),
+        }
+    }
+
+    fn finish_optional_window(&self) {
+        let mut active = self
+            .optional_active_start
+            .lock()
+            .expect("optional window lock");
+        if let Some(began) = active.take() {
+            let mut elapsed = self.optional_elapsed.lock().expect("optional elapsed lock");
+            *elapsed += began.elapsed();
+        }
+    }
+
+    fn optional_search_elapsed(&self) -> std::time::Duration {
+        self.finish_optional_window();
+        *self.optional_elapsed.lock().expect("optional elapsed lock")
+    }
+
+    fn counts(&self) -> (usize, usize, usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.stored.load(Relaxed),
+            self.searched.load(Relaxed),
+            self.unprepared.load(Relaxed),
+        )
+    }
+}
+
+impl TuningObserver for CountingTuningObserver {
+    fn event(&self, event: &TuningEvent) {
+        use std::sync::atomic::Ordering::Relaxed;
+        match event {
+            TuningEvent::Compiling { .. }
+            | TuningEvent::Mandatory { .. }
+            | TuningEvent::Untuned { .. }
+            | TuningEvent::Budget(_) => {
+                self.finish_optional_window();
+            }
+            TuningEvent::Progress { .. }
+            | TuningEvent::Started { .. }
+            | TuningEvent::Stage(_)
+            | TuningEvent::Published { .. } => {
+                let mut active = self
+                    .optional_active_start
+                    .lock()
+                    .expect("optional window lock");
+                if active.is_none() {
+                    *active = Some(Instant::now());
+                }
+            }
+            TuningEvent::Finished(entry) => match entry.origin {
+                TuningOrigin::Stored => {
+                    self.stored.fetch_add(1, Relaxed);
+                }
+                TuningOrigin::Searched => {
+                    self.searched.fetch_add(1, Relaxed);
+                }
+            },
+            TuningEvent::Unprepared { .. } => {
+                self.unprepared.fetch_add(1, Relaxed);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn descriptor_scale_grid(
+    desc: &magnitude_family_contracts::WeightDescriptor,
+) -> Option<seismic::Grid> {
+    desc.transforms.iter().find_map(|t| match t {
+        magnitude_family_contracts::ImportTransform::ScaleBlocks { tile, codes, .. } => {
+            let scale = match codes {
+                magnitude_family_contracts::ScaleCodes::F32 => seismic::GridScale::F32,
+                magnitude_family_contracts::ScaleCodes::Ue8m0 => seismic::GridScale::E8m0,
+            };
+            Some(seismic::Grid { tile: *tile, scale })
+        }
+        _ => None,
+    })
+}
+
+/// Resolve the required K-axis alignments (`lcm` across layers) for
+/// `ExpertDown`, `SharedDown`, and `RecurrentOutput` from the target artifact's
+/// actual encodings.
+fn resolve_mesh_k_aligns(
+    definition: &magnitude_family_contracts::ModelDefinition,
+    target_artifact: &magnitude_artifacts::gguf::GgufArtifact,
+) -> (u64, u64, u64) {
+    let mut expert_align = 1u64;
+    let mut shared_align = 1u64;
+    let mut recurrent_align = 1u64;
+    let mut saw_expert = false;
+    let mut saw_shared = false;
+    let mut saw_recurrent = false;
+    for block in &definition.decoder.blocks {
+        for sublayer in &block.sublayers {
+            match &sublayer.op {
+                magnitude_family_contracts::Operator::RoutedFfn(routed) => {
+                    if let Ok(info) = target_artifact.tensor(&routed.expert_down.name) {
+                        let a = magnitude_executor::mesh::k_align_for(
+                            info.encoding,
+                            descriptor_scale_grid(&routed.expert_down),
+                        );
+                        expert_align = magnitude_executor::mesh::lcm(expert_align, a);
+                        saw_expert = true;
+                    }
+                    if let Some(shared) = &routed.shared {
+                        if let Ok(info) = target_artifact.tensor(&shared.down.name) {
+                            let a = magnitude_executor::mesh::k_align_for(
+                                info.encoding,
+                                descriptor_scale_grid(&shared.down),
+                            );
+                            shared_align = magnitude_executor::mesh::lcm(shared_align, a);
+                            saw_shared = true;
+                        }
+                    }
+                }
+                magnitude_family_contracts::Operator::GatedDelta(delta) => {
+                    if let Ok(info) = target_artifact.tensor(&delta.output.name) {
+                        let a = magnitude_executor::mesh::k_align_for(
+                            info.encoding,
+                            descriptor_scale_grid(&delta.output),
+                        );
+                        recurrent_align = magnitude_executor::mesh::lcm(recurrent_align, a);
+                        saw_recurrent = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (
+        if saw_expert {
+            expert_align
+        } else {
+            magnitude_executor::mesh::UNIVERSAL_K_ALIGN
+        },
+        if saw_shared {
+            shared_align
+        } else {
+            magnitude_executor::mesh::UNIVERSAL_K_ALIGN
+        },
+        if saw_recurrent {
+            recurrent_align
+        } else {
+            magnitude_executor::mesh::UNIVERSAL_K_ALIGN
+        },
+    )
+}
+
+/// Load a real `P >= 2` [`magnitude_executor::ShardedMeshExecutor`] directly
+/// from an explicit [`magnitude_cost_model::PlacementPlan`] and ordered
+/// `devices` (`len == P`).
+///
+/// Uses each opened device's **actual** CUDA ordinal (`Device::cuda_ordinal()`)
+/// so reversed or non-contiguous selections (e.g. `[GPU1, GPU0]`) preserve
+/// exact hardware rank ordering in `CollectiveGroup::Cuda`.
+type StagedRankEntry = (
+    usize,
+    seismic::Device,
+    Box<magnitude_executor::platform::SelectedDevice>,
+    Box<magnitude_executor::ExecutionPlanDraft>,
+    Box<magnitude_executor::ExecutionPlanDraft>,
+    Box<magnitude_family_contracts::ModelDefinition>,
+    Box<ModelLoadPlan>,
+);
+
+struct StagedShardedMesh {
+    shard_plan: magnitude_executor::MeshShardPlan,
+    staged_ranks: Vec<StagedRankEntry>,
+    readout_vocabs: Vec<magnitude_executor::RankReadoutVocab>,
+    max_rows: u64,
+    numerical_profile: magnitude_executor::ResolvedNumericalProfile,
+    kernel_cache: Option<Arc<magnitude_executor::KernelCache>>,
+}
+
+struct UnstaffOnDrop(Vec<seismic::Device>);
+
+impl Drop for UnstaffOnDrop {
+    fn drop(&mut self) {
+        for dev in &self.0 {
+            dev.staff(None);
+        }
+    }
+}
+
+/// Resolve whether `manifest` admits a Rank-0 speculative drafter on `P >= 2`
+/// and return `(head_enabled, rank0_planned_method)`.
+///
+/// Embedded MTP (`HeadHistory::Own` -> `NativeHeadProgram`) and separate
+/// block-diffusion drafters (`DFlash` / `DSpark` -> `NativeDraftProgram`) keep
+/// their own `head_state` on Rank 0 and are admitted. Separate-file MTP reading
+/// unsharded target KV (`HeadHistory::Target` -> `NativeSharedHeadProgram`) is
+/// explicitly capped to `PlannedMethod::Plain`.
+fn admitted_sharded_drafter_method_for(
+    method: ResolvedMethod,
+    draft_policy: Option<crate::options::DraftPolicy>,
+    has_head: bool,
+    has_draft: bool,
+) -> (bool, magnitude_executor::PlannedMethod) {
+    let widths = match draft_policy {
+        Some(crate::options::DraftPolicy::Fixed(budget)) => {
+            magnitude_executor::DraftWidths::Fixed(budget.generated as u8)
+        }
+        Some(crate::options::DraftPolicy::Adaptive) | None => {
+            magnitude_executor::DraftWidths::Adaptive
+        }
+    };
+    match method {
+        ResolvedMethod::Plain => (false, magnitude_executor::PlannedMethod::Plain),
+        ResolvedMethod::Mtp {
+            history: HeadHistory::Target,
+            ..
+        } => (false, magnitude_executor::PlannedMethod::Plain),
+        ResolvedMethod::Mtp {
+            history: HeadHistory::Own,
+            greedy_proposals,
+            sampled_proposals,
+        } if has_head => (
+            true,
+            magnitude_executor::PlannedMethod::Mtp {
+                greedy_proposals,
+                sampled_proposals,
+                widths,
+            },
+        ),
+        ResolvedMethod::DFlash { proposals } if has_draft => (
+            true,
+            magnitude_executor::PlannedMethod::DFlash { proposals, widths },
+        ),
+        _ => (false, magnitude_executor::PlannedMethod::Plain),
+    }
+}
+
+pub(crate) fn admitted_sharded_drafter_method(
+    manifest: &ExecutionManifest,
+) -> (bool, magnitude_executor::PlannedMethod) {
+    admitted_sharded_drafter_method_for(
+        manifest.model.method,
+        manifest.model.draft_policy,
+        manifest.definition.head.is_some(),
+        manifest.definition.draft.is_some(),
+    )
+}
+
+#[inline(never)]
+#[allow(clippy::large_stack_frames)]
+fn stage_sharded_mesh_ranks(
+    catalog: &Devices,
+    manifest: &ExecutionManifest,
+    package: &Package,
+    placement: &magnitude_cost_model::PlacementPlan,
+    devices: Vec<seismic::Device>,
+) -> Result<StagedShardedMesh, LoadError> {
+    let p = devices.len();
+    if p < 2 {
+        return Err(internal(format!(
+            "sharded mesh requires P >= 2 devices, got {p}"
+        )));
+    }
+    let (expert_k_align, shared_k_align, recurrent_k_align) =
+        resolve_mesh_k_aligns(&manifest.definition, package.target());
+    let mut shard_plan =
+        magnitude_executor::MeshShardPlan::from_definition_with_k_align_for_streamed(
+            &manifest.definition,
+            placement,
+            expert_k_align,
+            shared_k_align,
+            recurrent_k_align,
+            placement.streamed_experts,
+        )
+        .map_err(internal)?;
+
+    let (drafter_admitted, rank0_method) = admitted_sharded_drafter_method(manifest);
+    let max_rows = manifest.service.prefill_tokens().max(64) as u64;
+    let numerical_profile = numerical_profile(manifest)?;
+    let kernel_cache = open_kernel_cache(manifest)?;
+    let needs_bank_planning = placement.streamed_experts
+        || manifest.model.weight_bound.is_some()
+        || matches!(manifest.plan_form, Some(magnitude_executor::PlanForm::Streamed));
+    let rank_plan_form = manifest.plan_form.or_else(|| {
+        placement
+            .streamed_experts
+            .then_some(magnitude_executor::PlanForm::Streamed)
+    });
+
+    // Per-rank unbanked draft preparation (`ExecutionPlanner::prepare`), clamp
+    // vocab, slice each rank's `ModelLoadPlan` against `shard_plan` FIRST so
+    // bounded `Whole` / `plan_banked` admission judges each rank's actual
+    // sliced weight demand (not the full unsliced model), then reconcile
+    // streamed banks via `MeshShardPlan::reconcile_streamed_bank` and, only if
+    // streamed banks are active, re-slice and size the reconciled streamed bank
+    // against each rank's sliced non-banked weights.
+    let mut prepared_drafts = Vec::with_capacity(p);
+    for (rank, device) in devices.into_iter().enumerate() {
+        let selected = Box::new(
+            platform::select_device(
+                catalog,
+                manifest.path,
+                DeviceRequest::Selector(device.info().selector()),
+                &manifest.release,
+            )
+            .map_err(platform_error)?,
+        );
+        let rank_budget = partition_mesh_host_budget(
+            MemoryBudget::of_selected_stable(&selected).map_err(|e| plan_load_error(e, &selected))?,
+            p,
+            selected.info.is_wddm(),
+        );
+        let vision = rank == 0 && manifest.definition.vision.is_some();
+        let head = rank == 0 && drafter_admitted;
+        let rank_method = if head {
+            rank0_method
+        } else {
+            magnitude_executor::PlannedMethod::Plain
+        };
+        let rank_def: std::borrow::Cow<'_, magnitude_family_contracts::ModelDefinition> =
+            if rank > 0
+                && (manifest.definition.vision.is_some()
+                    || manifest.definition.head.is_some()
+                    || manifest.definition.draft.is_some())
+            {
+                let mut stripped = manifest.definition.clone();
+                stripped.vision = None;
+                stripped.head = None;
+                stripped.draft = None;
+                std::borrow::Cow::Owned(stripped)
+            } else {
+                std::borrow::Cow::Borrowed(&manifest.definition)
+            };
+        let mut rank_limits =
+            magnitude_executor::mesh::default_sharded_limits_for_method(max_rows, rank_method);
+        if vision {
+            let image_cells = magnitude_executor::image_cell_limit(
+                &manifest.definition,
+                manifest.service.launch_rows(),
+                magnitude_executor::max_image_cells(selected.info.backend()),
+            )
+            .map_err(|e| plan_load_error(e, &selected))?;
+            rank_limits.max_image_cells = image_cells;
+            rank_limits.max_images_per_request = magnitude_artifacts::MAX_IMAGES_PER_REQUEST;
+        }
+        let base_draft = Box::new(
+            magnitude_executor::ExecutionPlanner::prepare(
+                &selected,
+                &manifest.package,
+                &rank_def,
+                magnitude_executor::ComponentSelection { head, vision },
+                manifest.path,
+                rank_method,
+                manifest.model.kv_codec,
+                rank_limits,
+            )
+            .map_err(|e| plan_load_error(e, &selected))?,
+        );
+        prepared_drafts.push((device, selected, rank_budget, base_draft));
+    }
+
+    let output_role = magnitude_family_contracts::WeightRole {
+        scope: magnitude_family_contracts::WeightScope::Target,
+        kind: magnitude_family_contracts::WeightKind::Output,
+    };
+    if let Some(output_weight) = prepared_drafts[0]
+        .3
+        .load()
+        .weights()
+        .find(|w| w.role == output_role)
+    {
+        if let Some(&actual_vocab) = output_weight.shape.first() {
+            shard_plan.clamp_vocab(actual_vocab);
+        }
+    }
+    shard_plan
+        .verify_prefill_decode_coverage(manifest.service.prefill_tokens() as u64, 1)
+        .map_err(internal)?;
+
+    let target_artifact = package.target();
+    let resolve_encoding = |w: &magnitude_executor::WeightPlan| -> Result<
+        (magnitude_artifacts::gguf::Encoding, Option<seismic::Grid>),
+        magnitude_executor::PlanError,
+    > {
+        let info = target_artifact
+            .tensor(&w.descriptor.name)
+            .map_err(|e| magnitude_executor::PlanError::ResourcePlanning(e.to_string()))?;
+        Ok((info.encoding, descriptor_scale_grid(&w.descriptor)))
+    };
+
+    // Slice each rank BEFORE bounded Whole / bank planning so admission judges
+    // rank-local sliced weight demand rather than the full unsliced model.
+    let mut pre_reconcile = Vec::with_capacity(p);
+    for (rank, (device, selected, rank_budget, base_draft)) in
+        prepared_drafts.into_iter().enumerate()
+    {
+        let sharded_def = Box::new(
+            magnitude_executor::mesh::shard_model_definition(
+                &manifest.definition,
+                &shard_plan,
+                rank,
+            )
+            .map_err(internal)?,
+        );
+        let sharded_load = Box::new(
+            base_draft
+                .load()
+                .sliced_for_rank(&shard_plan, rank, &resolve_encoding)
+                .map_err(|e| plan_load_error(e, &selected))?,
+        );
+        let (resident_draft, planned_draft, planned_load) = if needs_bank_planning {
+            let mut rank_manifest = manifest.clone();
+            rank_manifest.definition = (*sharded_def).clone();
+            // Pin every rank's bank planning to the shared `chunk_rows` so
+            // single-rank `promote_streamed_prefill` never inflates one rank's
+            // scratch or disagrees on `pass` / `pass_experts_shared` across ranks.
+            rank_manifest.service.prefill =
+                magnitude_scheduler::PrefillAllowance::Explicit(manifest.service.prefill_tokens());
+            let sharded_resident_draft = (*base_draft)
+                .clone()
+                .with_sharded_load(&sharded_def, (*sharded_load).clone())
+                .map_err(|e| plan_load_error(e, &selected))?;
+            let resident_copy = Box::new(sharded_resident_draft.clone());
+            let (charged, _) = crate::planning::plan_banked::<
+                magnitude_executor::AssessmentMemoryCharge,
+            >(
+                &rank_manifest,
+                &selected,
+                sharded_resident_draft,
+                rank_plan_form,
+                &rank_budget,
+            )
+            .map_err(|e| planning_load_error(e, &selected))?;
+            let planned = Box::new(charged.into_draft());
+            let load = Box::new(planned.load().clone());
+            (resident_copy, planned, load)
+        } else {
+            let unbanked = Box::new((*base_draft).clone());
+            (Box::new((*unbanked).clone()), unbanked, sharded_load)
+        };
+        pre_reconcile.push((
+            rank,
+            device,
+            selected,
+            rank_budget,
+            base_draft,
+            resident_draft,
+            planned_draft,
+            sharded_def,
+            planned_load,
+        ));
+    }
+
+    let mut rank_has_bank: Vec<bool> = pre_reconcile
+        .iter()
+        .map(|(_, _, _, _, _, _, _, _, planned_load)| planned_load.expert_bank().is_some())
+        .collect();
+    let any_banked = rank_has_bank.iter().any(|&b| b);
+    let all_banked = rank_has_bank.iter().all(|&b| b);
+    // If bounded/auto bank planning placed some ranks (e.g. rank 0 carrying
+    // drafter/vision) into a streamed `ExpertBank` while a lighter peer rank
+    // fit `Whole`, uniformly promote non-banked ranks to `PlanForm::Streamed`
+    // before reconciling `shard_plan` rather than failing on mixed ranks.
+    if needs_bank_planning
+        && any_banked
+        && !all_banked
+        && !matches!(manifest.plan_form, Some(magnitude_executor::PlanForm::Whole))
+    {
+        for (
+            idx,
+            (_, _, selected, rank_budget, _, resident_draft, planned_draft, sharded_def, planned_load),
+        ) in pre_reconcile.iter_mut().enumerate()
+        {
+            if !rank_has_bank[idx] {
+                let mut rank_manifest = manifest.clone();
+                rank_manifest.definition = (**sharded_def).clone();
+                rank_manifest.service.prefill =
+                    magnitude_scheduler::PrefillAllowance::Explicit(manifest.service.prefill_tokens());
+                let (charged, _) = crate::planning::plan_banked::<
+                    magnitude_executor::AssessmentMemoryCharge,
+                >(
+                    &rank_manifest,
+                    selected,
+                    (**resident_draft).clone(),
+                    Some(magnitude_executor::PlanForm::Streamed),
+                    rank_budget,
+                )
+                .map_err(|e| planning_load_error(e, selected))?;
+                let promoted = Box::new(charged.into_draft());
+                *planned_load = Box::new(promoted.load().clone());
+                *planned_draft = promoted;
+                rank_has_bank[idx] = planned_load.expert_bank().is_some();
+            }
+        }
+    }
+    shard_plan
+        .reconcile_streamed_bank(placement, &rank_has_bank)
+        .map_err(internal)?;
+
+    let mut staged_ranks = Vec::with_capacity(p);
+    for (
+        rank,
+        device,
+        selected,
+        rank_budget,
+        unbanked_base_draft,
+        mut resident_draft,
+        mut planned_draft,
+        mut sharded_def,
+        mut sharded_load,
+    ) in pre_reconcile
+    {
+        if needs_bank_planning && any_banked && !placement.streamed_experts {
+            // `reconcile_streamed_bank` switched experts to full-width disjoint
+            // streamed EP and pinned shared experts to rank 0; re-slice from the
+            // original unbanked draft against the reconciled `shard_plan` and
+            // re-size the bank.
+            sharded_def = Box::new(
+                magnitude_executor::mesh::shard_model_definition(
+                    &manifest.definition,
+                    &shard_plan,
+                    rank,
+                )
+                .map_err(internal)?,
+            );
+            let reconciled_load = unbanked_base_draft
+                .load()
+                .sliced_for_rank(&shard_plan, rank, &resolve_encoding)
+                .map_err(|e| plan_load_error(e, &selected))?;
+            let mut rank_manifest = manifest.clone();
+            rank_manifest.definition = (*sharded_def).clone();
+            rank_manifest.service.prefill =
+                magnitude_scheduler::PrefillAllowance::Explicit(manifest.service.prefill_tokens());
+            let re_form = if sharded_load.expert_bank().is_some_and(|b| !b.whole()) {
+                // Preserve streamed bank form committed in `reconcile_streamed_bank`
+                // so rank `sharded_load` never silently drops its `ExpertBank`
+                // after non-owner ranks drop shared experts.
+                Some(magnitude_executor::PlanForm::Streamed)
+            } else {
+                manifest.plan_form
+            };
+            let sharded_resident_draft = unbanked_base_draft
+                .with_sharded_load(&sharded_def, reconciled_load)
+                .map_err(|e| plan_load_error(e, &selected))?;
+            resident_draft = Box::new(sharded_resident_draft.clone());
+            let (re_charged, _) = crate::planning::plan_banked::<
+                magnitude_executor::AssessmentMemoryCharge,
+            >(
+                &rank_manifest,
+                &selected,
+                sharded_resident_draft,
+                re_form,
+                &rank_budget,
+            )
+            .map_err(|e| planning_load_error(e, &selected))?;
+            let re_draft = re_charged.into_draft();
+            sharded_load = Box::new(re_draft.load().clone());
+            planned_draft = Box::new(re_draft);
+        }
+        staged_ranks.push((
+            rank,
+            device,
+            selected,
+            resident_draft,
+            planned_draft,
+            sharded_def,
+            sharded_load,
+        ));
+    }
+
+    let output_plan_refs: Vec<&magnitude_executor::WeightPlan> = staged_ranks
+        .iter()
+        .map(|(rank, _, _, _, _, _, sharded_load)| {
+            sharded_load
+                .weights()
+                .find(|w| w.role == output_role)
+                .ok_or_else(|| internal(format!("rank {rank} missing Target Output weight plan")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let (_, readout_vocabs) = magnitude_executor::resolve_readout_vocab(
+        &mut shard_plan,
+        &output_plan_refs,
+        |r, start, end| {
+            output_plan_refs[r]
+                .resident
+                .can_slice_leading(&output_plan_refs[r].shape, start, end)
+        },
+    )
+    .map_err(internal)?;
+
+    Ok(StagedShardedMesh {
+        shard_plan,
+        staged_ranks,
+        readout_vocabs,
+        max_rows,
+        numerical_profile,
+        kernel_cache,
+    })
+}
+
+/// Compute the remaining optional search allowance for `rank` given one shared
+/// `total_budget` across the mesh (`optional_spent` excludes mandatory canonical
+/// compilation during `census`). Returns `None` once the shared budget is
+/// exhausted before a subsequent rank (`rank > 0`).
+fn remaining_sharded_search_budget(
+    rank: usize,
+    total_budget: std::time::Duration,
+    optional_spent: std::time::Duration,
+) -> Option<std::time::Duration> {
+    if rank > 0 && optional_spent >= total_budget {
+        None
+    } else {
+        Some(total_budget.saturating_sub(optional_spent))
+    }
+}
+
+/// Search and publish auto-tuned kernel records for every sharded rank's draft
+/// into `manifest.kernel_cache`.
+///
+/// Shares [`stage_sharded_mesh_ranks`] with [`load_sharded_mesh_executor`] so
+/// searched `(K, N)` sharded shapes match serving keys by construction. On
+/// symmetric devices, rank 0 publishes every shared unit and subsequent ranks
+/// hit `TuningOrigin::Stored`, only searching any asymmetric tail shape.
+#[inline(never)]
+#[allow(clippy::large_stack_frames)]
+pub fn search_sharded_mesh(
+    manifest: &ExecutionManifest,
+    package: &Package,
+    placement: &magnitude_cost_model::PlacementPlan,
+    devices: Vec<seismic::Device>,
+) -> Result<(usize, usize), LoadError> {
+    let catalog = Rc::new(
+        Devices::discover_with_limits(&[], manifest.memory_limits.clone())
+            .map_err(|e| internal(e.to_string()))?,
+    );
+    search_sharded_mesh_in(&catalog, manifest, package, placement, devices)
+}
+
+#[inline(never)]
+#[allow(clippy::large_stack_frames)]
+pub(crate) fn search_sharded_mesh_in(
+    catalog: &Rc<Devices>,
+    manifest: &ExecutionManifest,
+    package: &Package,
+    placement: &magnitude_cost_model::PlacementPlan,
+    devices: Vec<seismic::Device>,
+) -> Result<(usize, usize), LoadError> {
+    let _planning = seismic::PlanningSession::begin();
+    let StagedShardedMesh {
+        staged_ranks,
+        readout_vocabs,
+        numerical_profile,
+        kernel_cache,
+        ..
+    } = stage_sharded_mesh_ranks(catalog, manifest, package, placement, devices)?;
+    if kernel_cache.is_none() {
+        return Ok((0, 0));
+    }
+
+    let workers = staged_ranks.first().map_or_else(
+        || Arc::new(seismic::Workers::of_the_host()),
+        |(_, dev, ..)| dev.formation_workers(),
+    );
+    let staffed_devices: Vec<seismic::Device> = staged_ranks
+        .iter()
+        .map(|(_, dev, ..)| {
+            dev.staff(Some(Arc::clone(&workers)));
+            dev.clone()
+        })
+        .collect();
+    let _unstaff = UnstaffOnDrop(staffed_devices);
+
+    let mut optional_spent = std::time::Duration::ZERO;
+    let mut total_searched = 0usize;
+    let mut total_stored = 0usize;
+    for (
+        (rank, device, selected, _resident_draft, base_draft, sharded_def, sharded_load),
+        readout_vocab,
+    ) in staged_ranks.into_iter().zip(readout_vocabs)
+    {
+        let optional_remaining =
+            remaining_sharded_search_budget(rank, manifest.tuning.budget, optional_spent);
+        if optional_remaining.is_none() {
+            tracing::info!(
+                "sharded search optional budget ({:.2}s) exhausted before rank {rank}; publishing mandatory canonical records only",
+                manifest.tuning.budget.as_secs_f64()
+            );
+        }
+        let sharded_load_for_prepare = (*sharded_load)
+            .clone()
+            .with_target_readout_vocabulary(readout_vocab.vocab_len);
+        let draft = Box::new(
+            base_draft
+                .with_sharded_load(&sharded_def, sharded_load_for_prepare)
+                .map_err(|e| plan_load_error(e, &selected))?,
+        );
+        let reader = DeviceReader::open(
+            Rc::new(MachineReading::new(Rc::clone(catalog))),
+            manifest.release,
+            Rc::new(device.clone()),
+        )
+        .map_err(|e| platform_error(PlatformError::Memory(e)))?;
+        let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_for_rank(
+            &device,
+            Arc::new(LoadShape { stores: Vec::new() }),
+            rank as u32,
+        ));
+        let _ledger_owner = ledgers.changes().own();
+        let room =
+            magnitude_executor::LoadRoom::new(&reading, &ledgers, reader.release_rate());
+        let charges = ledgers.growing_charges(&device, CommittedKind::Arena);
+        let observer = CountingTuningObserver::new();
+        // Never pass a pre-census `Instant` cutoff to Rank 0: mandatory NVRTC
+        // canonical compilation (`census`) must not starve optional challenger
+        // search. For `rank > 0`, cap optional search to `optional_remaining`
+        // (or `Duration::ZERO` once exhausted, still publishing mandatory
+        // canonical records so later ranks never stop `Unprepared`, #883).
+        let rank_cutoff = (rank > 0)
+            .then(|| Instant::now() + optional_remaining.unwrap_or(std::time::Duration::ZERO));
+        let tuned = AttestedPrograms::search_draft_with_cutoff(
+            &draft,
+            &charges,
+            TuningContext {
+                definition: &sharded_def,
+                weights: package,
+                observer: &observer,
+                cache: kernel_cache.as_deref(),
+                numerical_profile: &numerical_profile,
+                settings: manifest.tuning,
+            },
+            Some(&room),
+            rank_cutoff,
+        )
+        .map_err(|e| catalog_load_error(&device, e))?;
+        optional_spent += observer.optional_search_elapsed();
+        let searched = tuned
+            .iter()
+            .filter(|t| t.origin == TuningOrigin::Searched)
+            .count();
+        let stored = tuned
+            .iter()
+            .filter(|t| t.origin == TuningOrigin::Stored)
+            .count();
+        total_searched += searched;
+        total_stored += stored;
+        tracing::info!(
+            "sharded rank {rank} search complete: searched={searched} stored={stored} optional_spent={:.2}s",
+            optional_spent.as_secs_f64()
+        );
+    }
+    Ok((total_searched, total_stored))
+}
+
+pub fn load_sharded_mesh_executor(
+    manifest: &ExecutionManifest,
+    package: Arc<Package>,
+    placement: &magnitude_cost_model::PlacementPlan,
+    devices: Vec<seismic::Device>,
+    unprepared: UnpreparedUnits,
+    max_seq_len: usize,
+) -> Result<magnitude_executor::ShardedMeshExecutor, LoadError> {
+    let catalog = Rc::new(
+        Devices::discover_with_limits(&[], manifest.memory_limits.clone())
+            .map_err(|e| internal(e.to_string()))?,
+    );
+    match load_sharded_mesh_executor_in(
+        &catalog,
+        manifest,
+        package,
+        placement,
+        devices,
+        unprepared,
+        max_seq_len,
+    )? {
+        LoadAttempt::Loaded(loaded) => Ok(loaded.0),
+        LoadAttempt::Unprepared { .. } => Err(internal(
+            "a sharded load reporting unprepared units stopped without a stored tuning record",
+        )),
+    }
+}
+
+pub(crate) fn load_sharded_mesh_executor_in(
+    catalog: &Rc<Devices>,
+    manifest: &ExecutionManifest,
+    package: Arc<Package>,
+    placement: &magnitude_cost_model::PlacementPlan,
+    devices: Vec<seismic::Device>,
+    unprepared: UnpreparedUnits,
+    max_seq_len: usize,
+) -> Result<LoadAttempt<(magnitude_executor::ShardedMeshExecutor, Vec<Option<LoadPricing>>)>, LoadError> {
+    let planning = seismic::PlanningSession::begin();
+    let p = devices.len();
+    if p < 2 {
+        return Err(internal(format!(
+            "load_sharded_mesh_executor requires P >= 2 devices, got {p}"
+        )));
+    }
+    if !prepared_marker_ready(manifest, unprepared)? {
+        return Ok(LoadAttempt::Unprepared { planned_prefill_rows: None });
+    }
+
+    let device_group = magnitude_executor::DeviceGroup::from_devices(devices.clone())
+        .map_err(|e| internal(e.to_string()))?;
+
+    let StagedShardedMesh {
+        shard_plan,
+        staged_ranks,
+        readout_vocabs,
+        max_rows,
+        numerical_profile,
+        kernel_cache,
+    } = stage_sharded_mesh_ranks(catalog, manifest, &package, placement, devices)?;
+
+    // Staff every rank's device with the host compiler worker pool for parallel
+    // kernel compilation across `prepare_draft` and `ShardedMeshExecutor::load`
+    // (matching `P = 1` `prepare()`), then release the pool once loaded.
+    let workers = staged_ranks.first().map_or_else(
+        || Arc::new(seismic::Workers::of_the_host()),
+        |(_, dev, ..)| dev.formation_workers(),
+    );
+    let staffed_devices: Vec<seismic::Device> = staged_ranks
+        .iter()
+        .map(|(_, dev, ..)| {
+            dev.staff(Some(Arc::clone(&workers)));
+            dev.clone()
+        })
+        .collect();
+    let _unstaff = UnstaffOnDrop(staffed_devices);
+
+    let mut rank_inits = Vec::with_capacity(p);
+    let mut rank_pricings = Vec::with_capacity(p);
+    for (
+        (rank, device, selected, resident_draft, base_draft, sharded_def, sharded_load),
+        readout_vocab,
+    ) in staged_ranks.into_iter().zip(readout_vocabs)
+    {
+        let owned_experts = shard_plan.ranks[rank].physical_owned_experts_len();
+        let kv_budget_bytes = placement
+            .device_kv_bytes
+            .get(rank)
+            .copied()
+            .filter(|&b| b > 0)
+            .ok_or_else(|| {
+                internal(format!(
+                    "sharded rank {rank} missing positive KV budget in placement.device_kv_bytes"
+                ))
+            })?;
+        let (init, pricing) = match load_sharded_rank(
+            catalog,
+            manifest,
+            &package,
+            &selected,
+            readout_vocab,
+            owned_experts,
+            resident_draft,
+            base_draft,
+            sharded_def,
+            sharded_load,
+            max_rows,
+            max_seq_len,
+            kv_budget_bytes,
+            &numerical_profile,
+            kernel_cache.as_deref(),
+            unprepared,
+            rank,
+            device,
+        )? {
+            LoadAttempt::Loaded(loaded) => *loaded,
+            LoadAttempt::Unprepared { planned_prefill_rows } => {
+                return Ok(LoadAttempt::Unprepared { planned_prefill_rows })
+            }
+        };
+        rank_inits.push(init);
+        rank_pricings.push(pricing);
+    }
+
+    let executor = magnitude_executor::ShardedMeshExecutor::load(
+        device_group,
+        shard_plan,
+        rank_inits,
+        max_seq_len,
+    )
+    .map_err(internal)?;
+    for dev in &_unstaff.0 {
+        dev.release_formation_cache();
+    }
+    let _ = planning.finish();
+    Ok(LoadAttempt::Loaded(Box::new((executor, rank_pricings))))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::large_stack_frames)]
+fn load_sharded_rank(
+    catalog: &Rc<Devices>,
+    manifest: &ExecutionManifest,
+    package: &Arc<Package>,
+    selected: &platform::SelectedDevice,
+    readout_vocab: magnitude_executor::RankReadoutVocab,
+    owned_experts: Option<u64>,
+    resident_draft: Box<magnitude_executor::ExecutionPlanDraft>,
+    base_draft: Box<magnitude_executor::ExecutionPlanDraft>,
+    sharded_def: Box<magnitude_family_contracts::ModelDefinition>,
+    sharded_load: Box<ModelLoadPlan>,
+    max_rows: u64,
+    max_seq_len: usize,
+    kv_budget_bytes: u64,
+    numerical_profile: &magnitude_executor::ResolvedNumericalProfile,
+    kernel_cache: Option<&magnitude_executor::KernelCache>,
+    unprepared: UnpreparedUnits,
+    rank: usize,
+    device: seismic::Device,
+) -> Result<LoadAttempt<(magnitude_executor::ShardedRankInit, Option<LoadPricing>)>, LoadError> {
+    // All ranks share the mesh's admitted speculative method when planning
+    // target state so every rank sizes target recurrent banks (`ConvWindow`
+    // and `DeltaTape`/`SsmTape`) with identical `tape_rows = method.draft_rows()`.
+    // Drafter `head_state` is gated separately on `sharded_load.head.is_some()`,
+    // which is only present on rank 0.
+    let target_method = admitted_sharded_drafter_method(manifest).1;
+    let state_plan = Box::new(
+        magnitude_executor::mesh::plan_sharded_state_with_method_and_allocations(
+            &sharded_def,
+            &sharded_load,
+            target_method,
+            manifest.model.kv_codec,
+            max_rows,
+            kv_budget_bytes,
+            device.native_allocations(),
+        )
+        .map_err(internal)?,
+    );
+    let sharded_load_for_prepare = (*sharded_load)
+        .clone()
+        .with_target_readout_vocabulary(readout_vocab.vocab_len);
+    let draft = Box::new(
+        base_draft
+            .with_sharded_load(&sharded_def, sharded_load_for_prepare)
+            .map_err(|e| plan_load_error(e, selected))?,
+    );
+
+    let reader = DeviceReader::open(
+        Rc::new(MachineReading::new(Rc::clone(catalog))),
+        manifest.release,
+        Rc::new(device.clone()),
+    )
+    .map_err(|e| platform_error(PlatformError::Memory(e)))?;
+    let (ledgers, mut reading) = reader.read_opened(DeviceLedgers::open_for_rank(
+        &device,
+        Arc::new(LoadShape { stores: Vec::new() }),
+        rank as u32,
+    ));
+    let prepare_charges = ledgers.growing_charges(&device, CommittedKind::Arena);
+    let observer = CountingTuningObserver::new();
+    let mut attested = match AttestedPrograms::prepare_draft(
+        &draft,
+        &prepare_charges,
+        TuningContext {
+            definition: &sharded_def,
+            weights: package.as_ref(),
+            observer: &observer,
+            cache: kernel_cache,
+            numerical_profile,
+            settings: manifest.tuning,
+        },
+        unprepared,
+    ) {
+        Ok(programs) => programs,
+        Err(CatalogError {
+            failure: CatalogFailure::Unprepared { entry, bindings },
+            ..
+        }) => {
+            tracing::info!(
+                "sharded rank {rank} found no stored tuning record for {entry} [{bindings}]: stopping unprepared"
+            );
+            return Ok(LoadAttempt::Unprepared { planned_prefill_rows: None });
+        }
+        Err(error) => return Err(catalog_load_error(&device, error)),
+    };
+    drop(prepare_charges);
+    let vision_enabled = rank == 0 && sharded_def.vision.is_some();
+    let drafter_enabled = rank == 0
+        && draft.policy().selection().head
+        && state_plan.head_state().is_some();
+    let max_image_cells = draft.policy().limits().max_image_cells;
+    if vision_enabled {
+        attested
+            .prepare_vision_graphs(&device, draft.load(), &sharded_def, max_image_cells)
+            .map_err(internal)?;
+    }
+    if drafter_enabled {
+        attested
+            .prepare_drafter_graphs(
+                &device,
+                draft.load(),
+                &sharded_def,
+                draft.programs(),
+                &state_plan,
+                draft.policy().limits(),
+                target_method,
+            )
+            .map_err(internal)?;
+    }
+    let (stored, searched, unprep) = observer.counts();
+    tracing::info!(
+        "sharded rank {rank} kernel tuning: stored={stored} searched={searched} unprepared={unprep}"
+    );
+    let draft = Box::new(
+        draft
+            .finalize_sites(|bank| attested.sited_layers(bank))
+            .map_err(|e| plan_load_error(e, selected))?,
+    );
+    let site_requests = draft.site_requests(numerical_profile).map_err(internal)?;
+    let mut planned_draft = Box::new((*draft).clone());
+
+    let resources = ResourcePlanner::plan_sharded((*state_plan).clone()).map_err(internal)?;
+    let mut execution_plan = draft.admit(resources).map_err(|e| plan_load_error(e, selected))?;
+
+    let attested_rc = Rc::new(attested);
+    // Measure `TierCopyCosts` BEFORE acquiring `ledgers.changes().own()` and
+    // before opening pools / filling VRAM with the expert bank (matching
+    // `load_native_domain`): `measure_in_process` allocates and releases
+    // temporary probe tensors through `claim_measurement` while `changes` is
+    // unowned (`changes.alone()`).
+    if execution_plan
+        .load()
+        .expert_bank()
+        .is_some_and(magnitude_executor::ExpertBankPlan::tiered)
+    {
+        measure_tier_copy(manifest.kernel_cache.as_deref(), &device, &ledgers)?;
+        reading = reader.settled_read(&ledgers);
+    }
+    let _ledger_owner = ledgers.changes().own();
+    if let Some(root) = &manifest.kernel_cache {
+        adopt_volumes(root, &device, package.target(), execution_plan.load().expert_bank())
+            .map_err(internal)?;
+    }
+    let pools = LoadPools::open_sharded_at(&device, &ledgers, Some(&reading), &execution_plan)
+        .map_err(|error| open_pool_error(error, &ledgers))?;
+    let domain_id = ResourceDomainId::new(format!("sharded-rank-{rank}")).map_err(internal)?;
+    let vision = if vision_enabled {
+        let vision_store = ResidencyStore::for_component(
+            Rc::new(device.clone()),
+            Rc::clone(&attested_rc),
+            execution_plan.clone(),
+            domain_id.clone(),
+            &ledgers,
+            pools.clone(),
+        )
+        .map_err(|e| internal(e.to_string()))?;
+        let loader = ComponentLoader::vision_for_owned(
+            vision_store,
+            Rc::new((*sharded_def).clone()),
+            Arc::clone(package),
+            owned_experts,
+        )
+        .map_err(|e| internal(e.to_string()))?;
+        Some(
+            magnitude_executor::ShardedVisionRuntime::new(
+                loader,
+                &attested_rc,
+                &sharded_def,
+                domain_id.clone(),
+                max_image_cells,
+            )
+            .map_err(internal)?,
+        )
+    } else {
+        None
+    };
+    let drafter_head_state_plan = if drafter_enabled {
+        Some(
+            state_plan
+                .head_state()
+                .ok_or_else(|| internal("rank 0 drafter enabled without head_state plan"))?
+                .clone(),
+        )
+    } else {
+        None
+    };
+    let host_table_bytes = execution_plan
+        .load()
+        .host_table_bytes()
+        .map_err(|e| internal(e.to_string()))?;
+    let host_tables = ledgers
+        .changes()
+        .back(|claiming| {
+            ledgers.claim_at(
+                &claiming,
+                &reading,
+                &device,
+                CommittedKind::Component,
+                ClaimDemand {
+                    host: host_table_bytes,
+                    ..ClaimDemand::default()
+                },
+            )
+        })
+        .map_err(|short| refused("sharded host tables", short, &ledgers))?;
+    let (resident, target_store) = if let Some(bank) = execution_plan.load().expert_bank().cloned() {
+        device.release_formation_cache();
+        let _ = seismic::return_freed_pages();
+        let live_reading = reader.settled_read(&ledgers);
+        let state_tables_bytes = state_plan
+            .target_state()
+            .table_bytes()
+            .and_then(|target| {
+                state_plan
+                    .head_state()
+                    .map_or(Ok(0), |head| head.table_bytes())
+                    .and_then(|head| {
+                        target
+                            .checked_add(head)
+                            .ok_or_else(|| "state table charge overflows".to_owned())
+                    })
+            })
+            .map_err(internal)?;
+        let state_startup_bytes = state_plan.startup_state_bytes().map_err(internal)?;
+        let kv_reserve = state_tables_bytes
+            .checked_add(state_startup_bytes)
+            .ok_or_else(|| internal("sharded state startup bytes overflow"))?;
+        let _kv_startup_reserve = (kv_reserve > 0)
+            .then(|| {
+                ledgers
+                    .changes()
+                    .back(|claiming| {
+                        ledgers.claim_at(
+                            &claiming,
+                            &live_reading,
+                            &device,
+                            CommittedKind::StateTables,
+                            ClaimDemand {
+                                device: kv_reserve,
+                                ..ClaimDemand::default()
+                            },
+                        )
+                    })
+                    .map_err(|short| refused("sharded state startup", short, &ledgers))
+            })
+            .transpose()?;
+        // Reserve recorded-graph driver pool headroom (sublayer `SlotGraphs`,
+        // whole-step decode graphs, and `CachedWholePrefill` DAG across all
+        // layers) before `admit_most_pair` claims remaining VRAM for
+        // `ExpertBank` slots, matching `P = 1`'s startup graph reserve.
+        let recorded_graphs_demand = uncharged_recorded_graph_demand(
+            magnitude_executor::ResourcePlan::sharded_recorded_graph_demand(
+                &sharded_def.decoder,
+                device.graph_cost(),
+            )
+            .map_err(internal)?,
+            device.recorded_graph_bytes(),
+        );
+        let _recorded_graphs_reserve = (recorded_graphs_demand.bytes() > 0)
+            .then(|| {
+                ledgers
+                    .changes()
+                    .back(|claiming| {
+                        ledgers.claim_at(
+                            &claiming,
+                            &live_reading,
+                            &device,
+                            CommittedKind::Arena,
+                            recorded_graphs_demand,
+                        )
+                    })
+                    .map_err(|short| refused("sharded recorded graphs", short, &ledgers))
+            })
+            .transpose()?;
+        let demand_for = |load: &ModelLoadPlan, slots: u64, host_slots: u64| -> Result<ClaimDemand, LoadError> {
+            load.clone()
+                .with_load_slots(slots, host_slots)
+                .map_err(|e| plan_load_error(e, selected))?
+                .target_weight_demand()
+                .map_err(internal)
+        };
+        // Hard load-phase barrier (Pillar 3): whole-resident banks allocate all
+        // committed slots, while streamed banks (`!bank.whole()`) allocate
+        // strictly `bank.floor()` device slots and 0 elastic host slots during
+        // `BankPhase::Loading`. Post-seal `ShardedMeshExecutor::load` calls
+        // `seal_load(LoadComplete)` -> `settle_streamed_banks()` ->
+        // `begin_host_backing()` once all ranks have finished loading.
+        let planned_host = bank.host_slots;
+        let try_admit_rank = |load: &ModelLoadPlan| {
+            let floor = bank.floor();
+            let device_ceiling = if bank.whole() { bank.slots } else { floor };
+            ledgers.changes().change(|keeping| {
+                ledgers.admit_most_pair(
+                    &keeping.claims(),
+                    &live_reading,
+                    &device,
+                    CommittedKind::Component,
+                    (floor, device_ceiling),
+                    (0, 0),
+                    |slots, host_slots| demand_for(load, slots, host_slots),
+                )
+            })
+        };
+        let (admitted_slots, _, mut weights) = match try_admit_rank(execution_plan.load())? {
+            Ok(ok) => ok,
+            Err(initial_short) => {
+                let max_stage = (0..bank.groups().len())
+                    .map(|g| bank.decode_stage_slots(g))
+                    .max()
+                    .unwrap_or(0);
+                let mut fitted = None;
+                let mut last_short = initial_short;
+                for cap in (0..max_stage).rev() {
+                    let capped = execution_plan
+                        .clone()
+                        .with_decode_stage_cap(cap)
+                        .map_err(|e| plan_load_error(e, selected))?;
+                    match try_admit_rank(capped.load())? {
+                        Ok(ok) => {
+                            tracing::info!(
+                                "sharded rank {rank} fitted decode_stage_slots cap to {cap} (of {max_stage})"
+                            );
+                            execution_plan = capped;
+                            fitted = Some(ok);
+                            break;
+                        }
+                        Err(short) => last_short = short,
+                    }
+                }
+                match fitted {
+                    Some(ok) => ok,
+                    None => return Err(refused("sharded banked weights", last_short, &ledgers)),
+                }
+            }
+        };
+        execution_plan = execution_plan
+            .with_load_slots(admitted_slots, planned_host)
+            .map_err(|e| plan_load_error(e, selected))?;
+        planned_draft = Box::new(
+            planned_draft
+                .with_load_slots(admitted_slots, planned_host)
+                .map_err(|e| plan_load_error(e, selected))?,
+        );
+        let mut store = ResidencyStore::for_target(
+            Rc::new(device.clone()),
+            Rc::clone(&attested_rc),
+            execution_plan.clone(),
+            domain_id.clone(),
+            &ledgers,
+            &mut weights,
+            pools,
+        )
+        .map_err(|e| import_refused(&e.into(), &device, &ledgers))?;
+        if let Some(cache) = &manifest.kernel_cache {
+            store.keep_table_rows(cache.join("table-rows"));
+            store.keep_cpu_site(stored_cpu_site(cache, &device, &site_requests).map_err(internal)?);
+        }
+        let target = weights
+            .allocate(&device, |bank_charges| {
+                store.load_target_with_placement(
+                    bank_charges,
+                    &sharded_def,
+                    package,
+                    &host_tables,
+                    Box::new(|_, _| {}),
+                    rank == 0,
+                )
+            })
+            .map_err(|e| import_refused(&e, &device, &ledgers))?;
+        (target, store)
+    } else {
+        let live_reading = reader.settled_read(&ledgers);
+        let weight_demand = execution_plan
+            .load()
+            .target_weight_demand()
+            .map_err(internal)?;
+        let mut weights = ledgers
+            .changes()
+            .back(|claiming| {
+                ledgers.claim_at(
+                    &claiming,
+                    &live_reading,
+                    &device,
+                    CommittedKind::Component,
+                    weight_demand,
+                )
+            })
+            .map_err(|short| refused("sharded target weights", short, &ledgers))?;
+        let mut store = ResidencyStore::for_target_without_bank(
+            Rc::new(device.clone()),
+            Rc::clone(&attested_rc),
+            execution_plan.clone(),
+            domain_id.clone(),
+            &ledgers,
+            pools,
+        )
+        .map_err(|e| import_refused(&e.into(), &device, &ledgers))?;
+        if let Some(cache) = &manifest.kernel_cache {
+            store.keep_table_rows(cache.join("table-rows"));
+        }
+        let target = weights
+            .allocate(&device, |target_charges| {
+                store.load_target_without_bank_for_owned_experts(
+                    target_charges,
+                    &sharded_def,
+                    package,
+                    &host_tables,
+                    Box::new(|_, _| {}),
+                    owned_experts,
+                )
+            })
+            .map_err(|e| import_refused(&e, &device, &ledgers))?;
+        (target, store)
+    };
+    // Share rank 0's populated target `ResidencyStore` with `ComponentLoader::head`
+    // (identical to single-device `assemble_domain`) so drafters sharing
+    // `Target::Embedding` / `Target::Output` reuse the resident target tensors
+    // with zero VRAM duplication instead of re-importing a second full copy.
+    let drafter = if let Some(head_state_plan) = drafter_head_state_plan.as_ref() {
+        let loader = ComponentLoader::head_for_owned(
+            target_store,
+            Rc::new((*sharded_def).clone()),
+            Arc::clone(package),
+            owned_experts,
+        )
+        .map_err(|e| internal(e.to_string()))?;
+        Some(
+            magnitude_executor::ShardedDrafterRuntime::new(
+                loader,
+                &device,
+                head_state_plan,
+                &attested_rc,
+                &sharded_def,
+                domain_id,
+                target_method,
+                execution_plan.policy().limits(),
+                max_seq_len,
+            )
+            .map_err(internal)?,
+        )
+    } else {
+        None
+    };
+    let rank_pricing = if let Some(bank_lines) = resident.expert_bank_lines() {
+        let mut rank_manifest = manifest.clone();
+        rank_manifest.definition = (*sharded_def).clone();
+        let bank_plan = execution_plan
+            .load()
+            .expert_bank()
+            .ok_or_else(|| internal("a streamed sharded rank opened a bank without a bank plan"))?;
+        let bank_pricing = BankPricing::new(&rank_manifest, bank_plan, bank_lines, site_requests)?;
+        let pricing = LoadPricing::new(
+            &rank_manifest,
+            *resident_draft,
+            *planned_draft,
+            device.clone(),
+            Some(bank_pricing),
+        )?;
+        match load_measures(&pricing) {
+            Ok(measures) => {
+                resident
+                    .apply_expert_bank_measures(&measures)
+                    .map_err(internal)?;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    rank,
+                    error = %err,
+                    "sharded rank bank pricing deferred until executor costs are stored"
+                );
+            }
+        }
+        Some(pricing)
+    } else {
+        None
+    };
+    let final_load_plan = execution_plan.load().clone();
+
+    Ok(LoadAttempt::Loaded(Box::new((
+        magnitude_executor::ShardedRankInit {
+            rank,
+            device,
+            definition: *sharded_def,
+            load_plan: final_load_plan,
+            resident,
+            attested: attested_rc,
+            state_plan: *state_plan,
+            readout_vocab,
+            vision,
+            drafter,
+        },
+        rank_pricing,
+    ))))
+}
+
+/// Unified `P >= 1` loader wiring `select_mesh_devices` → `plan_mesh_execution`
+/// → `ExecutorDomain` (`P == 1`) or `ShardedMeshExecutor` (`P >= 2`).
+///
+/// For `P == 1` (`DeviceSelection::Single` or single-device placement), runs
+/// the exact single-device load path with `DeviceGroup::single`.
+pub fn load_mesh_domain(
+    manifest: &ExecutionManifest,
+    package: Arc<Package>,
+    unprepared: UnpreparedUnits,
+    group_links: std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve>,
+) -> Result<LoadAttempt<MeshLoadedDomain>, LoadError> {
+    let catalog = Rc::new(
+        Devices::discover_with_limits(&[], manifest.memory_limits.clone())
+            .map_err(|error| internal(error.to_string()))?,
+    );
+    load_mesh_domain_in(&catalog, manifest, package, unprepared, group_links)
+}
+
+pub(crate) fn load_mesh_domain_in(
+    catalog: &Rc<Devices>,
+    manifest: &ExecutionManifest,
+    package: Arc<Package>,
+    unprepared: UnpreparedUnits,
+    mut group_links: std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve>,
+) -> Result<LoadAttempt<MeshLoadedDomain>, LoadError> {
+    let planning = seismic::PlanningSession::begin();
+    if !prepared_marker_ready(manifest, unprepared)? {
+        return Ok(LoadAttempt::Unprepared { planned_prefill_rows: None });
+    }
+    let mut selected = crate::planning::select_mesh_devices(catalog, manifest)
+        .map_err(platform_error)?;
+
+    let candidate_count = selected.len();
+    let topology_interconnect =
+        crate::planning::topology_interconnect(&catalog.topology(), &selected);
+
+    // Derive requested KV/state VRAM budget from manifest.service + kv_codec + definition.
+    let (target_kv_budget_bytes, planned_history_rows) =
+        crate::planning::requested_kv_plan(manifest, &selected[0])
+            .map_err(|e| planning_load_error(e, &selected[0]))?;
+
+    // Gate unsupported decoder features (PostNorm, LowRankGated HyperConnections,
+    // HyperConnections + GatedDelta, QSA PooledSelectionAttention, Parallel)
+    // BEFORE opening peer links or selecting a multi-device placement so the
+    // model cleanly falls back to `P = 1` single-device execution on the same
+    // primary device (`selected[0]`) that `preview()` and `search()` measure.
+    let mut preopened: Option<Vec<seismic::Device>> = None;
+    if let Some(unsupported) = sharded_mesh_unsupported_feature(&manifest.definition) {
+        if selected.len() >= 2 || !group_links.is_empty() {
+            tracing::info!(
+                feature = unsupported,
+                "sharded multi-device ineligible for {unsupported}; falling back to single-device execution"
+            );
+            selected.truncate(1);
+            group_links.clear();
+        }
+    } else if selected.len() >= 2 && group_links.is_empty() {
+        let mut opened = Vec::with_capacity(selected.len());
+        for sel in &selected {
+            opened.push(open_sharded_device(catalog, sel)?);
+        }
+        group_links =
+            discover_and_measure_group_links(catalog, manifest, &selected, &opened)?;
+        preopened = Some(opened);
+    }
+
+    let measured_group_links = group_links.clone();
+    let primary_selected = selected[0].clone();
+    let mesh_plan =
+        crate::planning::plan_mesh_execution::<magnitude_executor::AssessmentMemoryCharge>(
+            manifest,
+            selected,
+            group_links,
+            target_kv_budget_bytes,
+        )
+        .map_err(|e| planning_load_error(e, &primary_selected))?;
+    mesh_plan
+        .shards
+        .verify_prefill_decode_coverage(manifest.service.prefill_tokens() as u64, 1)
+        .map_err(internal)?;
+
+    let measured_interconnect = measured_group_links
+        .values()
+        .next()
+        .map(|curve| match curve.interconnect {
+            magnitude_cost_model::InterconnectKind::NvLink => seismic::InterconnectKind::NvLink,
+            magnitude_cost_model::InterconnectKind::PcieP2p => seismic::InterconnectKind::PcieP2p,
+            magnitude_cost_model::InterconnectKind::HostStaged => {
+                seismic::InterconnectKind::HostStaged
+            }
+        })
+        .or(topology_interconnect);
+    let active_devices: Vec<seismic::ExecutorSelector> = mesh_plan
+        .devices
+        .iter()
+        .map(|dev| dev.info.selector())
+        .collect();
+
+    if mesh_plan.devices.len() == 1 {
+        // Release the mesh planning session before single-device build so
+        // `build_inner`'s own `PlanningSession::finish()` reclaims decoded
+        // ASTs right after `seal_graphs` and before weight import.
+        let _ = planning.finish();
+        // Drop any preopened multi-GPU candidate handles before single-device build,
+        // and target the exact collapsed device while preserving `manifest` as the
+        // `prepared_key` owner so `search()` and `load()` agree by construction.
+        drop(preopened);
+        let collapsed = mesh_plan.devices.into_iter().next().expect("P == 1 device");
+        let loaded = match build_on_selected(
+            Rc::clone(catalog),
+            manifest,
+            collapsed,
+            package,
+            unprepared,
+            Rc::new(|_| {}),
+        )? {
+            LoadAttempt::Loaded(built) => built,
+            LoadAttempt::Unprepared { planned_prefill_rows } => {
+                return Ok(LoadAttempt::Unprepared { planned_prefill_rows })
+            }
+        };
+        let device_group = magnitude_executor::DeviceGroup::single(loaded.opened_device);
+        let device_selector = loaded.device;
+        let backend = loaded.domain.execution_backend();
+        let pricing = loaded.pricing;
+        let admitted_history_rows = loaded.plan.capacity().history_rows;
+        return Ok(LoadAttempt::Loaded(Box::new(MeshLoadedDomain {
+            runtime: MeshRuntime::Single {
+                domain: loaded.domain,
+                bindings: Box::new(loaded.bindings),
+                plan: Box::new(loaded.plan),
+                device_group: Box::new(device_group),
+            },
+            shard_plan: mesh_plan.shards,
+            placement: mesh_plan.placement,
+            budget: mesh_plan.budget,
+            target_kv_budget_bytes,
+            admitted_history_rows,
+            measured_group_links,
+            device: device_selector,
+            active_devices: vec![device_selector],
+            candidate_count,
+            interconnect: measured_interconnect,
+            backend,
+            pricing: Some(pricing),
+            sharded_pricings: Vec::new(),
+        })));
+    }
+
+    // P >= 2: reuse preopened devices (in placement.active_devices order) or
+    // open active devices when caller pre-supplied group_links.
+    let opened_devices: Vec<seismic::Device> = if let Some(opened) = preopened {
+        mesh_plan
+            .placement
+            .active_devices
+            .iter()
+            .map(|&idx| opened[idx].clone())
+            .collect()
+    } else {
+        let mut opened = Vec::with_capacity(mesh_plan.devices.len());
+        for sel in &mesh_plan.devices {
+            opened.push(open_sharded_device(catalog, sel)?);
+        }
+        opened
+    };
+
+    let device_selector = mesh_plan.devices[0].info.selector();
+    let backend = mesh_plan.devices[0].info.backend();
+    let admitted_history_rows = admitted_mesh_history_rows(
+        manifest.definition.decoder.context_limit,
+        Some(planned_history_rows),
+    );
+    let (sharded, sharded_pricings) = match load_sharded_mesh_executor_in(
+        catalog,
+        manifest,
+        package,
+        &mesh_plan.placement,
+        opened_devices,
+        unprepared,
+        admitted_history_rows,
+    )? {
+        LoadAttempt::Loaded(loaded) => *loaded,
+        LoadAttempt::Unprepared { planned_prefill_rows } => {
+            return Ok(LoadAttempt::Unprepared { planned_prefill_rows })
+        }
+    };
+    if planning.finish().is_some() {
+        let _ = seismic::return_freed_pages();
+    }
+
+    Ok(LoadAttempt::Loaded(Box::new(MeshLoadedDomain {
+        runtime: MeshRuntime::Sharded(Box::new(sharded)),
+        shard_plan: mesh_plan.shards,
+        placement: mesh_plan.placement,
+        budget: mesh_plan.budget,
+        target_kv_budget_bytes,
+        admitted_history_rows,
+        measured_group_links,
+        device: device_selector,
+        active_devices,
+        candidate_count,
+        interconnect: measured_interconnect,
+        backend,
+        pricing: None,
+        sharded_pricings,
+    })))
 }
 
 /// [`load_native_domain`] serving canonical defaults for every tuning unit
@@ -84,7 +2203,7 @@ pub fn build_native_domain(
 ) -> Result<(Box<ExecutorDomain>, StateBindings, ResourcePlan), LoadError> {
     match load_native_domain(manifest, package, UnpreparedUnits::ServeDefaults)? {
         LoadAttempt::Loaded(built) => Ok(*built),
-        LoadAttempt::Unprepared => Err(internal(
+        LoadAttempt::Unprepared { .. } => Err(internal(
             "a load serving canonical defaults stopped unprepared",
         )),
     }
@@ -211,14 +2330,7 @@ struct LoadPlans {
 /// ([`magnitude_executor::PlanningRoom`], `DeviceReading::room_after`), so a
 /// plan that fits is granted at the reading.
 fn plan_load(manifest: &ExecutionManifest, selected: &platform::SelectedDevice, device: &ReadDevice) -> Result<LoadPlans, LoadError> {
-    let planned = |error: crate::planning::ExecutionPlanningError| -> LoadError {
-        match error {
-            crate::planning::ExecutionPlanningError::Plan(error) => {
-                classify_plan_on(error, &selected.reading.topology, &selected.info).into()
-            }
-            error => internal(error.to_string()),
-        }
-    };
+    let planned = |error| planning_load_error(error, selected);
     let tensor_operations = magnitude_executor::TensorOperations::of(selected.info.forms_tensor_operations());
     let own_untracked = seismic::ProcessMemory::footprint_now()
         .unwrap_or(0)
@@ -271,13 +2383,30 @@ fn plan_load(manifest: &ExecutionManifest, selected: &platform::SelectedDevice, 
     Ok(LoadPlans { resident, draft, held_pass, state })
 }
 
-/// Select and open the manifest's device and plan the model on it.
+/// Select the manifest's device and plan the model on it.
 fn plan_on_device(
     catalog: Rc<Devices>,
     manifest: &ExecutionManifest,
     package: &Package,
     progress: &dyn Fn(LoadProgress),
-) -> Result<PlannedModel, LoadError> {
+) -> Result<Box<PlannedModel>, LoadError> {
+    // This runs inside the numerical worker: its own Seismic catalog and its
+    // own process-scoped observations decide selection and admission. An
+    // exact selector from the host is re-resolved here; a missing or
+    // ambiguous match is refused, never substituted.
+    let selected = crate::planning::select_load_device(&catalog, manifest).map_err(platform_error)?;
+    plan_on_selected(catalog, manifest, selected, package, progress)
+}
+
+/// Open `selected` and plan `manifest`'s model on it.
+#[inline(never)]
+fn plan_on_selected(
+    catalog: Rc<Devices>,
+    manifest: &ExecutionManifest,
+    selected: platform::SelectedDevice,
+    package: &Package,
+    progress: &dyn Fn(LoadProgress),
+) -> Result<Box<PlannedModel>, LoadError> {
     let mut phase_started = Instant::now();
     if package.manifest() != manifest.package {
         return Err(LoadError::Artifact(ArtifactError::Invalid {
@@ -285,11 +2414,6 @@ fn plan_on_device(
         }));
     }
     progress(LoadProgress::Preparing);
-    // This runs inside the numerical worker: its own Seismic catalog and its
-    // own process-scoped observations decide selection and admission. An
-    // exact selector from the host is re-resolved here; a missing or
-    // ambiguous match is refused, never substituted.
-    let selected = crate::planning::select_load_device(&catalog, manifest).map_err(platform_error)?;
     report_load_phase("device selection", &mut phase_started);
     let kernel_cache = open_kernel_cache(manifest)?;
     let read = read_device(catalog, manifest, &selected)?;
@@ -325,7 +2449,7 @@ fn plan_on_device(
         CommittedKind::Qualification,
         ClaimDemand { device: qualification, ..ClaimDemand::default() },
     )?;
-    Ok(PlannedModel {
+    Ok(Box::new(PlannedModel {
         startup,
         programs_claim,
         qualification_claim,
@@ -336,7 +2460,7 @@ fn plan_on_device(
         held_pass,
         kernel_cache,
         numerical_profile,
-    })
+    }))
 }
 
 /// The tuning report of `work` on `manifest`: progress to the host, units to
@@ -365,14 +2489,80 @@ fn tuning_report(
 /// no record for, within the manifest's tuning budget, publishing each
 /// unit's record as it stands. Nothing is prepared for serving and the model
 /// is not imported: the process ends here, and a load reads the records.
-pub(crate) fn search(
-    catalog: Rc<Devices>,
+#[inline(never)]
+fn resolve_search_target(
+    catalog: &Rc<Devices>,
+    manifest: &ExecutionManifest,
+    package: &Package,
+) -> Result<Option<Option<platform::SelectedDevice>>, LoadError> {
+    if matches!(
+        manifest.device_selection,
+        crate::options::DeviceSelection::Single(_)
+    ) {
+        return Ok(Some(None));
+    }
+    let selected =
+        crate::planning::select_mesh_devices(catalog, manifest).map_err(platform_error)?;
+    if selected.len() == 1 {
+        return Ok(Some(Some(
+            selected.into_iter().next().expect("selected len == 1"),
+        )));
+    }
+    let (target_kv_budget_bytes, _) =
+        crate::planning::requested_kv_plan(manifest, &selected[0])
+            .map_err(|e| planning_load_error(e, &selected[0]))?;
+    let (opened, group_links) =
+        if let Some(unsupported) = sharded_mesh_unsupported_feature(&manifest.definition) {
+            tracing::info!(
+                unsupported_feature = unsupported,
+                "sharded multi-device search ineligible for {unsupported}; falling back to single-device search"
+            );
+            (Vec::new(), std::collections::BTreeMap::new())
+        } else {
+            let mut opened = Vec::with_capacity(selected.len());
+            for sel in &selected {
+                opened.push(open_sharded_device(catalog, sel)?);
+            }
+            let group_links =
+                discover_and_measure_group_links(catalog, manifest, &selected, &opened)?;
+            (opened, group_links)
+        };
+    let primary_selected = selected[0].clone();
+    let mesh_plan = crate::planning::plan_mesh_execution::<
+        magnitude_executor::AssessmentMemoryCharge,
+    >(manifest, selected, group_links, target_kv_budget_bytes)
+    .map_err(|e| planning_load_error(e, &primary_selected))?;
+    if mesh_plan.devices.len() >= 2 {
+        let active_devices: Vec<seismic::Device> = mesh_plan
+            .placement
+            .active_devices
+            .iter()
+            .map(|&idx| opened[idx].clone())
+            .collect();
+        let _ =
+            search_sharded_mesh_in(catalog, manifest, package, &mesh_plan.placement, active_devices)?;
+        if let Some(cache) = open_kernel_cache(manifest)? {
+            cache
+                .store_prepared(&prepared_key(manifest)?)
+                .map_err(internal)?;
+        }
+        return Ok(None);
+    }
+    // Drop preopened candidate handles before opening the collapsed
+    // single device under process ledgers; tune that exact device.
+    drop(opened);
+    Ok(Some(Some(
+        mesh_plan.devices.into_iter().next().expect("P == 1 device"),
+    )))
+}
+
+#[inline(never)]
+fn search_planned_model(
+    planned: Box<PlannedModel>,
     manifest: &ExecutionManifest,
     package: &Package,
     progress: Rc<dyn Fn(LoadProgress)>,
 ) -> Result<(), LoadError> {
-    let _search = OpenChange::begin(Ledgers::process().changes());
-    let _planning = seismic::PlanningSession::begin();
     let PlannedModel {
         startup,
         // Held while the search prepares and qualifies its programs.
@@ -383,9 +2573,10 @@ pub(crate) fn search(
         kernel_cache,
         numerical_profile,
         ..
-    } = plan_on_device(catalog, manifest, package, progress.as_ref())?;
+    } = *planned;
     let searching = Instant::now();
-    let report = tuning_report(manifest, TracedWork::Search, &numerical_profile, opened.device(), progress)?;
+    let report =
+        tuning_report(manifest, TracedWork::Search, &numerical_profile, opened.device(), progress)?;
     let room = startup.room();
     let tuned = programs_claim
         .allocate(opened.device(), |charges| {
@@ -404,7 +2595,7 @@ pub(crate) fn search(
                 Some(&room),
             )
         })
-        .map_err(|error| LoadError::from(classify_catalog(error)))?;
+        .map_err(|error| catalog_load_error(opened.device(), error))?;
     if let Some(trace) = &report.trace {
         trace.conclude(&tuned).map_err(internal)?;
     }
@@ -436,6 +2627,24 @@ pub(crate) fn search(
     Ok(())
 }
 
+pub(crate) fn search(
+    catalog: Rc<Devices>,
+    manifest: &ExecutionManifest,
+    package: &Package,
+    progress: Rc<dyn Fn(LoadProgress)>,
+) -> Result<(), LoadError> {
+    let _search = OpenChange::begin(Ledgers::process().changes());
+    let _planning = seismic::PlanningSession::begin();
+    let Some(target_selected) = resolve_search_target(&catalog, manifest, package)? else {
+        return Ok(());
+    };
+    let planned = match target_selected {
+        Some(selected) => plan_on_selected(catalog, manifest, selected, package, progress.as_ref())?,
+        None => plan_on_device(catalog, manifest, package, progress.as_ref())?,
+    };
+    search_planned_model(planned, manifest, package, progress)
+}
+
 /// The kernel cache key under which a finished Prepare of `manifest` is
 /// recorded ([`KernelCache::prepared`]): everything of the manifest that
 /// decides what a Prepare searches, and the search's version. The key
@@ -450,11 +2659,19 @@ pub(crate) fn search(
 /// keeps its cache and trace is not part of the key either, nor whether the
 /// Prepare searched afresh.
 fn prepared_key(manifest: &ExecutionManifest) -> Result<TuningCacheKey, LoadError> {
+    let device_selection = match &manifest.device_selection {
+        crate::options::DeviceSelection::Single(_) => {
+            crate::options::DeviceSelection::Single(DeviceRequest::Automatic)
+        }
+        other => other.clone(),
+    };
     let mut load = ExecutionManifest {
         device: DeviceRequest::Automatic,
+        device_selection,
         kernel_cache: None,
         model_store: None,
         tuning_trace: None,
+        memory_limits: manifest.memory_limits.clone(),
         tuning: TuningSettings {
             fresh: false,
             ..manifest.tuning
@@ -478,7 +2695,64 @@ fn prepared_key(manifest: &ExecutionManifest) -> Result<TuningCacheKey, LoadErro
         component.identity = unnamed;
     }
     load.definition.artifact_identity = package.identity;
-    let load = serde_json::to_string(&load).map_err(|error| internal(error.to_string()))?;
+    let load = match &manifest.device_selection {
+        crate::options::DeviceSelection::Single(_)
+            if manifest.memory_limits == seismic::MemoryLimits::default() =>
+        {
+            // Hash the exact pre-multi-device P = 1 JSON representation (without
+            // `device_selection` or `memory_limits`) so existing uncapped P = 1
+            // prepared markers on disk stay valid.
+            #[derive(serde::Serialize)]
+            struct LegacySinglePreparedManifest<'a> {
+                package: &'a magnitude_artifacts::PackageManifest,
+                definition: &'a magnitude_family_contracts::ModelDefinition,
+                model: &'a crate::options::ResolvedModelPolicy,
+                service: &'a magnitude_scheduler::ServiceLimits,
+                path: &'a magnitude_executor::ExecutionPath,
+                device: &'a DeviceRequest,
+                kernel_cache: &'a Option<std::path::PathBuf>,
+                model_store: &'a Option<std::path::PathBuf>,
+                release: &'a platform::ReleaseRate,
+                tuning: &'a TuningSettings,
+                tuning_trace: &'a Option<std::path::PathBuf>,
+                plan_form: &'a Option<magnitude_executor::PlanForm>,
+            }
+            let ExecutionManifest {
+                ref package,
+                ref definition,
+                ref model,
+                ref service,
+                ref path,
+                ref device,
+                device_selection: _,
+                ref kernel_cache,
+                ref model_store,
+                ref release,
+                ref tuning,
+                ref tuning_trace,
+                ref plan_form,
+                memory_limits: _,
+            } = load;
+            serde_json::to_string(&LegacySinglePreparedManifest {
+                package,
+                definition,
+                model,
+                service,
+                path,
+                device,
+                kernel_cache,
+                model_store,
+                release,
+                tuning,
+                tuning_trace,
+                plan_form,
+            })
+        }
+        crate::options::DeviceSelection::Single(_)
+        | crate::options::DeviceSelection::Mesh(_)
+        | crate::options::DeviceSelection::AutoMesh { .. } => serde_json::to_string(&load),
+    }
+    .map_err(|error| internal(error.to_string()))?;
     Ok(TuningCacheKey::of(&format!(
         "prepared {SEARCH_VERSION}\n{load}"
     )))
@@ -495,7 +2769,7 @@ pub enum LoadAttempt<L> {
     /// ([`UnpreparedUnits::Report`]) met one. Nothing of the model was
     /// placed, and nothing of the attempt remains: the host has the model's
     /// Prepare run and loads again ([`crate::worker::load_prepared`]).
-    Unprepared,
+    Unprepared { planned_prefill_rows: Option<usize> },
 }
 
 /// A load's front half: select and open the manifest's device, plan the
@@ -503,26 +2777,49 @@ pub enum LoadAttempt<L> {
 /// tuning records. A load never searches: at a unit without a record it
 /// stops unprepared or prepares the unit at its canonical default, as
 /// `unprepared` says.
-fn prepare(
-    catalog: Rc<Devices>,
+#[inline(never)]
+fn finalize_prepared_draft(
+    startup: &Startup,
+    draft: ExecutionPlanDraft,
+    programs: &mut AttestedPrograms,
+    manifest: &ExecutionManifest,
+    numerical_profile: &magnitude_executor::ResolvedNumericalProfile,
+) -> Result<(ExecutionPlanDraft, Vec<Option<magnitude_executor::assessment::SiteRequest>>), LoadError>
+{
+    let own_untracked = seismic::ProcessMemory::footprint_now()
+        .unwrap_or(0)
+        .saturating_sub(startup.reading.room_after(&startup.ledgers).device.allocated());
+    let budget = MemoryBudget::live_ledger(
+        draft.device().topology(),
+        draft.device().executor(),
+        &startup.reading,
+        &startup.ledgers,
+        AttestedPrograms::DEVICE_BYTES,
+    )
+    .credit_prepared_host_footprint(own_untracked);
+    let (draft_topology, draft_executor) =
+        (draft.device().topology().clone(), draft.device().executor().clone());
+    let draft = draft
+        .finalize_readout(&manifest.definition, programs.readout_choices(), &budget)
+        .and_then(|draft| draft.finalize_sites(|bank| programs.sited_layers(bank)))
+        .map_err(|error| LoadError::from(classify_plan_on(error, &draft_topology, &draft_executor)))?;
+    if draft.load().readout_choices() != programs.readout_choices() {
+        programs
+            .discard_readout_choices()
+            .map_err(|error| LoadError::from(classify_plan_on(error, &draft_topology, &draft_executor)))?;
+    }
+    let site_requests = draft.site_requests(numerical_profile).map_err(internal)?;
+    Ok((draft, site_requests))
+}
+
+#[inline(never)]
+fn prepare_from_planned(
+    planned: Box<PlannedModel>,
     manifest: &ExecutionManifest,
     package: &Package,
     unprepared: UnpreparedUnits,
     progress: Rc<dyn Fn(LoadProgress)>,
 ) -> Result<LoadAttempt<PreparedPrograms>, LoadError> {
-    // A load asked to report stops here when no Prepare of it has finished,
-    // or when its Prepare is to search afresh: before the device is opened,
-    // so a host that loads in its own process has formed no program when
-    // its Prepare runs ([`KernelCache::prepared`]).
-    if unprepared == UnpreparedUnits::Report {
-        if let Some(root) = &manifest.kernel_cache {
-            let cache = KernelCache::open(root.clone(), DEFAULT_KERNEL_CACHE_BYTES)
-                .map_err(|error| internal(error.to_string()))?;
-            if manifest.tuning.fresh || !cache.prepared(&prepared_key(manifest)?).map_err(internal)? {
-                return Ok(LoadAttempt::Unprepared);
-            }
-        }
-    }
     let PlannedModel {
         mut startup,
         mut programs_claim,
@@ -534,27 +2831,30 @@ fn prepare(
         held_pass,
         kernel_cache,
         numerical_profile,
-    } = plan_on_device(catalog, manifest, package, progress.as_ref())?;
+    } = *planned;
     progress(LoadProgress::Initializing);
     let preparing = Instant::now();
-    let workers = Arc::new(seismic::Workers::of_the_host());
+    let workers = opened.device().formation_workers();
     opened.device().staff(Some(workers.clone()));
-    let report = tuning_report(manifest, TracedWork::Load, &numerical_profile, opened.device(), progress)?;
+    let report =
+        tuning_report(manifest, TracedWork::Load, &numerical_profile, opened.device(), progress)?;
     // The programs' storage is made under its claim, one change with its
     // record.
-    let mut programs = match programs_claim.allocate(opened.device(), |charges| AttestedPrograms::prepare_draft(
-        &draft,
-        charges,
-        TuningContext {
-            definition: &manifest.definition,
-            weights: package,
-            observer: &report,
-            cache: kernel_cache.as_deref(),
-            numerical_profile: &numerical_profile,
-            settings: manifest.tuning,
-        },
-        unprepared,
-    )) {
+    let mut programs = match programs_claim.allocate(opened.device(), |charges| {
+        AttestedPrograms::prepare_draft(
+            &draft,
+            charges,
+            TuningContext {
+                definition: &manifest.definition,
+                weights: package,
+                observer: &report,
+                cache: kernel_cache.as_deref(),
+                numerical_profile: &numerical_profile,
+                settings: manifest.tuning,
+            },
+            unprepared,
+        )
+    }) {
         Ok(programs) => programs,
         Err(CatalogError {
             failure: CatalogFailure::Unprepared { entry, bindings },
@@ -568,35 +2868,17 @@ fn prepare(
             if let Some(trace) = report.trace {
                 trace.abandon().map_err(internal)?;
             }
-            return Ok(LoadAttempt::Unprepared);
+            return Ok(LoadAttempt::Unprepared {
+                planned_prefill_rows: Some(draft.policy().limits().max_prefill_rows),
+            });
         }
-        Err(error) => return Err(LoadError::from(classify_catalog(error))),
+        Err(error) => return Err(catalog_load_error(opened.device(), error)),
     };
     // Qualification ran, its fixtures freed; the programs' storage stays.
     drop(qualification_claim);
     startup.recorded.record(programs_claim);
-    let own_untracked = seismic::ProcessMemory::footprint_now()
-        .unwrap_or(0)
-        .saturating_sub(startup.reading.room_after(&startup.ledgers).device.allocated());
-    let budget = MemoryBudget::live_ledger(
-        draft.device().topology(),
-        draft.device().executor(),
-        &startup.reading,
-        &startup.ledgers,
-        AttestedPrograms::DEVICE_BYTES,
-    )
-    .credit_own_host_footprint(own_untracked);
-    let (draft_topology, draft_executor) = (draft.device().topology().clone(), draft.device().executor().clone());
-    let draft = draft
-        .finalize_readout(&manifest.definition, programs.readout_choices(), &budget)
-        .and_then(|draft| draft.finalize_sites(|bank| programs.sited_layers(bank)))
-        .map_err(|error| LoadError::from(classify_plan_on(error, &draft_topology, &draft_executor)))?;
-    if draft.load().readout_choices() != programs.readout_choices() {
-        programs
-            .discard_readout_choices()
-            .map_err(|error| LoadError::from(classify_plan_on(error, &draft_topology, &draft_executor)))?;
-    }
-    let site_requests = draft.site_requests(&numerical_profile).map_err(internal)?;
+    let (draft, site_requests) =
+        finalize_prepared_draft(&startup, draft, &mut programs, manifest, &numerical_profile)?;
     let tuned = programs.tuned();
     if let Some(trace) = &report.trace {
         trace.conclude(tuned).map_err(internal)?;
@@ -626,6 +2908,28 @@ fn prepare(
     })))
 }
 
+fn prepare(
+    catalog: Rc<Devices>,
+    manifest: &ExecutionManifest,
+    selected: Option<platform::SelectedDevice>,
+    package: &Package,
+    unprepared: UnpreparedUnits,
+    progress: Rc<dyn Fn(LoadProgress)>,
+) -> Result<LoadAttempt<PreparedPrograms>, LoadError> {
+    // A load asked to report stops here when no Prepare of it has finished,
+    // or when its Prepare is to search afresh: before the device is opened,
+    // so a host that loads in its own process has formed no program when
+    // its Prepare runs ([`KernelCache::prepared`]).
+    if !prepared_marker_ready(manifest, unprepared)? {
+        return Ok(LoadAttempt::Unprepared { planned_prefill_rows: None });
+    }
+    let planned = match selected {
+        Some(selected) => plan_on_selected(catalog, manifest, selected, package, progress.as_ref())?,
+        None => plan_on_device(catalog, manifest, package, progress.as_ref())?,
+    };
+    prepare_from_planned(planned, manifest, package, unprepared, progress)
+}
+
 /// A load: one code path whose `unprepared` decides only what happens at a
 /// tuning unit without a stored record, which it meets while its programs
 /// are prepared, before anything of the model is placed. Honors the
@@ -633,21 +2937,44 @@ fn prepare(
 /// fallback; if an external process steals RAM mid-load, returns
 /// `LoadError::InsufficientMemory` cleanly.
 pub(crate) fn build(
-    catalog: Devices,
+    catalog: Rc<Devices>,
     manifest: &ExecutionManifest,
     package: Arc<Package>,
     unprepared: UnpreparedUnits,
     progress: Rc<dyn Fn(LoadProgress)>,
 ) -> Result<LoadAttempt<NativeDomain>, LoadError> {
-    let catalog = Rc::new(catalog);
+    build_inner(catalog, manifest, None, package, unprepared, progress)
+}
+
+pub(crate) fn build_on_selected(
+    catalog: Rc<Devices>,
+    manifest: &ExecutionManifest,
+    selected: platform::SelectedDevice,
+    package: Arc<Package>,
+    unprepared: UnpreparedUnits,
+    progress: Rc<dyn Fn(LoadProgress)>,
+) -> Result<LoadAttempt<NativeDomain>, LoadError> {
+    build_inner(catalog, manifest, Some(selected), package, unprepared, progress)
+}
+
+fn build_inner(
+    catalog: Rc<Devices>,
+    manifest: &ExecutionManifest,
+    selected: Option<platform::SelectedDevice>,
+    package: Arc<Package>,
+    unprepared: UnpreparedUnits,
+    progress: Rc<dyn Fn(LoadProgress)>,
+) -> Result<LoadAttempt<NativeDomain>, LoadError> {
     // The load is one change of the process's memory, until everything it
     // leaves behind has dropped: the owner reads between its allocations,
     // each recorded as it is made, and a failed load's frees are part of it.
     let _load = OpenChange::begin(Ledgers::process().changes());
     let planning = seismic::PlanningSession::begin();
-    let prepared = match prepare(catalog, manifest, &package, unprepared, progress.clone())? {
+    let prepared = match prepare(catalog, manifest, selected, &package, unprepared, progress.clone())? {
         LoadAttempt::Loaded(prepared) => prepared,
-        LoadAttempt::Unprepared => return Ok(LoadAttempt::Unprepared),
+        LoadAttempt::Unprepared { planned_prefill_rows } => {
+            return Ok(LoadAttempt::Unprepared { planned_prefill_rows })
+        }
     };
     let sealed = seal_graphs(prepared, manifest, planning)?;
     let imported = import_target(sealed, manifest, &package, &progress)?;
@@ -658,9 +2985,9 @@ pub(crate) fn build(
 /// A load whose graphs are sealed and whose plan is admitted on the device
 /// it opened ([`seal_graphs`]): what its target import starts from.
 struct SealedLoad {
-    startup: Startup,
+    startup: Box<Startup>,
     /// The plan before the weight cap: every expert resident.
-    resident: ExecutionPlanDraft,
+    resident: Box<ExecutionPlanDraft>,
     /// The plan the load runs, which its pricing derives its step from
     /// ([`LoadPricing`]).
     planned: ExecutionPlanDraft,
@@ -787,8 +3114,8 @@ fn seal_graphs(
     ))
     .map_err(internal)?;
     Ok(Box::new(SealedLoad {
-        startup,
-        resident,
+        startup: Box::new(startup),
+        resident: Box::new(resident),
         planned,
         execution_plan,
         device: Rc::new(opened.into_device()),
@@ -804,13 +3131,13 @@ fn seal_graphs(
 /// A load whose resources are allocated and whose target is imported
 /// ([`import_target`]): what its domain is made of.
 struct ImportedTarget {
-    startup: Startup,
+    startup: Box<Startup>,
     execution_plan: ExecutionPlan,
     /// The plan before the weight cap: every expert resident.
-    resident: ExecutionPlanDraft,
+    resident: Box<ExecutionPlanDraft>,
     /// The plan the load runs, at the slots its import admitted.
     planned: ExecutionPlanDraft,
-    plan: ResourcePlan,
+    plan: Box<ResourcePlan>,
     device: Rc<seismic::Device>,
     device_selector: ExecutorSelector,
     programs: Rc<AttestedPrograms>,
@@ -824,29 +3151,46 @@ struct ImportedTarget {
     constants_claim: Held,
     request_slot: Claim,
     drafter_reserve: Option<Held>,
-    head_upload_reserve: Option<Held>,
     recorded_graphs_reserve: Option<Held>,
     site_requests: Vec<Option<magnitude_executor::assessment::SiteRequest>>,
     head_enabled: bool,
     primes_drafter: bool,
 }
 
+/// Remaining startup recorded-graph demand not yet charged to the device's
+/// retained driver graph pool (e.g. decode graphs already instantiated by
+/// `NativeGraphPool::new` -> `record_decode()` on CUDA).
+fn uncharged_recorded_graph_demand(
+    mut demand: ClaimDemand,
+    already_charged_device: u64,
+) -> ClaimDemand {
+    demand.device = demand.device.saturating_sub(already_charged_device);
+    demand
+}
+
 /// Reserve the drafter's resident weights, binding constants, and priming
-/// boundary before `claim_target_import` sizes the expert bank.
+/// boundary in Phase B1b (after `upload_window` / `target_upload_peak_bytes` is
+/// released and before `claim_bank_growth` / `enable_decode_copies_if_headroom`
+/// sizes elastic device holdings).
 #[inline(never)]
 fn reserve_drafter(
     startup: &mut Startup,
-    plan: &ResourcePlan,
+    load: &ModelLoadPlan,
     programs: &AttestedPrograms,
     manifest: &ExecutionManifest,
     head_enabled: bool,
     primes_drafter: bool,
-    planned_target_device_weights: u64,
+    unclaimed_target_device_weights: u64,
 ) -> Result<Option<Held>, LoadError> {
     if !head_enabled {
         return Ok(None);
     }
     let backend = startup.reader.device().backend();
+    let head_weight_demand = load.head_weight_demand().map_err(internal)?;
+    let head_device_weights = startup
+        .ledgers
+        .placed(startup.reader.device(), head_weight_demand)
+        .0;
     let boundary_bytes = if primes_drafter {
         let decoder = &manifest.definition.decoder;
         manifest.definition.head.as_ref().map_or(
@@ -862,8 +3206,8 @@ fn reserve_drafter(
             .room_after(&startup.ledgers)
             .device
             .room()
-            .saturating_sub(planned_target_device_weights)
-            .saturating_sub(plan.bytes().head_weights)
+            .saturating_sub(unclaimed_target_device_weights)
+            .saturating_sub(head_device_weights)
             .saturating_sub(boundary_bytes),
     );
     let head_allocs = programs
@@ -876,54 +3220,20 @@ fn reserve_drafter(
         available_room,
     )
     .map_err(internal)?;
-    let drafter_device = plan
-        .bytes()
-        .head_weights
-        .checked_add(head_binding_constants)
-        .and_then(|bytes| bytes.checked_add(boundary_bytes))
+    let drafter_extra_device = head_binding_constants
+        .checked_add(boundary_bytes)
+        .ok_or_else(|| internal("drafter reserve bytes overflow"))?;
+    let drafter_demand = head_weight_demand
+        .checked_plus(ClaimDemand {
+            device: drafter_extra_device,
+            ..ClaimDemand::default()
+        })
         .ok_or_else(|| internal("drafter reserve bytes overflow"))?;
     Ok(Some(startup.claim_as(
         "drafter reserve",
         CommittedKind::Component,
-        ClaimDemand { device: drafter_device, ..ClaimDemand::default() },
+        drafter_demand,
     )?))
-}
-
-/// Open `ResidencyStore` for `import_target` in its own stack frame so the
-/// two-phase streamed-bank branch does not inflate `import_target`'s stack.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn open_target_residency(
-    device: &Rc<seismic::Device>,
-    programs: &Rc<magnitude_executor::AttestedPrograms>,
-    initial_plan: ExecutionPlan,
-    resource_identity: magnitude_executor::ResourceDomainId,
-    ledgers: &DeviceLedgers,
-    weights: &mut Held,
-    pools: LoadPools,
-    split_bank_now: bool,
-) -> Result<ResidencyStore, LoadError> {
-    if split_bank_now {
-        ResidencyStore::for_target(
-            device.clone(),
-            programs.clone(),
-            initial_plan,
-            resource_identity,
-            ledgers,
-            weights,
-            pools,
-        )
-    } else {
-        ResidencyStore::for_target_without_bank(
-            device.clone(),
-            programs.clone(),
-            initial_plan,
-            resource_identity,
-            ledgers,
-            pools,
-        )
-    }
-    .map_err(|error| internal(error.to_string()))
 }
 
 /// The sealed load's resources allocated and every allocation after the
@@ -963,15 +3273,23 @@ fn allocate_target_resources(
         .map_err(|error| internal(error.to_string()))
 }
 
-/// Post-import bank sizing, growth claim, and bank open when the target was
-/// imported without its bank (`floor_demand` present). Extracted out of
-/// [`import_target`] to keep both functions below the workspace 64 KiB
-/// `large_stack_frames` stack frame limit.
+/// Post-import Phase B1b drafter reservation, floor bank claim, and bank open
+/// when the target was imported without its bank (`floor_demand` present).
+/// Extracted out of [`import_target`] to keep both functions below the
+/// workspace 64 KiB `large_stack_frames` stack frame limit.
+///
+/// Transient `head_upload_peak_bytes` is NOT held across `claim_bank_growth`:
+/// `assemble_domain` imports the drafter head while the bank is still locked
+/// at `bank.floor()` (`BankPhase::Loading`) and immediately releases the
+/// transient upload window before `seal_load` -> `settle_bank_after_startup`
+/// grows elastic slots past floor.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn open_target_bank_after_import(
     startup: &mut Startup,
     device: &seismic::Device,
+    programs: &AttestedPrograms,
+    manifest: &ExecutionManifest,
     package: &Arc<Package>,
     residency: &mut ResidencyStore,
     weights: &mut Held,
@@ -981,24 +3299,25 @@ fn open_target_bank_after_import(
     floor_demand: ClaimDemand,
     defer_bank_floor: bool,
     head_enabled: bool,
+    primes_drafter: bool,
+    remaining_target_device_weights: u64,
 ) -> Result<(ExecutionPlan, ExecutionPlanDraft, Option<Held>), LoadError> {
-    // Refresh `startup.reading` once after `release_upload()` so both
-    // `head_upload_reserve` and `claim_bank_growth` observe live post-import
-    // device and host headroom. Reserve `head_upload_peak_bytes` (Phase B1b)
-    // on both device and host staging BEFORE sizing elastic bank / host-tier
-    // slots so neither tier can starve `domain.bind_head()`.
+    // Refresh `startup.reading` once after `release_upload()` so
+    // `drafter_reserve` and `claim_bank_growth` observe live post-import
+    // device and host headroom. Reserve only the resident drafter footprint
+    // (`drafter_reserve`) BEFORE opening the bank at floor; transient
+    // `head_upload_peak_bytes` is claimed and immediately released in
+    // `assemble_domain` before elastic bank growth (`settle_bank_after_startup`).
     startup.reading = startup.reader.settled_read(&startup.ledgers);
-    let mut head_upload_reserve = None;
-    if head_enabled {
-        let head_peak = execution_plan.load().head_upload_peak_bytes();
-        if head_peak > 0 {
-            head_upload_reserve = Some(startup.claim_as(
-                "the drafter head upload",
-                CommittedKind::Upload,
-                ClaimDemand { device: head_peak, staged: head_peak, ..ClaimDemand::default() },
-            )?);
-        }
-    }
+    let drafter_reserve = reserve_drafter(
+        startup,
+        execution_plan.load(),
+        programs,
+        manifest,
+        head_enabled,
+        primes_drafter,
+        remaining_target_device_weights,
+    )?;
     let (sized_plan, sized_planned, mut bank_growth) =
         startup.claim_bank_growth(execution_plan, planned, floor_demand, defer_bank_floor)?;
     residency
@@ -1011,7 +3330,7 @@ fn open_target_bank_after_import(
             .map_err(|error| import_refused(&error, device, &startup.ledgers))
     })?;
     startup.recorded.record(bank_growth);
-    Ok((sized_plan, sized_planned, head_upload_reserve))
+    Ok((sized_plan, sized_planned, drafter_reserve))
 }
 
 /// target import claimed, then the target imported at what its claim admits.
@@ -1034,7 +3353,7 @@ fn import_target(
         head_enabled,
         mut phase_started,
     } = *sealed;
-    let plan = execution_plan.resources().clone();
+    let plan = Box::new(execution_plan.resources().clone());
     let target_graphs = programs
         .target_graphs()
         .ok_or_else(|| internal("qualified program set has no target graphs"))?;
@@ -1105,7 +3424,7 @@ fn import_target(
             let demand = ClaimDemand { device: slot, ..ClaimDemand::default() };
             startup.ledgers.claim_request_slot_at(&keeping.claims(), &startup.reading, startup.reader.device(), demand)
         })
-        .map_err(|short| refused("one request's opening", short))?;
+        .map_err(|short| refused("one request's opening", short, &startup.ledgers))?;
     let target_binding_constants = magnitude_executor::device_claim_bytes_for_allocations(
         device.backend(),
         target_graphs.binding_constant_allocations().map_err(internal)?,
@@ -1134,26 +3453,15 @@ fn import_target(
                 ..
             }
         );
-    // Reserve the target-only upload window (head and vision are lazy-loaded
-    // later via `bind_component`) and the drafter's resident weights, binding
-    // constants, and priming boundary BEFORE target import claims weights.
-    let target_upload = execution_plan.load().target_upload_demand().map_err(internal)?;
-    let upload_window = startup.claim_as("target import", CommittedKind::Upload, target_upload)?;
-    let drafter_reserve = reserve_drafter(
-        &mut startup,
-        &plan,
-        &programs,
-        manifest,
-        head_enabled,
-        primes_drafter,
-        planned_target_device_weights,
-    )?;
-    // Reserve the startup recorded-graph memory (CUDA/Vulkan graph pools
-    // instantiated during `ExecutorDomain::new` / warm-up) before sizing the
-    // expert bank so bank growth never consumes VRAM needed for graph binding.
-    let recorded_graphs_demand = plan
-        .recorded_graph_demand(device.graph_cost())
-        .map_err(internal)?;
+    // Reserve only the startup recorded-graph headroom NOT already charged to
+    // the device's retained graph pool during `allocate_target_resources`
+    // (`NativeGraphPool::new` -> `record_decode()` on CUDA), so already-
+    // instantiated graphs are never double-counted while un-instantiated
+    // warm-up / Vulkan graphs stay protected from bank growth.
+    let recorded_graphs_demand = uncharged_recorded_graph_demand(
+        plan.recorded_graph_demand(device.graph_cost()).map_err(internal)?,
+        device.recorded_graph_bytes(),
+    );
     let recorded_graphs_reserve = (recorded_graphs_demand.bytes() > 0)
         .then(|| startup.claim_as("recorded graphs", CommittedKind::Arena, recorded_graphs_demand))
         .transpose()?;
@@ -1163,10 +3471,7 @@ fn import_target(
     // their first slabs (and any first-block rounding in the state pool) so
     // `claim_target_import` sizes the expert bank to what they actually leave.
     let pools = LoadPools::open_at(&device, &startup.ledgers, Some(&startup.reading), &execution_plan)
-        .map_err(|error| match error {
-            OpenPoolError::Short { purpose, short } => refused(&purpose, short),
-            OpenPoolError::Internal(reason) => internal(reason),
-        })?;
+        .map_err(|error| open_pool_error(error, &startup.ledgers))?;
     let target_state = state_tables.allocate(&device, |charges| plan.allocate_target_state(charges, pools.state_pools())).map_err(internal)?;
     let head_state = plan
         .head_state()
@@ -1177,27 +3482,83 @@ fn import_target(
     if let Some(root) = &manifest.kernel_cache {
         adopt_volumes(root, &device, package.target(), execution_plan.load().expert_bank()).map_err(internal)?;
     }
+    // Phase B1a: import any oversized front weights (`ImportPlan::front`, e.g.
+    // `output.weight` / `token_embd.weight`) one-by-one before claiming the
+    // rest of the target weights, dropping each front upload window immediately
+    // after its tensor lands so it never coexists with the full target weight
+    // footprint. Then reserve the tighter tail upload window and claim the
+    // remaining target weights.
+    let initial_plan_for_front = match execution_plan
+        .load()
+        .expert_bank()
+        .filter(|bank| !bank.resident)
+        .map(|bank| bank.floor())
+    {
+        Some(floor) => execution_plan
+            .clone()
+            .with_load_slots(floor, 0)
+            .map_err(|error| internal(error.to_string()))?,
+        None => execution_plan.clone(),
+    };
+    let mut residency = ResidencyStore::for_target_without_bank(
+        device.clone(),
+        programs.clone(),
+        initial_plan_for_front.clone(),
+        resource_identity.clone(),
+        &startup.ledgers,
+        pools.clone(),
+    )
+    .map_err(|error| internal(error.to_string()))?;
+    let mut front_claimed = ClaimDemand::default();
+    let front_weights: Vec<_> = initial_plan_for_front
+        .load()
+        .target_front_weights()
+        .map_err(internal)?
+        .into_iter()
+        .cloned()
+        .collect();
+    if !front_weights.is_empty() {
+        for weight in front_weights {
+            let weight_demand = initial_plan_for_front
+                .load()
+                .weight_storage_demand(&weight)
+                .map_err(internal)?;
+            let mut front_weight = startup.claim("target import", weight_demand)?;
+            let front_upload_demand = ClaimDemand {
+                device: weight.source_bytes,
+                staged: weight.source_bytes,
+                ..ClaimDemand::default()
+            };
+            let front_upload =
+                startup.claim_as("target import", CommittedKind::Upload, front_upload_demand)?;
+            front_weight.allocate(&device, |charges| {
+                residency
+                    .preload_target_weight(charges, front_upload, &manifest.definition, package, &weight)
+                    .map_err(|error| import_refused(&error, &device, &startup.ledgers))
+            })?;
+            startup.recorded.record(front_weight);
+            front_claimed = front_claimed
+                .checked_plus(weight_demand)
+                .ok_or_else(|| internal("front weight claim demand overflows"))?;
+        }
+    }
+    let target_upload = execution_plan.load().target_upload_demand().map_err(internal)?;
+    let upload_window = startup.claim_as("target import", CommittedKind::Upload, target_upload)?;
     // For a streamed expert bank (`!bank.whole()`), claim only the bank's floor
     // beside `upload_window`, import non-banked target weights, release
     // `upload_window`, and THEN size and open the bank's slots past floor so
     // transient `target_upload_peak_bytes` never steals bank slots.
-    let ImportClaim { mut execution_plan, mut planned, initial_plan, floor_demand, defer_bank_floor, mut weights } =
-        startup.claim_import(execution_plan, planned)?;
+    let ImportClaim { mut execution_plan, mut planned, floor_demand, defer_bank_floor, mut weights } =
+        startup.claim_import(execution_plan, planned, front_claimed)?;
     startup.recorded.record(state_tables);
     // A linked host tier backs to its load-time slots from the bank's open
     // (`ExpertBank::back_host`): its claim is split from the target import's
-    // as the store is made, allocated as each slot backs, never before it
-    // exists.
-    let mut residency = open_target_residency(
-        &device,
-        &programs,
-        initial_plan,
-        resource_identity.clone(),
-        &startup.ledgers,
-        &mut weights,
-        pools.clone(),
-        !defer_bank_floor,
-    )?;
+    // before opening the bank.
+    if !defer_bank_floor && initial_plan_for_front.load().expert_bank().is_some() {
+        residency
+            .split_bank_records(&mut weights)
+            .map_err(|error| internal(error.to_string()))?;
+    }
     residency.with_upload(upload_window);
     // The rows steps name of a streamed table are kept beside the kernels,
     // for the next load of the model.
@@ -1228,11 +3589,17 @@ fn import_target(
     if trimmed > 0 {
         tracing::info!("returned {trimmed} freed host bytes after weight import");
     }
-    let mut head_upload_reserve = None;
+    // Phase B1b: `upload_window` (`target_upload_peak_bytes`) is released, so
+    // the drafter's resident weights, binding constants, and priming boundary
+    // never overlap with target import staging.
+    let mut drafter_reserve = None;
     if let Some(floor_demand) = floor_demand {
-        let (sized_plan, sized_planned, reserve) = open_target_bank_after_import(
+        let remaining_target_weights = planned_target_device_weights.saturating_sub(floor_demand.device);
+        let (sized_plan, sized_planned, drafter) = open_target_bank_after_import(
             &mut startup,
             &device,
+            &programs,
+            manifest,
             package,
             &mut residency,
             &mut weights,
@@ -1242,10 +3609,22 @@ fn import_target(
             floor_demand,
             defer_bank_floor,
             head_enabled,
+            primes_drafter,
+            remaining_target_weights,
         )?;
         execution_plan = sized_plan;
         planned = sized_planned;
-        head_upload_reserve = reserve;
+        drafter_reserve = drafter;
+    } else if execution_plan.load().expert_bank().is_some() {
+        drafter_reserve = reserve_drafter(
+            &mut startup,
+            execution_plan.load(),
+            &programs,
+            manifest,
+            head_enabled,
+            primes_drafter,
+            0,
+        )?;
     }
     programs.release_target_imports(
         execution_plan.load(),
@@ -1294,7 +3673,6 @@ fn import_target(
         constants_claim,
         request_slot,
         drafter_reserve,
-        head_upload_reserve,
         recorded_graphs_reserve,
         site_requests,
         head_enabled,
@@ -1329,7 +3707,6 @@ fn assemble_domain(
         constants_claim,
         request_slot,
         drafter_reserve,
-        head_upload_reserve,
         recorded_graphs_reserve,
         site_requests,
         head_enabled,
@@ -1342,20 +3719,26 @@ fn assemble_domain(
         .then(|| ComponentLoader::head(residency, definition.clone(), package.clone()))
         .transpose()
         .map_err(|error| internal(error.to_string()))?;
-    // On whole-resident loads (`target.bank.is_none()`), there is no bank that
-    // could grow into `request_slot`. Pre-import the head weights while
-    // `request_slot` and `drafter_reserve` are temporarily released so the
-    // transient `head_upload_peak_bytes` staging buffer (~472 MB on Qwen3.8+MTP)
-    // never coexists with `request_slot` (~472 MB) on unified Metal `HostRam`,
-    // then immediately re-claim `request_slot` before constructing the domain.
-    let (drafter_reserve, request_slot) = match (execution_plan.load().expert_bank().is_none(), head_loader.as_ref()) {
-        (true, Some(loader)) => {
+    // Phase B1b: before `ExecutorDomain` exists and while any streamed expert
+    // bank is still locked at `bank.floor()` (`BankPhase::Loading`, before
+    // `seal_load` -> `settle_bank_after_startup` / `begin_host_backing`),
+    // pre-import the drafter head while `drafter_reserve` and `request_slot`
+    // are temporarily released. No bank can grow into `request_slot` during
+    // this synchronous startup phase, `head_upload_peak_bytes` is claimed and
+    // immediately released by `loader.import` (`release_upload()`), and
+    // `request_slot` is immediately re-claimed before constructing the domain.
+    let (drafter_reserve, request_slot) = match head_loader.as_ref() {
+        Some(loader) => {
+            startup.reading = startup.reader.settled_read(&startup.ledgers);
             let slot_bytes = request_slot.bytes();
             startup.ledgers.changes().change(|_| {
                 drop(drafter_reserve);
                 drop(request_slot);
             });
-            let head_weights = execution_plan.resources().bytes().head_weights;
+            let head_weight_demand = execution_plan
+                .load()
+                .head_weight_demand()
+                .map_err(internal)?;
             let head_peak = execution_plan.load().head_upload_peak_bytes();
             let import_result = startup.ledgers.changes().change(|keeping| {
                 let claiming = &keeping.claims();
@@ -1366,9 +3749,9 @@ fn assemble_domain(
                         &startup.reading,
                         startup.reader.device(),
                         CommittedKind::Component,
-                        ClaimDemand { device: head_weights, ..ClaimDemand::default() },
+                        head_weight_demand,
                     )
-                    .map_err(|short| refused("the drafter head weights", short))?;
+                    .map_err(|short| refused("the drafter head weights", short, &startup.ledgers))?;
                 let upload = startup
                     .ledgers
                     .claim_at(
@@ -1378,13 +3761,18 @@ fn assemble_domain(
                         CommittedKind::Upload,
                         ClaimDemand { device: head_peak, staged: head_peak, ..ClaimDemand::default() },
                     )
-                    .map_err(|short| refused("the drafter head upload", short))?;
+                    .map_err(|short| refused("the drafter head upload", short, &startup.ledgers))?;
                 loader
                     .import(weights, upload)
                     .map(|_| ())
                     .map_err(|error| import_refused(&error, &device, &startup.ledgers))
             });
             import_result?;
+            device.release_formation_cache();
+            let trimmed = seismic::return_freed_pages();
+            if trimmed > 0 {
+                tracing::info!("returned {trimmed} freed host bytes after head import");
+            }
             let reclaimed_slot = startup
                 .ledgers
                 .changes()
@@ -1397,10 +3785,10 @@ fn assemble_domain(
                         demand,
                     )
                 })
-                .map_err(|short| refused("one request's opening", short))?;
+                .map_err(|short| refused("one request's opening", short, &startup.ledgers))?;
             (None, reclaimed_slot)
         }
-        _ => (drafter_reserve, request_slot),
+        None => (drafter_reserve, request_slot),
     };
     let vision_loader = definition
         .vision
@@ -1411,7 +3799,7 @@ fn assemble_domain(
                 programs.clone(),
                 execution_plan.clone(),
                 resource_identity.clone(),
-                startup.ledgers.changes().clone(),
+                &startup.ledgers,
                 pools.clone(),
             )?;
             ComponentLoader::vision(store, definition.clone(), package.clone())
@@ -1419,9 +3807,106 @@ fn assemble_domain(
         .transpose()
         .map_err(|error| internal(error.to_string()))?;
     // All mandatory startup allocations (weights, KV floor, expert bank,
-    // drafter, vision) are now claimed on `startup.ledgers`; opportunistically
-    // pin a second decode-class graph copy only where remaining room covers it.
-    resources.enable_decode_copies_if_headroom(&device);
+    // drafter) are now claimed on `startup.ledgers`. Opportunistically pin a
+    // second decode-class graph copy ONLY from true surplus beyond the elastic
+    // serving headroom not yet allocated at startup (full-context KV growth,
+    // any 1-place elastic prefill arena beyond the shared startup arena, and
+    // lazy vision serving headroom), because CUDA's graph pool retains
+    // instantiated graph memory monotonically for the worker's lifetime.
+    let reserved_serving_device_bytes = {
+        let res = execution_plan.resources();
+        let bytes = res.bytes();
+        let startup_state = bytes.history.saturating_add(bytes.recurrent_banks);
+        let elastic_kv = res
+            .capacity()
+            .workload_state_bytes
+            .saturating_sub(startup_state);
+        let prefill_floor_elastic = programs
+            .target_graphs()
+            .and_then(|tg| {
+                let covered = tg.covered_workspace_bytes(resources.arena_bytes());
+                tg.group_demand_beyond(1, covered).ok()
+            })
+            .map_or(0, |d| d.device);
+        let vision_headroom = if vision_loader.is_some() {
+            let vision_upload = execution_plan.load().vision_upload_peak_bytes();
+            let vision_consts = programs
+                .vision_graphs()
+                .and_then(|vg| vg.binding_constant_bytes().ok())
+                .unwrap_or(0);
+            let vision_runtime = programs
+                .vision_graphs()
+                .and_then(|vg| vg.max_runtime_slot_demand(&device).ok())
+                .map_or(0, |demand| startup.ledgers.placed(&device, demand).0);
+            let vision_device_weights = execution_plan
+                .load()
+                .vision_weight_demand()
+                .map_or(bytes.vision_weights, |d| startup.ledgers.placed(&device, d).0);
+            let head_device_weights = execution_plan
+                .load()
+                .head_weight_demand()
+                .map_or(bytes.head_weights, |d| startup.ledgers.placed(&device, d).0);
+            let vision_need = vision_device_weights
+                .saturating_add(vision_consts)
+                .saturating_add(vision_upload.max(vision_runtime));
+            let unified = startup.ledgers.host().store() == startup.ledgers.device().store();
+            if !unified && head_enabled {
+                // Discrete GPU: drafter head parks to host RAM during vision encode.
+                vision_need.saturating_sub(head_device_weights)
+            } else {
+                vision_need
+            }
+        } else {
+            0
+        };
+        let head_binding_headroom = if head_enabled {
+            programs
+                .drafter_graphs()
+                .and_then(|dg| dg.binding_constant_bytes().ok())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        if let Some(bank) = execution_plan.load().expert_bank().filter(|b| b.may_hold_homes()) {
+            // An elastic bank whose ceiling holds every expert settles to whole
+            // residency at short contexts and shrinks toward `floor()` only if
+            // KV grows near max-context. Reserve enough room for BOTH:
+            // (a) growing the bank from `bank.slots` to `bank.ceiling` plus the
+            //     whole-bank prefill pass (`whole_pass_cap`) so short-context
+            //     prompts never evict whole residency, AND
+            // (b) full-context `elastic_kv` net of the bank's reclaimable cache
+            //     above `floor()`.
+            let bank_at_start = bank.resident_charge(bank.slots).unwrap_or(0);
+            let bank_at_ceiling = bank.resident_charge(bank.ceiling).unwrap_or(bank_at_start);
+            let bank_at_floor = bank.resident_charge(bank.floor()).unwrap_or(0);
+            let bank_to_ceiling = bank_at_ceiling.saturating_sub(bank_at_start);
+            let bank_reclaimable = bank_at_start.saturating_sub(bank_at_floor);
+            let whole_places = bank.whole_pass_cap(execution_plan.policy().limits().max_launch_rows as u64);
+            let prefill_whole_elastic = programs
+                .target_graphs()
+                .and_then(|tg| {
+                    let covered = tg.covered_workspace_bytes(resources.arena_bytes());
+                    tg.group_demand_beyond(whole_places, covered).ok()
+                })
+                .map_or(prefill_floor_elastic, |d| d.device.max(prefill_floor_elastic));
+            let short_context_reserve = bank_to_ceiling
+                .saturating_add(prefill_whole_elastic)
+                .saturating_add(vision_headroom)
+                .saturating_add(head_binding_headroom);
+            let full_context_reserve = elastic_kv
+                .saturating_sub(bank_reclaimable)
+                .saturating_add(prefill_floor_elastic)
+                .saturating_add(vision_headroom)
+                .saturating_add(head_binding_headroom);
+            short_context_reserve.max(full_context_reserve)
+        } else {
+            elastic_kv
+                .saturating_add(prefill_floor_elastic)
+                .saturating_add(vision_headroom)
+                .saturating_add(head_binding_headroom)
+        }
+    };
+    resources.enable_decode_copies_if_headroom(&device, reserved_serving_device_bytes);
     let (mut domain, mut bindings) = ExecutorDomain::new(
         Rc::new(execution_plan),
         definition,
@@ -1440,24 +3925,17 @@ fn assemble_domain(
     .map_err(|error| domain_refused(error, &startup.ledgers))?;
     report_load_phase("state and domain allocation", &mut phase_started);
     report_load_memory("domain allocated", &device);
-    // Release the pre-claimed drafter and head-upload reserves into the ledger
-    // right before binding the head. Keep `recorded_graphs_reserve` held until
-    // after `settle_bank_after_startup` so post-startup bank growth reclaims
-    // transient import/upload headroom without cannibalizing the VRAM budget
-    // reserved for recorded device graphs. Binding the head here (Phase B1b,
-    // after `release_upload()` and before host-tier backing or serving KV
-    // growth) guarantees `head_upload_peak_bytes` never coexists with
-    // `target_upload_peak_bytes`, background host-tier backing, or serving
-    // `state_slab_bytes`.
+    // Release any remaining pre-claimed drafter reserve into the ledger.
+    // Head weights were already pre-imported (and `head_upload_peak_bytes`
+    // released) while the bank was locked at `bank.floor()` above, so
+    // `domain.bind_head()` only binds the head graphs and constants before
+    // `seal_load` -> `settle_bank_after_startup` grows elastic bank slots.
     if let Some(reserve) = drafter_reserve {
-        startup.ledgers.changes().change(|_| drop(reserve));
-    }
-    if let Some(reserve) = head_upload_reserve {
         startup.ledgers.changes().change(|_| drop(reserve));
     }
     if head_enabled {
         // Absorb one-time `open_target_bank` / driver / graph host RSS into
-        // `others` before `bind_head()` claims `head_upload_peak_bytes`.
+        // `others` before `bind_head()` claims head binding constants.
         domain.settle_startup_memory();
         retry_on_startup_capacity(
             &mut domain,
@@ -1465,21 +3943,10 @@ fn assemble_domain(
             |domain, cap| relieve_startup_capacity(domain, cap),
         )
         .map_err(|error| domain_refused(error, &startup.ledgers))?;
-        device.release_formation_cache();
-        let trimmed = seismic::return_freed_pages();
-        if trimmed > 0 {
-            tracing::info!("returned {trimmed} freed host bytes after head import");
-        }
     }
-    domain
-        .settle_bank_after_startup()
-        .map_err(|error| domain_refused(error, &startup.ledgers))?;
     if let Some(reserve) = recorded_graphs_reserve {
         startup.ledgers.changes().change(|_| drop(reserve));
     }
-    domain
-        .begin_host_backing()
-        .map_err(|error| domain_refused(error, &startup.ledgers))?;
     // What the load is doing from its pricing and warm-up until it serves, in
     // the process's report on demand (`magnitude_executor::diagnostics`).
     // Price the load BEFORE `warm_up` so a tiered bank's `TierCopyCosts`
@@ -1497,20 +3964,33 @@ fn assemble_domain(
             BankPricing::new(manifest, bank, lines, site_requests)
         })
         .transpose()?;
-    let pricing = LoadPricing::new(manifest, resident, planned, (*device).clone(), bank)?;
+    let pricing = LoadPricing::new(manifest, *resident, planned, (*device).clone(), bank)?;
     domain
         .measure_load(load_measures(&pricing).map_err(internal)?, &mut bindings)
-        .map_err(|error| internal(error.to_string()))?;
+        .map_err(|error| domain_refused(error, &startup.ledgers))?;
     phase.enter("warm-up forward");
     let bindings = warm_up(&mut domain, bindings, primes_drafter)?;
+    // Hard load-phase barrier (Pillar 3): seal `BankPhase::Loading` ->
+    // `BankPhase::Serving` only after ALL committed load allocations,
+    // `bind_head()`, `measure_load()`, and `warm_up()` graph recording have
+    // completed, then grow the elastic device bank and start background
+    // host-tier backing against settled post-warmup headroom.
+    domain.seal_load(magnitude_executor::LoadComplete::sealed());
+    domain
+        .settle_bank_after_startup()
+        .map_err(|error| domain_refused(error, &startup.ledgers))?;
+    domain
+        .begin_host_backing()
+        .map_err(|error| domain_refused(error, &startup.ledgers))?;
     phase.enter("loaded memory report");
     report_loaded_memory(&domain, &device).map_err(internal)?;
     phase.enter("serving");
     Ok(Box::new(NativeDomain {
         domain,
         bindings,
-        plan,
+        plan: *plan,
         device: device_selector,
+        opened_device: (*device).clone(),
         pricing,
     }))
 }
@@ -1634,23 +4114,28 @@ fn measure_tier_copy(
     device: &seismic::Device,
     ledgers: &DeviceLedgers,
 ) -> Result<(), LoadError> {
-    use magnitude_executor::assessment::{PointRequest, TierCopyCosts, TierCopyError};
+    use magnitude_executor::assessment::PointRequest;
     let Some(root) = kernel_cache else {
         return Ok(());
     };
     let store = KernelCache::measurement_records(root);
     let (topology, info) = (device.topology(), device.info());
-    if !matches!(TierCopyCosts::stored(topology, info, &store), Err(TierCopyError::Unrecorded { .. })) {
+    let requests = [PointRequest::TierCopy];
+    if !requests[0].outstanding(topology, info, &store, None) {
         return Ok(());
     }
-    let requests = [PointRequest::TierCopy];
     let demand = PointRequest::measure_demand(device, &requests)
         .map_err(|error| internal(format!("the transfer queue's line: {error}")))?;
-    let measurement = ledgers
-        .claim_measurement(device, demand)
-        .map_err(|short| refused("the transfer queue's line", short))?;
-    crate::worker::measure::measure_in_process(measurement.charges(), &store, &requests)
-        .map_err(|error| internal(format!("the transfer queue's line: {error}")))
+    // Run `claim_measurement`, `measure_in_process`, and the measurement
+    // claim's drop inside one ledger change so every temporary probe tensor
+    // allocation/release is journaled (`Changes::back` is re-entrant).
+    ledgers.changes().back(|_| {
+        let measurement = ledgers
+            .claim_measurement(device, demand)
+            .map_err(|short| refused("the transfer queue's line", short, ledgers))?;
+        crate::worker::measure::measure_in_process(measurement.charges(), &store, &requests)
+            .map_err(|error| internal(format!("the transfer queue's line: {error}")))
+    })
 }
 
 /// What a load unpriced without a kernel cache lacks: where the executor's
@@ -1811,6 +4296,16 @@ impl LoadPricing {
 /// (queued) past its device time.
 #[cfg(test)]
 pub(crate) fn store_fixed_costs(topology: &seismic::DeviceTopology, executor: &seismic::Executor, cache: &std::path::Path) {
+    store_fixed_costs_scaled(topology, executor, cache, 1.0);
+}
+
+#[cfg(test)]
+fn store_fixed_costs_scaled(
+    topology: &seismic::DeviceTopology,
+    executor: &seismic::Executor,
+    cache: &std::path::Path,
+    scale: f64,
+) {
     use magnitude_executor::assessment::{ExecutorCosts, StoredCosts};
     use seismic::measure::{Record, RecordStore, Timing};
     let records = KernelCache::measurement_records(cache);
@@ -1819,11 +4314,12 @@ pub(crate) fn store_fixed_costs(topology: &seismic::DeviceTopology, executor: &s
             StoredCosts::Missing(key) => key,
             StoredCosts::Complete { .. } => return,
         };
-        let median = match key.point.get("timing") {
-            Some(&1) => 1.15e-3,
-            Some(&2) => 1.05e-3,
-            _ => 1e-3,
-        };
+        let median = scale
+            * match key.point.get("timing") {
+                Some(&1) => 1.15e-3,
+                Some(&2) => 1.05e-3,
+                _ => 1e-3,
+            };
         RecordStore::store(&records, &key, &Record::Measured(Timing { median, interval: None, samples: 1 })).unwrap();
     }
 }
@@ -1885,9 +4381,14 @@ pub(crate) fn load_measures(pricing: &LoadPricing) -> Result<magnitude_executor:
         });
     };
     let records = KernelCache::measurement_records(root);
-    // The executor's costs walked once: what the load prices on, and the
-    // part of them the job has points of left, which its requests ask.
-    let walked = magnitude_executor::assessment::ExecutorCosts::stored(pricing.device.topology(), pricing.device.info(), &records);
+    // The executor's costs walked once through the single-owner peer-sharing
+    // lookup (so homogeneous non-primary GPUs reuse their measured peer's
+    // standing costs, matching `planning::plan_banked` and `assessment`).
+    let (_source_info, walked) = crate::assessment::stored_executor_costs_or_peer(
+        pricing.device.topology(),
+        pricing.device.info(),
+        &records,
+    );
     let costs_outstanding = magnitude_executor::assessment::StoredCosts::outstanding_of(&walked);
     let costs = crate::assessment::priced_costs(walked);
     if let Priced::Pending(reason) = &costs {
@@ -2261,13 +4762,35 @@ impl ExecutionManifest {
             .kernel_cache
             .as_deref()
             .ok_or("the load keeps no kernel cache, which holds the machine's figures")?;
-        let selected = crate::planning::select_load_device(catalog, self).map_err(|error| error.to_string())?;
-        let requests = magnitude_executor::assessment::requests::standing(
-            &selected.reading.topology,
-            &selected.info,
-            self.store(),
-        )?;
-        request(root, &selected.identity, &requests)
+        let candidates = if self.device_selection.is_single() {
+            vec![crate::planning::select_load_device(catalog, self).map_err(|error| error.to_string())?]
+        } else {
+            crate::planning::select_mesh_devices(catalog, self).map_err(|error| error.to_string())?
+        };
+        // Request standing figures once per distinct hardware model & memory tier:
+        // identical peers share standing measurements via `same_device_model`,
+        // while heterogeneous secondary GPUs each receive their own standing requests.
+        let mut distinct: Vec<&platform::SelectedDevice> = Vec::with_capacity(candidates.len());
+        for dev in &candidates {
+            let unified = dev.reading.topology.shared_ranges_lie_in_device_memory(&dev.info);
+            let duplicate = distinct.iter().any(|prev| {
+                crate::planning::same_device_model(&prev.info, &dev.info)
+                    && prev.reading.topology.shared_ranges_lie_in_device_memory(&prev.info)
+                        == unified
+            });
+            if !duplicate {
+                distinct.push(dev);
+            }
+        }
+        for selected in distinct {
+            let requests = magnitude_executor::assessment::requests::standing(
+                &selected.reading.topology,
+                &selected.info,
+                self.store(),
+            )?;
+            request(root, &selected.identity, &requests)?;
+        }
+        Ok(())
     }
 }
 
@@ -2291,13 +4814,27 @@ fn report_load_memory(moment: &str, device: &seismic::Device) {
 }
 
 /// The load's end (`loaded`): its memory record with what the ledgers hold
-/// allocated beside the plan's terms that charge it (`LoadCharge`), so the
-/// plan's terms read beside what the load holds of each.
+/// allocated beside the plan's terms that charge it (`LoadCharge`), and the
+/// device ledger's unallocated room (`device_free_bytes`) split from its
+/// evictable cache (`device_evictable_bytes`, e.g. elastic expert bank slots
+/// above floor, idle graph slots, and retained prefixes) so `device_room_bytes`
+/// is unambiguous at load end.
 fn report_loaded_memory(
     domain: &ExecutorDomain,
     device: &seismic::Device,
 ) -> Result<(), String> {
     let charge = domain.load_charge()?;
+    let estimate = domain.device_estimate();
+    let record = loaded_memory_record(device, &charge, &estimate)?;
+    tracing::info!(%record, "load memory");
+    Ok(())
+}
+
+fn loaded_memory_record(
+    device: &seismic::Device,
+    charge: &magnitude_executor::LoadCharge,
+    estimate: &magnitude_executor::memory::ledger::Estimate,
+) -> Result<serde_json::Value, String> {
     let sum = |terms: &[u64]| {
         terms
             .iter()
@@ -2305,6 +4842,8 @@ fn report_loaded_memory(
             .ok_or_else(|| format!("the load's charge terms {terms:?} overflow"))
     };
     let mut record = load_memory_record("loaded", device);
+    record["device_free_bytes"] = serde_json::json!(estimate.free());
+    record["device_evictable_bytes"] = serde_json::json!(estimate.cache());
     record["charge"] = serde_json::json!({
         "allocated": charge.allocated,
         "weights": sum(&[charge.target_weights, charge.optional_weights])?,
@@ -2313,8 +4852,7 @@ fn report_loaded_memory(
         "programs": charge.prepared_programs,
         "owned_features": charge.owned_features,
     });
-    tracing::info!(%record, "load memory");
-    Ok(())
+    Ok(record)
 }
 
 fn load_memory_record(moment: &str, device: &seismic::Device) -> serde_json::Value {
@@ -2323,7 +4861,7 @@ fn load_memory_record(moment: &str, device: &seismic::Device) -> serde_json::Val
     let large = seismic::large_page_backing();
     // The host the load runs beside: its binding scope, and what the OS
     // can give a taker of it (`seismic::Supply`).
-    let host = seismic::host_sample();
+    let host = device.host_sample();
     let host = serde_json::json!({
         "total_bytes": host.total,
         "supply_bytes": host.supply.total(),
@@ -2371,7 +4909,6 @@ enum Imported {
 struct ImportClaim {
     execution_plan: ExecutionPlan,
     planned: ExecutionPlanDraft,
-    initial_plan: ExecutionPlan,
     floor_demand: Option<ClaimDemand>,
     defer_bank_floor: bool,
     weights: Held,
@@ -2435,7 +4972,7 @@ impl Startup {
         self.ledgers
             .changes()
             .change(|keeping| self.ledgers.claim_at(&keeping.claims(), &self.reading, device, kind, demand))
-            .map_err(|short| refused(purpose, short))
+            .map_err(|short| refused(purpose, short, &self.ledgers))
     }
 
     /// [`Self::claim`] of `bytes` of device storage.
@@ -2450,7 +4987,12 @@ impl Startup {
     /// import, fitted to what the device admits. Its own frame, beside the
     /// load's.
     #[inline(never)]
-    fn claim_import(&mut self, execution_plan: ExecutionPlan, planned: ExecutionPlanDraft) -> Result<ImportClaim, LoadError> {
+    fn claim_import(
+        &mut self,
+        execution_plan: ExecutionPlan,
+        planned: ExecutionPlanDraft,
+        already_claimed: ClaimDemand,
+    ) -> Result<ImportClaim, LoadError> {
         let streamed_bank_floor = execution_plan
             .load()
             .expert_bank()
@@ -2470,23 +5012,23 @@ impl Startup {
             } else {
                 initial_plan.load().target_weight_demand().map_err(internal)?
             };
-            let weights = self.claim("target import", floor_demand)?;
+            let remaining = floor_demand
+                .checked_minus(already_claimed)
+                .ok_or_else(|| internal("front weight claim exceeds target floor demand"))?;
+            let weights = self.claim("target import", remaining)?;
             Ok(ImportClaim {
                 execution_plan,
                 planned,
-                initial_plan,
                 floor_demand: Some(floor_demand),
                 defer_bank_floor: tiered,
                 weights,
             })
         } else {
-            let imported = self.claim_target_import(execution_plan.load())?;
+            let imported = self.claim_target_import(execution_plan.load(), already_claimed)?;
             let (execution_plan, planned, weights) = imported.fit(execution_plan, planned)?;
-            let initial_plan = execution_plan.clone();
             Ok(ImportClaim {
                 execution_plan,
                 planned,
-                initial_plan,
                 floor_demand: None,
                 defer_bank_floor: false,
                 weights,
@@ -2511,11 +5053,15 @@ impl Startup {
     /// claims before the import were priced at that first reading; the
     /// import's slots and its claim both read the new one, so what it
     /// prices is what it claims.
-    fn claim_target_import(&mut self, load: &ModelLoadPlan) -> Result<Imported, LoadError> {
+    fn claim_target_import(
+        &mut self,
+        load: &ModelLoadPlan,
+        already_claimed: ClaimDemand,
+    ) -> Result<Imported, LoadError> {
         const PURPOSE: &str = "target import";
         let bank = load.expert_bank();
         let demand = |slots: u64, host_slots: u64| -> Result<ClaimDemand, LoadError> {
-            match bank {
+            let full = match bank {
                 Some(_) => load
                     .clone()
                     .with_load_slots(slots, host_slots)
@@ -2523,7 +5069,9 @@ impl Startup {
                     .target_weight_demand(),
                 None => load.target_weight_demand(),
             }
-            .map_err(internal)
+            .map_err(internal)?;
+            full.checked_minus(already_claimed)
+                .ok_or_else(|| internal("front weight claim exceeds target weight demand"))
         };
         let (floor, planned, most, planned_host, most_host) = match bank {
             None => (0, 0, 0, 0, 0),
@@ -2552,7 +5100,7 @@ impl Startup {
                 );
                 Ok(Imported::Fitted(slots, host_slots, held))
             }
-            Err(short) => Err(refused(PURPOSE, short)),
+            Err(short) => Err(refused(PURPOSE, short, &self.ledgers)),
         }
     }
 
@@ -2605,31 +5153,33 @@ impl Startup {
             Ok(growth)
         };
         let device = self.reader.device();
-        let at_load = self.reading.room_after(&self.ledgers);
-        // Non-bank weights (and `drafter_reserve`, `head_upload_reserve`,
-        // `recorded_graphs_reserve`, plus the bank floor when `!defer_bank_floor`)
-        // are already claimed on `self.ledgers`; pass any remaining unclaimed
-        // `vision_weights` alongside `delta(slots, 0)`. Elastic host-tier slots
-        // are NOT pre-committed here: physical host backing starts only in
-        // `ExecutorDomain::begin_host_backing()` AFTER `bind_head()` releases
-        // `head_upload_peak_bytes`, so unbacked host slots cannot starve startup
-        // head binding on `HostRam`.
-        let most = magnitude_executor::import_slots_with_demand(
-            &at_load,
-            &self.ledgers,
-            device,
-            bank,
-            vision_weights,
-            &|slots| delta(slots, 0),
-        )?;
+        // Hard load-phase barrier (Pillar 3): during `BankPhase::Loading`, a
+        // streamed expert bank (`!bank.whole()`) admits strictly `bank.floor()`
+        // device slots and 0 elastic host-tier slots. Elastic device bank
+        // growth (`settle_bank_after_startup`) and host-tier backing
+        // (`begin_host_backing`) run only after `seal_load(LoadComplete)`
+        // following `bind_head`, `measure_load`, and `warm_up`.
         let (floor, planned_slots, planned_host) = (bank.floor(), bank.slots, bank.host_slots);
+        let device_ceiling = if bank.whole() {
+            let at_load = self.reading.room_after(&self.ledgers);
+            magnitude_executor::import_slots_with_demand(
+                &at_load,
+                &self.ledgers,
+                device,
+                bank,
+                vision_weights,
+                &|slots| delta(slots, 0),
+            )?
+        } else {
+            floor
+        };
         let admitted = self.ledgers.changes().change(|keeping| {
             self.ledgers.admit_most_pair(
                 &keeping.claims(),
                 &self.reading,
                 device,
                 CommittedKind::Load,
-                (floor, most),
+                (floor, device_ceiling),
                 (0, 0),
                 delta,
             )
@@ -2638,9 +5188,8 @@ impl Startup {
             Ok((slots, _, held)) if slots == planned_slots => Ok(Imported::Planned(held)),
             Ok((slots, _, held)) => {
                 tracing::info!(
-                    "the target import holds {slots} of the expert bank's {planned_slots} planned slots \
-                     (deferring up to {planned_host} planned host slots to post-bind backing): \
-                     its derived target now, beside the allocations claimed before it and the speed guarantee",
+                    "the target import opens at {slots} of the expert bank's {planned_slots} planned slots \
+                     (deferring elastic VRAM growth and up to {planned_host} planned host slots until post-warmup seal_load)",
                 );
                 Ok(Imported::Fitted(slots, planned_host, held))
             }
@@ -2704,7 +5253,7 @@ impl Startup {
                 }
                 match fitted {
                     Some(imported) => imported,
-                    None => return Err(refused(PURPOSE, last_short)),
+                    None => return Err(refused(PURPOSE, last_short, &self.ledgers)),
                 }
             }
         };
@@ -2719,27 +5268,55 @@ impl Startup {
 fn domain_refused(error: magnitude_executor::DomainError, ledgers: &DeviceLedgers) -> LoadError {
     use magnitude_executor::{DomainError, ResourceKind};
     let store = |resource| match resource {
-        ResourceKind::DeviceMemory => Some(ledgers.device().store()),
+        ResourceKind::DeviceMemory | ResourceKind::RequestState => Some(ledgers.device().store()),
         ResourceKind::HostStaging => Some(ledgers.host().store()),
-        _ => None,
+        ResourceKind::StateRows
+        | ResourceKind::RecurrentBanks
+        | ResourceKind::Workspace
+        | ResourceKind::Output
+        | ResourceKind::Feature => None,
     };
     match error {
         DomainError::Capacity(error) => match store(error.resource) {
-            Some(store) => refused("the executor domain", Short { store, required: error.required, over: error.lacks() }),
-            None => internal(format!("the executor domain: {:?} requires {} units; {} available", error.resource, error.required, error.available)),
+            Some(store) => refused(
+                "the executor domain",
+                Short::new(store, error.required, error.lacks()),
+                ledgers,
+            ),
+            None => internal(format!("the executor domain: {error}")),
         },
         error => internal(error.to_string()),
     }
 }
 
 /// The target import's failure: an allocation its store had no room for
-/// is that store's [`Short`], refused as a startup allocation is
-/// ([`refused`]); anything else is internal.
+/// is that store's [`Short`], reported as cumulative load demand against
+/// the store's physically available memory; anything else is internal.
 fn import_refused(error: &magnitude_executor::ResidencyError, device: &seismic::Device, ledgers: &DeviceLedgers) -> LoadError {
-    use magnitude_executor::{ResidencyError, WeightImportError};
-    match error {
+    use magnitude_executor::{AllocationError, ResidencyError, ResourceKind, SubmitError, WeightImportError};
+    let refused = match error {
         ResidencyError::Import(WeightImportError::Refused { contract, required, available, reason }) => {
-            let (contract, required, available) = (*contract, *required, *available);
+            Some((*contract, *required, *available, reason.as_str()))
+        }
+        ResidencyError::Import(WeightImportError::Allocation(
+            AllocationError::Tensor(seismic::TensorError::Execution(execution))
+            | AllocationError::Workflow(seismic::WorkflowError::TensorView(
+                seismic::TensorError::Execution(execution),
+            )),
+        )) => execution
+            .capacity_refusal()
+            .map(|(required, available)| (seismic::Contract::DeviceOnly, required, available, "")),
+        ResidencyError::Import(WeightImportError::Submit(SubmitError::Capacity(capacity))) => {
+            let contract = match capacity.resource {
+                ResourceKind::HostStaging => seismic::Contract::Upload,
+                _ => seismic::Contract::DeviceOnly,
+            };
+            Some((contract, capacity.required, capacity.available, ""))
+        }
+        _ => None,
+    };
+    match refused {
+        Some((contract, required, available, reason)) => {
             // The ledger's own figures at the refusal: what Seismic's bound
             // lacked of the allocation, against what the ledger holds.
             let ledger = ledgers.of_contract(device, contract);
@@ -2758,19 +5335,84 @@ fn import_refused(error: &magnitude_executor::ResidencyError, device: &seismic::
                 allocatable = estimate.allocatable(),
                 "the target import was refused: the ledger's figures at the refusal",
             );
-            refused(
-                "target import",
-                Short { store: ledger.store(), required, over: required.saturating_sub(available) },
-            )
+            // Physical allocations during target import run inside an already-
+            // committed `Held` claim: report the model's total committed/needed
+            // bytes in this store against what this store actually provided
+            // (already allocated + remaining driver room), never just one
+            // incremental block with `0` available.
+            let allocated = estimate.allocated();
+            let total_required = estimate.committed().max(allocated.saturating_add(required));
+            let total_available = allocated
+                .saturating_add(available)
+                .min(total_required.saturating_sub(required.saturating_sub(available)));
+            LoadError::InsufficientMemory {
+                purpose: "target import".to_owned(),
+                store: shortage_store(ledger.store(), ledgers),
+                memory: InsufficientMemory {
+                    required: total_required,
+                    available: total_available,
+                },
+            }
         }
-        error => internal(error.to_string()),
+        None => internal(error.to_string()),
+    }
+}
+
+fn ledger_for<'a>(
+    ledgers: &'a DeviceLedgers,
+    store: &seismic::StoreIdentity,
+) -> Option<&'a magnitude_executor::memory::ledger::Ledger> {
+    if ledgers.device().store() == *store {
+        Some(ledgers.device())
+    } else if ledgers.host().store() == *store {
+        Some(ledgers.host())
+    } else {
+        None
+    }
+}
+
+/// Normalize a ledger's store identity for user-facing `InsufficientMemory`
+/// reporting: unified-host ledgers (including Windows iGPUs whose `DeviceOnly`
+/// Path 0 is a DXGI compatibility `DeviceMemory` carve-out) share host RAM and
+/// report `StoreIdentity::HostRam`, while discrete GPUs preserve their
+/// `StoreIdentity::DeviceMemory` (#904).
+fn shortage_store(store: seismic::StoreIdentity, ledgers: &DeviceLedgers) -> seismic::StoreIdentity {
+    normalize_shortage_store(store, !ledgers.has_separate_host(), &ledgers.device().store())
+}
+
+fn normalize_shortage_store(
+    store: seismic::StoreIdentity,
+    unified_host: bool,
+    device_store: &seismic::StoreIdentity,
+) -> seismic::StoreIdentity {
+    if unified_host && &store == device_store {
+        seismic::StoreIdentity::HostRam
+    } else {
+        store
     }
 }
 
 /// A startup allocation `short` refused, for `purpose`.
-fn refused(purpose: &str, short: Short) -> LoadError {
-    let available = short.available();
-    LoadError::InsufficientMemory { purpose: purpose.to_owned(), store: short.store, memory: InsufficientMemory { required: short.required, available } }
+///
+/// Reports the load's cumulative demand in `short.store` (already-held bytes
+/// plus the refused incremental claim) against the store's effective available
+/// memory for the load, preserving the exact shortfall `short.over`.
+fn refused(purpose: &str, short: Short, ledgers: &DeviceLedgers) -> LoadError {
+    let held = ledger_for(ledgers, &short.store).map_or(0, |ledger| {
+        let estimate = ledger.estimate();
+        estimate
+            .committed()
+            .saturating_add(estimate.cache())
+            .saturating_add(estimate.shed())
+            .max(estimate.allocated())
+    });
+    let required = held.saturating_add(short.required).max(short.over);
+    let available = required.saturating_sub(short.over);
+    LoadError::InsufficientMemory {
+        purpose: purpose.to_owned(),
+        store: shortage_store(short.store, ledgers),
+        memory: InsufficientMemory { required, available },
+    }
 }
 
 /// Run one throwaway single-row forward before readiness, so a broken device
@@ -3228,7 +5870,11 @@ mod tests {
         elsewhere.package.identity.target = identity;
         elsewhere.package.target.identity = identity;
         elsewhere.definition.artifact_identity.target = identity;
-        elsewhere.device = "metal:000000010000050f".parse().unwrap();
+        elsewhere = elsewhere.with_device_selection(
+            crate::options::DeviceSelection::Single(
+                "metal:000000010000050f".parse().unwrap(),
+            ),
+        );
         assert_eq!(
             prepared_key(&prepared).unwrap(),
             prepared_key(&elsewhere).unwrap()
@@ -3307,7 +5953,9 @@ mod tests {
         assert!(backends.contains(&BackendName::Cpu), "every host opens its CPU");
         let mut manifest = crate::options::tests::manifest_with_kernel_cache(None);
         for backend in backends {
-            manifest.device = platform::DeviceRequest::Backend(backend);
+            manifest = manifest.with_device_selection(crate::options::DeviceSelection::Single(
+                platform::DeviceRequest::Backend(backend),
+            ));
             let selected = crate::planning::select_load_device(&catalog, &manifest).unwrap();
             let read = read_device(catalog.clone(), &manifest, &selected).unwrap_or_else(|error| panic!("{backend:?} opens and is read: {error:?}"));
             let demand = ClaimDemand { device: 1 << 20, ..ClaimDemand::default() };
@@ -3320,14 +5968,12 @@ mod tests {
     /// surveys) opens a change on the process ledgers and runs
     /// `AttestedPrograms::search_draft` inside `programs_claim.allocate(...)`
     /// without panicking outside a charging scope or deadlocking `startup.room()`.
-    #[test]
-    fn search_charges_program_preparation_and_marks_cache_prepared() {
+    fn tiny_search_fixture(cache: &std::path::Path, file_name: &str) -> (Package, ExecutionManifest) {
         use magnitude_executor::{ExecutionPath, fixtures, platform};
 
-        let cache = tempfile::tempdir().unwrap();
         let mut definition = fixtures::tiny_definition();
         let template = fixtures::tiny_manifest(&definition);
-        let gguf_path = cache.path().join("tiny-search-fixture.gguf");
+        let gguf_path = cache.join(file_name);
         {
             let mut header = Vec::new();
             header.extend_from_slice(b"GGUF");
@@ -3343,7 +5989,7 @@ mod tests {
                 for extent in tensor.shape.iter().rev() {
                     header.extend_from_slice(&extent.to_le_bytes());
                 }
-                header.extend_from_slice(&(tensor.encoding as u32).to_le_bytes());
+                header.extend_from_slice(&tensor.encoding.ggml_id().to_le_bytes());
                 header.extend_from_slice(&(payload_len as u64).to_le_bytes());
                 payload_len += usize::try_from(tensor.nbytes).unwrap();
             }
@@ -3360,17 +6006,121 @@ mod tests {
             crate::options::standard_service_limits(),
             ExecutionPath::Native,
             platform::DeviceRequest::Backend(BackendName::Cpu),
-            Some(cache.path().to_owned()),
-            Some(cache.path().to_owned()),
+            Some(cache.to_owned()),
+            Some(cache.to_owned()),
             platform::ReleaseRate::of_machine(None),
         )
         .unwrap();
+        (package, manifest)
+    }
+
+    #[test]
+    fn search_charges_program_preparation_and_marks_cache_prepared() {
+        let cache = tempfile::tempdir().unwrap();
+        let (package, manifest) = tiny_search_fixture(cache.path(), "tiny-search-fixture.gguf");
         let catalog = Rc::new(Devices::discover(&[]).unwrap());
         let selected = crate::planning::select_load_device(&catalog, &manifest).unwrap();
         store_fixed_costs(&catalog.topology(), &selected.info, cache.path());
         search(catalog, &manifest, &package, Rc::new(|_| ())).unwrap();
         let kernel_cache = KernelCache::open(cache.path().to_owned(), DEFAULT_KERNEL_CACHE_BYTES).unwrap();
         assert!(kernel_cache.prepared(&prepared_key(&manifest).unwrap()).unwrap());
+    }
+
+    /// A prepared marker recorded by a pre-multi-device `P = 1` build (hashed
+    /// without `device_selection`) matches `prepared_key(&manifest)` for
+    /// `DeviceSelection::Single(_)` and passes the `UnpreparedUnits::Report`
+    /// check/load path with zero cache invalidation.
+    #[test]
+    fn legacy_p1_prepared_marker_matches_and_loads_as_prepared() {
+        let cache = tempfile::tempdir().unwrap();
+        let (package, manifest) =
+            tiny_search_fixture(cache.path(), "tiny-legacy-p1-fixture.gguf");
+        let package = Arc::new(package);
+        let catalog = Rc::new(Devices::discover(&[]).unwrap());
+        let selected = crate::planning::select_load_device(&catalog, &manifest).unwrap();
+        store_fixed_costs(&catalog.topology(), &selected.info, cache.path());
+        search(Rc::clone(&catalog), &manifest, &package, Rc::new(|_| ())).unwrap();
+
+        // Remove the marker written by `search()` so the load/check path starts
+        // with no prepared marker on disk.
+        let prepared_dir = cache.path().join("prepared");
+        for entry in std::fs::read_dir(&prepared_dir).unwrap() {
+            std::fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        assert!(matches!(
+            build(
+                Rc::clone(&catalog),
+                &manifest,
+                Arc::clone(&package),
+                UnpreparedUnits::Report,
+                Rc::new(|_| ()),
+            )
+            .unwrap(),
+            LoadAttempt::Unprepared { planned_prefill_rows: None }
+        ));
+
+        // Independently construct the exact pre-multi-device P = 1 prepared key
+        // (JSON with `device_selection` omitted, exact P = 1 field order, and
+        // unnamed artifact identities).
+        let unnamed = ArtifactIdentity([0; 32]);
+        let mut legacy_package = manifest.package.clone();
+        legacy_package.identity = PackageIdentity {
+            target: unnamed,
+            projector: legacy_package.identity.projector.map(|_| unnamed),
+        };
+        legacy_package.target.identity = unnamed;
+        let mut legacy_definition = manifest.definition.clone();
+        legacy_definition.artifact_identity = legacy_package.identity;
+        let legacy_json_str = format!(
+            r#"{{"package":{},"definition":{},"model":{},"service":{},"path":{},"device":{},"kernel_cache":null,"model_store":null,"release":{},"tuning":{},"tuning_trace":null,"plan_form":{}}}"#,
+            serde_json::to_string(&legacy_package).unwrap(),
+            serde_json::to_string(&legacy_definition).unwrap(),
+            serde_json::to_string(&manifest.model).unwrap(),
+            serde_json::to_string(&manifest.service).unwrap(),
+            serde_json::to_string(&manifest.path).unwrap(),
+            serde_json::to_string(&DeviceRequest::Automatic).unwrap(),
+            serde_json::to_string(&manifest.release).unwrap(),
+            serde_json::to_string(&TuningSettings {
+                fresh: false,
+                ..manifest.tuning
+            })
+            .unwrap(),
+            serde_json::to_string(&manifest.plan_form).unwrap(),
+        );
+        assert!(!legacy_json_str.contains("device_selection"));
+        let legacy_key =
+            TuningCacheKey::of(&format!("prepared {SEARCH_VERSION}\n{legacy_json_str}"));
+
+        // `prepared_key` on any `DeviceSelection::Single(_)` matches `legacy_key`,
+        // while `Mesh`/`AutoMesh` (`P >= 2`) keep `device_selection` in the hash.
+        assert_eq!(prepared_key(&manifest).unwrap(), legacy_key);
+        let mut mutated = manifest.clone();
+        mutated.device = DeviceRequest::Selector(seismic::ExecutorSelector::HostCpu);
+        assert_eq!(prepared_key(&mutated).unwrap(), legacy_key);
+        let mesh_manifest = manifest.clone().with_device_selection(
+            crate::options::DeviceSelection::AutoMesh {
+                backend: Some(BackendName::Cpu),
+            },
+        );
+        assert_ne!(prepared_key(&mesh_manifest).unwrap(), legacy_key);
+
+        // Store ONLY the legacy P = 1 marker and confirm the load/check path
+        // recognizes it as prepared and loads cleanly.
+        let kernel_cache =
+            KernelCache::open(cache.path().to_owned(), DEFAULT_KERNEL_CACHE_BYTES).unwrap();
+        kernel_cache.store_prepared(&legacy_key).unwrap();
+        assert!(kernel_cache.prepared(&prepared_key(&manifest).unwrap()).unwrap());
+        assert!(matches!(
+            build(
+                catalog,
+                &manifest,
+                package,
+                UnpreparedUnits::Report,
+                Rc::new(|_| ()),
+            )
+            .unwrap(),
+            LoadAttempt::Loaded(_)
+        ));
     }
 
     #[test]
@@ -3446,6 +6196,72 @@ mod tests {
         assert_eq!(
             key_whole,
             prepared_key(&base.clone().with_plan_form(PlanForm::Whole)).unwrap()
+        );
+    }
+
+    #[test]
+    fn search_invalid_explicit_mesh_errors_without_storing_prepared_key() {
+        use magnitude_executor::{fixtures, platform::ReleaseRate, ExecutionPath};
+        let cache = tempfile::tempdir().unwrap();
+        let gguf_path = cache.path().join("tiny_mesh_err.gguf");
+        let mut definition = fixtures::tiny_definition();
+        let manifest_fixture = fixtures::tiny_manifest(&definition);
+        {
+            let mut header = Vec::new();
+            header.extend_from_slice(b"GGUF");
+            header.extend_from_slice(&3u32.to_le_bytes());
+            header.extend_from_slice(&(manifest_fixture.target.tensors.len() as u64).to_le_bytes());
+            header.extend_from_slice(&0u64.to_le_bytes());
+            let mut payload_len = 0usize;
+            for tensor in &manifest_fixture.target.tensors {
+                payload_len = payload_len.div_ceil(32) * 32;
+                header.extend_from_slice(&(tensor.name.len() as u64).to_le_bytes());
+                header.extend_from_slice(tensor.name.as_bytes());
+                header.extend_from_slice(&(tensor.shape.len() as u32).to_le_bytes());
+                for &dim in tensor.shape.iter().rev() {
+                    header.extend_from_slice(&dim.to_le_bytes());
+                }
+                header.extend_from_slice(&tensor.encoding.ggml_id().to_le_bytes());
+                header.extend_from_slice(&(payload_len as u64).to_le_bytes());
+                payload_len += usize::try_from(tensor.nbytes).unwrap();
+            }
+            header.resize(header.len().div_ceil(32) * 32 + payload_len, 0);
+            std::fs::write(&gguf_path, header).unwrap();
+        }
+        let package = Package::open_without_projector(&gguf_path).unwrap();
+        definition.artifact_identity = package.manifest().identity;
+        let model = crate::options::ModelPolicy::default().resolve(&definition).unwrap();
+        let manifest = ExecutionManifest::new(
+            package.manifest().clone(),
+            definition,
+            model,
+            crate::options::standard_service_limits(),
+            ExecutionPath::Native,
+            platform::DeviceRequest::Backend(BackendName::Cpu),
+            Some(cache.path().to_owned()),
+            Some(cache.path().to_owned()),
+            ReleaseRate::of_machine(None),
+        )
+        .unwrap();
+        let manifest = manifest.with_device_selection(crate::options::DeviceSelection::Mesh(vec![
+            seismic::ExecutorSelector::Cuda { uuid: [0xEE; 16] },
+            seismic::ExecutorSelector::Cuda { uuid: [0xFF; 16] },
+        ]));
+        let catalog = Rc::new(Devices::discover(&[]).unwrap());
+        let err = search(catalog, &manifest, &package, Rc::new(|_| ()))
+            .expect_err("explicit invalid DeviceSelection::Mesh must error instead of falling back");
+        let msg = format!("{err:?}");
+        assert!(
+            !msg.is_empty(),
+            "explicit invalid DeviceSelection::Mesh must surface a platform error"
+        );
+        let kernel_cache =
+            KernelCache::open(cache.path().to_owned(), DEFAULT_KERNEL_CACHE_BYTES).unwrap();
+        assert!(
+            !kernel_cache
+                .prepared(&prepared_key(&manifest).unwrap())
+                .unwrap(),
+            "failed explicit Mesh search must never store prepared_key"
         );
     }
 
@@ -3572,11 +6388,18 @@ mod tests {
             reclaim_band: 0,
             counted: seismic::Counted { at: now, lag: std::time::Duration::ZERO },
             cold: seismic::ColdPages { machine: 0, own: None },
+            evicted_anon: 0,
+            swap_used: 0,
             own_reclaimed: None,
             wired: None,
             harm: None,
             pressure: Some(seismic::PressureLevel::Normal),
+            psi_stall_us: None,
             lag,
+            applied_floor: 0,
+            user_reserve: 0,
+            user_cap: None,
+            commit_headroom: None,
         };
         let shape = Arc::new(LoadShape { stores: Vec::new() });
         let base_free = total as i64 / 2;
@@ -3615,7 +6438,7 @@ mod tests {
         let (catalog, device, load) = make_whole_resident_bank_load();
         let full_bytes = load.target_weight_demand().unwrap().bytes();
         let mut startup = startup_with_scripted_room(catalog, &device, full_bytes * 2, full_bytes);
-        match startup.claim_target_import(&load) {
+        match startup.claim_target_import(&load, ClaimDemand::default()) {
             Ok(Imported::Planned(_)) => {}
             Ok(Imported::Fitted(slots, host, _)) => {
                 panic!("resident tight fit should admit Planned, got Fitted({slots}, {host})");
@@ -3633,7 +6456,7 @@ mod tests {
         let full_bytes = load.target_weight_demand().unwrap().bytes();
         let mut startup =
             startup_with_scripted_room(catalog, &device, full_bytes * 2, full_bytes.saturating_sub(4096));
-        match startup.claim_target_import(&load) {
+        match startup.claim_target_import(&load, ClaimDemand::default()) {
             Err(LoadError::InsufficientMemory { .. }) => {}
             other => panic!(
                 "resident import one block short must refuse with InsufficientMemory, got {}",
@@ -3811,5 +6634,1473 @@ mod tests {
             .outstanding(&topology, &executor, root.path(), &records, costs)
             .unwrap();
         assert_eq!(outstanding.loads, requests);
+    }
+
+    #[test]
+    fn sharded_search_shared_budget_clamps_partial_and_stops_exhausted() {
+        let budget = std::time::Duration::from_secs(60);
+        // Rank 0 always gets the full remaining budget.
+        assert_eq!(
+            remaining_sharded_search_budget(0, budget, std::time::Duration::ZERO),
+            Some(std::time::Duration::from_secs(60))
+        );
+        // Partial remaining budget: rank 0 took 59s -> rank 1 gets exactly 1s (not a fresh 60s).
+        assert_eq!(
+            remaining_sharded_search_budget(1, budget, std::time::Duration::from_secs(59)),
+            Some(std::time::Duration::from_secs(1))
+        );
+        // Already exhausted at exact boundary or past -> None (skip remaining cold ranks).
+        assert_eq!(
+            remaining_sharded_search_budget(1, budget, std::time::Duration::from_secs(60)),
+            None
+        );
+        assert_eq!(
+            remaining_sharded_search_budget(2, budget, std::time::Duration::from_secs(75)),
+            None
+        );
+    }
+
+    #[test]
+    fn sharded_drafter_admission_caps_shared_head_and_admits_own_mtp_and_dflash() {
+        use magnitude_executor::{DraftWidths, PlannedMethod};
+
+        // SharedHead (HeadHistory::Target) must be explicitly capped to Plain on P >= 2.
+        assert_eq!(
+            admitted_sharded_drafter_method_for(
+                ResolvedMethod::Mtp {
+                    greedy_proposals: 3,
+                    sampled_proposals: 2,
+                    history: HeadHistory::Target,
+                },
+                None,
+                true,
+                false,
+            ),
+            (false, PlannedMethod::Plain)
+        );
+        // Embedded MTP (HeadHistory::Own) is admitted on Rank 0 when head is present.
+        assert_eq!(
+            admitted_sharded_drafter_method_for(
+                ResolvedMethod::Mtp {
+                    greedy_proposals: 3,
+                    sampled_proposals: 2,
+                    history: HeadHistory::Own,
+                },
+                None,
+                true,
+                false,
+            ),
+            (
+                true,
+                PlannedMethod::Mtp {
+                    greedy_proposals: 3,
+                    sampled_proposals: 2,
+                    widths: DraftWidths::Adaptive,
+                }
+            )
+        );
+        // Separate DFlash / DSpark drafter is admitted on Rank 0 when draft is present.
+        assert_eq!(
+            admitted_sharded_drafter_method_for(
+                ResolvedMethod::DFlash { proposals: 15 },
+                Some(crate::options::DraftPolicy::Fixed(
+                    crate::options::DraftBudget {
+                        generated: 8,
+                        verified: 8,
+                    }
+                )),
+                false,
+                true,
+            ),
+            (
+                true,
+                PlannedMethod::DFlash {
+                    proposals: 15,
+                    widths: DraftWidths::Fixed(8),
+                }
+            )
+        );
+        // Missing definition component never silently enables head.
+        assert_eq!(
+            admitted_sharded_drafter_method_for(
+                ResolvedMethod::DFlash { proposals: 15 },
+                None,
+                false,
+                false,
+            ),
+            (false, PlannedMethod::Plain)
+        );
+    }
+
+    #[test]
+    fn reconcile_streamed_bank_shard_plan_assigns_disjoint_ep_and_rank0_shared() {
+        use magnitude_cost_model::{
+            solve_placement, DeviceCapability, ExpertPlacement, IndexRange, InterconnectKind,
+            LinkCurve, ModelGeometry, PlacementInput, WorkloadPrior,
+        };
+        use magnitude_executor::{
+            fixtures::qwen4exp_fixture_definition, mesh::shard_model_definition, MeshShardPlan,
+        };
+        use magnitude_family_contracts::Operator;
+
+        let def = qwen4exp_fixture_definition();
+        let routed = def
+            .decoder
+            .blocks
+            .iter()
+            .flat_map(|b| &b.sublayers)
+            .find_map(|s| match &s.op {
+                Operator::RoutedFfn(r) => Some(r),
+                _ => None,
+            })
+            .expect("qwen4exp has RoutedFfn");
+        let total_e = routed.experts;
+        let total_f = routed.intermediate;
+        let total_s = routed.shared.as_ref().expect("shared expert").intermediate;
+        let hidden = def.decoder.hidden;
+        let vocab = def.decoder.vocabulary;
+        let layers = def.decoder.blocks.len() as u64;
+
+        let (q_heads, kv_heads) = def
+            .decoder
+            .blocks
+            .iter()
+            .flat_map(|b| &b.sublayers)
+            .find_map(|s| match &s.op {
+                Operator::Attention(a) => Some((a.heads, a.kv_heads)),
+                _ => None,
+            })
+            .expect("qwen4exp has Attention");
+
+        let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 10e-6, 14.56e9, 15e-6);
+        let gpu = DeviceCapability::measured(1.79e12, 209e12, 16 << 30, 12e-6);
+        let geom = ModelGeometry::dense(hidden, total_f, kv_heads, q_heads, layers, vocab, 0.5, 64);
+        let base_placement = solve_placement(&PlacementInput::two_device(
+            [gpu.clone(), gpu],
+            link,
+            geom,
+            256 << 20,
+            WorkloadPrior::default(),
+        ))
+        .expect("2-GPU base placement");
+
+        let make_two_rank_placement = |expert_placement: ExpertPlacement| {
+            let mut p = base_placement.clone();
+            p.active_devices = vec![0, 1];
+            p.decode_active_devices = vec![0, 1];
+            p.prefill_active_devices = vec![0, 1];
+            p.full_model_overlap_funded = false;
+            let ffn_mid = total_f / 2;
+            let r0_ffn = IndexRange::new(0, ffn_mid);
+            let r1_ffn = IndexRange::new(ffn_mid, total_f);
+            let mut r0_res = p.sublayers.ffn.residency[0];
+            r0_res.exclusive = r0_ffn;
+            r0_res.resident = r0_ffn;
+            r0_res.overlap_bytes = 0;
+            let mut r1_res = r0_res;
+            r1_res.exclusive = r1_ffn;
+            r1_res.resident = r1_ffn;
+            p.sublayers.ffn.residency = vec![r0_res, r1_res];
+            for dispatch in &mut p.sublayers.ffn.dispatch_by_row_class {
+                dispatch.cuts = vec![ffn_mid];
+                dispatch.ranges = vec![r0_ffn, r1_ffn];
+            }
+            p.sublayers.attention.q_head_ranges =
+                vec![IndexRange::new(0, q_heads / 2), IndexRange::new(q_heads / 2, q_heads)];
+            p.sublayers.attention.kv_head_ranges =
+                vec![IndexRange::new(0, kv_heads), IndexRange::new(0, kv_heads)];
+            p.sublayers.attention.kv_replicated = true;
+            let v_mid = (vocab / 2) & !31;
+            p.sublayers.vocab.ranges =
+                vec![IndexRange::new(0, v_mid), IndexRange::new(v_mid, vocab)];
+            p.expert_placement = expert_placement;
+            p
+        };
+
+        // 1. Mixed banked/unbanked ranks MUST be rejected.
+        let repl_placement = make_two_rank_placement(ExpertPlacement::Replicated);
+        let mut repl_plan =
+            MeshShardPlan::from_definition_with_k_align(&def, &repl_placement, 32, 32, 32)
+                .expect("replicated shard plan");
+        assert!(
+            repl_plan
+                .reconcile_streamed_bank(&repl_placement, &[true, false])
+                .is_err(),
+            "mixed banked/unbanked ranks must fail"
+        );
+
+        // 2. ExpertOwned + streamed bank MUST be rejected.
+        let eo_placement = make_two_rank_placement(ExpertPlacement::ExpertOwned {
+            expert_ranges: vec![
+                IndexRange::new(0, total_e / 2),
+                IndexRange::new(total_e / 2, total_e),
+            ],
+            shared_owner: Some(0),
+        });
+        let mut eo_plan =
+            MeshShardPlan::from_definition_with_k_align(&def, &eo_placement, 32, 32, 32)
+                .expect("ExpertOwned shard plan");
+        assert!(
+            eo_plan
+                .reconcile_streamed_bank(&eo_placement, &[true, true])
+                .is_err(),
+            "ExpertOwned must reject streamed expert bank"
+        );
+
+        let verify_streamed_ep = |plan: &MeshShardPlan, label: &str| {
+            let e0 = plan.ranks[0].expert.as_ref().unwrap();
+            let e1 = plan.ranks[1].expert.as_ref().unwrap();
+            assert!(e0.is_sharded() && e1.is_sharded(), "{label}: must be sharded");
+            assert!(
+                e0.streamed_bank && e1.streamed_bank,
+                "{label}: streamed_bank must be true"
+            );
+            assert_eq!(
+                e0.physical_owned_experts(),
+                None,
+                "{label}: streamed rank 0 stacks remain global [E, ...]"
+            );
+            assert_eq!(
+                e1.physical_owned_experts(),
+                None,
+                "{label}: streamed rank 1 stacks remain global [E, ...]"
+            );
+            let r0 = e0.owned_experts.expect("rank 0 owned_experts");
+            let r1 = e1.owned_experts.expect("rank 1 owned_experts");
+            assert_eq!(r0.start, 0, "{label}: rank 0 starts at 0");
+            assert_eq!(r0.end, r1.start, "{label}: contiguous expert ownership");
+            assert_eq!(r1.end, total_e, "{label}: rank 1 ends at total_e");
+            assert!(r0.len() > 0 && r1.len() > 0, "{label}: non-empty expert slices");
+            assert_eq!(e0.intermediate, IndexRange::new(0, total_f));
+            assert_eq!(e1.intermediate, IndexRange::new(0, total_f));
+            assert!(e0.owns_shared, "{label}: rank 0 owns shared");
+            assert_eq!(e0.shared_intermediate, Some(IndexRange::new(0, total_s)));
+            assert!(!e1.owns_shared, "{label}: rank 1 drops shared");
+            assert_eq!(e1.shared_intermediate, None);
+
+            let inspect_routed = |d: &magnitude_family_contracts::ModelDefinition| {
+                d.decoder
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.sublayers)
+                    .find_map(|s| match &s.op {
+                        Operator::RoutedFfn(r) => Some((
+                            r.experts,
+                            r.expert_down.shape[0],
+                            r.shared.as_ref().map(|sh| sh.intermediate),
+                        )),
+                        _ => None,
+                    })
+                    .expect("RoutedFfn present")
+            };
+            let d0 = shard_model_definition(&def, plan, 0).expect("rank 0 def");
+            let d1 = shard_model_definition(&def, plan, 1).expect("rank 1 def");
+            assert_eq!(inspect_routed(&d0), (total_e, total_e, Some(total_s)));
+            assert_eq!(inspect_routed(&d1), (total_e, total_e, None));
+        };
+
+        // 3. Replicated + streamed bank assigns disjoint EP across ranks and rank-0-only shared.
+        repl_plan
+            .reconcile_streamed_bank(&repl_placement, &[true, true])
+            .expect("reconcile streamed Replicated plan");
+        verify_streamed_ep(&repl_plan, "Replicated");
+
+        // 4. FeatureSplit + streamed bank assigns disjoint EP, full intermediate, and rank-0-only shared.
+        let fsplit_placement = make_two_rank_placement(ExpertPlacement::FeatureSplit {
+            ranges: Vec::new(),
+            shared_ranges: Vec::new(),
+        });
+        let mut fsplit_plan =
+            MeshShardPlan::from_definition_with_k_align(&def, &fsplit_placement, 32, 32, 32)
+                .expect("FeatureSplit shard plan");
+        fsplit_plan
+            .reconcile_streamed_bank(&fsplit_placement, &[true, true])
+            .expect("reconcile streamed FeatureSplit plan");
+        verify_streamed_ep(&fsplit_plan, "FeatureSplit");
+    }
+
+    #[test]
+    fn host_staged_probe_distinguishes_failed_or_unsupported_transfers_from_valid_measurements() {
+        const PROBE_BYTES: &[usize] = &[8 * 1024, 64 * 1024, 512 * 1024, 2 * 1024 * 1024];
+
+        // 1. Transfer/D2H/reduce/H2D errors propagate rather than fabricating 15 us / 8 GB/s.
+        let err = measure_host_staged_samples_with(PROBE_BYTES, |bytes| {
+            Err(HostStagedProbeError::Failed(format!(
+                "D2H transfer failed at {bytes}"
+            )))
+        })
+        .expect_err("failed HostStaged probe transfer must return Err");
+        assert!(
+            err.to_string().contains("D2H transfer failed"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Unsupported transfer marks the pair unsupported (`Ok(None)`), never fabricating a curve.
+        let unsupported =
+            measure_host_staged_samples_with(PROBE_BYTES, |_| Err(HostStagedProbeError::Unsupported))
+                .expect("unsupported HostStaged probe must succeed with None");
+        assert!(
+            unsupported.is_none(),
+            "unsupported transfer must not fabricate a LinkCurve"
+        );
+
+        // 3. Underdetermined / failed fit (< 2 samples) errors instead of fabricating 15 us / 8 GB/s.
+        let fit_err = measure_host_staged_samples_with(&[8 * 1024], |_| Ok(1e-4))
+            .expect_err("underdetermined HostStaged samples must fail fit instead of fabricating fallback");
+        assert!(
+            fit_err.to_string().contains("fit host-staged link curve"),
+            "unexpected fit error: {fit_err}"
+        );
+
+        // 4. Valid timing measurements fit a real curve reflecting measured bandwidth/latency.
+        let lat = 50e-6;
+        let bw = 2.0e9;
+        let curve = measure_host_staged_samples_with(PROBE_BYTES, |bytes| {
+            Ok(lat + (bytes as f64) / bw)
+        })
+        .unwrap()
+        .expect("valid probe timings must produce a fitted LinkCurve");
+        assert!(
+            (curve.decode_regime.latency_seconds - lat).abs() < 1e-6,
+            "expected fitted decode latency ~{lat}, got {}",
+            curve.decode_regime.latency_seconds
+        );
+        assert!(
+            (curve.prefill_regime.bandwidth_bytes_per_sec - bw).abs() / bw < 1e-3,
+            "expected fitted prefill bandwidth ~{bw}, got {}",
+            curve.prefill_regime.bandwidth_bytes_per_sec
+        );
+
+        // 5. Real CPU pair exercises actual D2H -> all_reduce -> H2D without error or fallback.
+        let catalog = Devices::discover(&[]).unwrap();
+        let cpu_id = catalog.resolve(ExecutorSelector::HostCpu).unwrap();
+        let opened = vec![catalog.open(cpu_id).unwrap(), catalog.open(cpu_id).unwrap()];
+        let cpu_curve = measure_host_staged_group_link_curve(&catalog, &opened)
+            .unwrap()
+            .expect("CPU pair supports host-staged probe");
+        assert!(cpu_curve.decode_regime.latency_seconds.is_finite());
+    }
+
+    #[test]
+    fn search_and_load_collapse_to_non_primary_singleton_target_exact_collapsed_device() {
+        use magnitude_executor::{fixtures, platform::ReleaseRate, ExecutionPath};
+
+        let catalog = Rc::new(Devices::discover(&[]).unwrap());
+        let topology = catalog.topology();
+        let cpu_sel = ExecutorSelector::HostCpu;
+        // Find a faster discrete/integrated GPU if present (e.g. Metal on macOS) so
+        // `Mesh([HostCpu, GPU])` has non-primary singleton collapse `[GPU]` (B != A).
+        let gpu_exec = topology.executors().iter().find(|ex| {
+            ex.selector() != cpu_sel
+                && platform::unusable_reason(ex).is_none()
+                && matches!(
+                    ex.kind(),
+                    seismic::ExecutorKind::DiscreteGpu | seismic::ExecutorKind::IntegratedGpu
+                )
+        });
+        let Some(gpu_exec) = gpu_exec else {
+            return;
+        };
+        let gpu_sel = gpu_exec.selector();
+
+        let dir = tempfile::tempdir().unwrap();
+        let gguf_path = dir.path().join("collapse-fixture.gguf");
+        let mut definition = fixtures::tiny_definition();
+        let manifest_fixture = fixtures::tiny_manifest(&definition);
+        {
+            let mut header = Vec::new();
+            header.extend_from_slice(b"GGUF");
+            header.extend_from_slice(&3u32.to_le_bytes());
+            header.extend_from_slice(&(manifest_fixture.target.tensors.len() as u64).to_le_bytes());
+            header.extend_from_slice(&0u64.to_le_bytes());
+            let mut payload_len = 0usize;
+            for tensor in &manifest_fixture.target.tensors {
+                payload_len = payload_len.div_ceil(32) * 32;
+                header.extend_from_slice(&(tensor.name.len() as u64).to_le_bytes());
+                header.extend_from_slice(tensor.name.as_bytes());
+                header.extend_from_slice(&(tensor.shape.len() as u32).to_le_bytes());
+                for &dim in tensor.shape.iter().rev() {
+                    header.extend_from_slice(&dim.to_le_bytes());
+                }
+                header.extend_from_slice(&tensor.encoding.ggml_id().to_le_bytes());
+                header.extend_from_slice(&(payload_len as u64).to_le_bytes());
+                payload_len += usize::try_from(tensor.nbytes).unwrap();
+            }
+            header.resize(header.len().div_ceil(32) * 32 + payload_len, 0);
+            std::fs::write(&gguf_path, header).unwrap();
+        }
+        let package = Arc::new(Package::open_without_projector(&gguf_path).unwrap());
+        definition.artifact_identity = package.manifest().identity;
+        let model = crate::options::ModelPolicy::default().resolve(&definition).unwrap();
+        let manifest = ExecutionManifest::new(
+            package.manifest().clone(),
+            definition,
+            model,
+            crate::options::standard_service_limits(),
+            ExecutionPath::Native,
+            DeviceRequest::Selector(cpu_sel),
+            Some(dir.path().to_owned()),
+            Some(dir.path().to_owned()),
+            ReleaseRate::of_machine(None),
+        )
+        .unwrap()
+        .with_device_selection(crate::options::DeviceSelection::Mesh(vec![
+            cpu_sel, gpu_sel,
+        ]));
+
+        // Store fixed measurements for both candidates (making CPU strictly slower than
+        // GPU) so placement evaluates both and collapses to non-primary GPU (`gpu_sel`).
+        let cpu_exec = topology.resolve(cpu_sel).unwrap();
+        store_fixed_costs_scaled(&topology, cpu_exec, dir.path(), 100.0);
+        store_fixed_costs(&topology, gpu_exec, dir.path());
+
+        // `search()` must tune B (`gpu_sel`), NOT A (`cpu_sel`), and `load_mesh_domain_in`
+        // with `UnpreparedUnits::Report` must find B tuned and load B directly.
+        search(Rc::clone(&catalog), &manifest, &package, Rc::new(|_| ())).unwrap();
+        let LoadAttempt::Loaded(loaded) = load_mesh_domain_in(
+            &catalog,
+            &manifest,
+            package,
+            UnpreparedUnits::Report,
+            std::collections::BTreeMap::new(),
+        )
+        .unwrap() else {
+            panic!("load_mesh_domain_in must not stop Unprepared after search() on collapsed singleton B");
+        };
+        assert_eq!(
+            loaded.device, gpu_sel,
+            "load must target exact collapsed singleton device B ({gpu_sel}), not primary A ({cpu_sel})"
+        );
+        assert!(matches!(loaded.runtime, MeshRuntime::Single { .. }));
+    }
+
+    #[test]
+    fn mesh_peer_interconnect_checks_both_endpoints_and_executor() {
+        use seismic::{BackendName, InterconnectKind, PhysicalIdentity, StoreKind, fixtures};
+
+        let uuid0 = fixtures::rtx3090_uuid();
+        let mut uuid1 = uuid0;
+        uuid1[15] ^= 0x01;
+        let mut uuid2 = uuid0;
+        uuid2[15] ^= 0x02;
+
+        let mut reports = fixtures::rtx3090_host();
+        reports.cuda.push(fixtures::rtx3090_cuda(uuid0));
+        reports.cuda.push(fixtures::rtx3090_cuda(uuid1));
+        reports.cuda.push(fixtures::rtx3090_cuda(uuid2));
+        let topo = fixtures::topology(&reports);
+
+        let resolve_pair = |uuid: [u8; 16]| {
+            let ex = topo
+                .executors()
+                .iter()
+                .find(|e| {
+                    e.backend() == BackendName::Cuda
+                        && topo.physical_device(e.physical()).map(|p| p.identity())
+                            == Some(&PhysicalIdentity::Uuid(uuid))
+                })
+                .unwrap();
+            let store = topo
+                .stores()
+                .iter()
+                .find(|s| matches!(s.kind(), StoreKind::DeviceMemory(p) if *p == ex.physical()))
+                .unwrap();
+            (ex.id(), store.id())
+        };
+        let (e0, s0) = resolve_pair(uuid0);
+        let (e1, s1) = resolve_pair(uuid1);
+        let (e2, s2) = resolve_pair(uuid2);
+
+        // Real multi-GPU topology without peer links defaults to HostStaged.
+        assert_eq!(
+            mesh_peer_interconnect_for(&topo, &[e1, e2], &[s1, s2]),
+            InterconnectKind::HostStaged
+        );
+
+        let paths = [
+            (s0, s1, e0, Some(InterconnectKind::NvLink)),
+            (s1, s0, e1, Some(InterconnectKind::NvLink)),
+            (s0, s2, e0, Some(InterconnectKind::PcieP2p)),
+            (s2, s0, e2, Some(InterconnectKind::PcieP2p)),
+            (s1, s2, e1, Some(InterconnectKind::HostStaged)),
+            (s2, s1, e2, Some(InterconnectKind::HostStaged)),
+        ];
+
+        // Selecting [gpu1, gpu2] has only HostStaged paths between s1 and s2;
+        // s1 <-> s0 (NvLink) and s2 <-> s0 (PcieP2p) must NOT leak via one-sided endpoint matching.
+        assert_eq!(
+            peer_interconnect_over_paths(paths.iter().copied(), &[e1, e2], &[s1, s2]),
+            InterconnectKind::HostStaged
+        );
+        // Selecting [s0, s2] without e0 or e2 in `selected_ids` must also ignore s0<->s2 PcieP2p.
+        assert_eq!(
+            peer_interconnect_over_paths(paths.iter().copied(), &[e1], &[s0, s2]),
+            InterconnectKind::HostStaged
+        );
+        // Self-path (from == to) must be ignored even with NvLink.
+        assert_eq!(
+            peer_interconnect_over_paths(
+                [(s0, s0, e0, Some(InterconnectKind::NvLink))].into_iter(),
+                &[e0],
+                &[s0],
+            ),
+            InterconnectKind::HostStaged
+        );
+        assert_eq!(
+            peer_interconnect_over_paths(paths.iter().copied(), &[e0, e2], &[s0, s2]),
+            InterconnectKind::PcieP2p
+        );
+        assert_eq!(
+            peer_interconnect_over_paths(paths.iter().copied(), &[e0, e1], &[s0, s1]),
+            InterconnectKind::NvLink
+        );
+    }
+
+    #[test]
+    fn partition_mesh_host_budget_splits_host_ram_across_ranks() {
+        let base = MemoryBudget::fixed(32 << 30, Some(64 << 30)).with_unified_host_ram(40 << 30);
+
+        assert_eq!(partition_mesh_host_budget(base, 1, false), base);
+        assert_eq!(partition_mesh_host_budget(base, 1, true), base);
+        let per_rank = partition_mesh_host_budget(base, 2, false);
+        assert_eq!(per_rank.device, base.device);
+        assert_eq!(per_rank.host.unwrap().capacity, 32 << 30);
+        assert_eq!(per_rank.host.unwrap().available, 32 << 30);
+        assert_eq!(per_rank.unified_host_ram.unwrap().capacity, 20 << 30);
+        assert_eq!(per_rank.unified_host_ram.unwrap().available, 20 << 30);
+
+        // Windows WDDM 2x RTX 3060 + 64 GiB RAM (31 GiB usable WDDM non-local
+        // aperture, #714): each rank's pinned host budget is bounded to
+        // `31 GiB / 4 = 7.75 GiB` so 2 ranks * 2-way WDDM accounting stays
+        // within 31 GiB (while remaining HostRam spills into pageable HostOverflow).
+        let wddm_base = MemoryBudget::fixed(12 << 30, Some(60 << 30)).with_host_aperture(31 << 30);
+        let wddm_rank = partition_mesh_host_budget(wddm_base, 2, true);
+        assert_eq!(wddm_rank.host.unwrap().capacity, (31u64 << 30) / 4);
+        assert_eq!(wddm_rank.host.unwrap().available, (31u64 << 30) / 4);
+        // Non-WDDM discrete Vulkan GTT splits 1/P (15.5 GiB per rank).
+        let gtt_rank = partition_mesh_host_budget(wddm_base, 2, false);
+        assert_eq!(gtt_rank.host.unwrap().capacity, (31u64 << 30) / 2);
+        // User-capped RAM below WDDM share (`10 GiB / 2 = 5 GiB < 7.75 GiB`) is not over-clamped.
+        let capped_wddm =
+            MemoryBudget::fixed(12 << 30, Some(10 << 30)).with_host_aperture(31 << 30);
+        assert_eq!(
+            partition_mesh_host_budget(capped_wddm, 2, true)
+                .host
+                .unwrap()
+                .capacity,
+            5 << 30
+        );
+    }
+
+    #[test]
+    fn counting_tuning_observer_excludes_census_from_optional_budget() {
+        use std::time::Duration;
+
+        let observer = CountingTuningObserver::new();
+        observer.event(&TuningEvent::Compiling {
+            completed: 0,
+            total: 1,
+        });
+        observer.event(&TuningEvent::WorkStarted {
+            entry: "canonical",
+            stage: seismic::Stage::Discovery,
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        observer.event(&TuningEvent::Mandatory {
+            entry: "canonical",
+            bindings: String::new(),
+            began_seconds: 0.0,
+            forming_seconds: 0.015,
+            publishing_seconds: 0.0,
+        });
+        observer.event(&TuningEvent::Untuned {
+            programs: 1,
+            forming_seconds: 0.001,
+        });
+        assert!(
+            observer.optional_search_elapsed() < Duration::from_millis(5),
+            "census Compiling/WorkStarted/Mandatory/Untuned must not charge optional time: {:?}",
+            observer.optional_search_elapsed()
+        );
+
+        observer.event(&TuningEvent::Progress {
+            completed: 0,
+            total: 100,
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        // A closing census/end event closes the open optional window cleanly.
+        observer.event(&TuningEvent::Compiling {
+            completed: 1,
+            total: 1,
+        });
+        assert!(
+            observer.optional_search_elapsed() >= Duration::from_millis(10),
+            "optional window after Progress must accumulate search duration"
+        );
+
+        assert_eq!(
+            remaining_sharded_search_budget(0, Duration::from_millis(100), Duration::from_millis(150)),
+            Some(Duration::ZERO),
+            "Rank 0 never skips on remaining budget"
+        );
+        assert_eq!(
+            remaining_sharded_search_budget(1, Duration::from_millis(100), Duration::from_millis(100)),
+            None
+        );
+        assert_eq!(
+            remaining_sharded_search_budget(1, Duration::from_millis(100), Duration::from_millis(40)),
+            Some(Duration::from_millis(60))
+        );
+    }
+
+    #[test]
+    fn load_sharded_mesh_executor_checks_prepared_marker_and_rejects_zero_kv_budget() {
+        use magnitude_cost_model::{
+            DeviceCapability, InterconnectKind, LinkCurve, ModelGeometry, PlacementInput,
+            WorkloadPrior, solve_placement,
+        };
+
+        let cache = tempfile::tempdir().unwrap();
+        let (package, manifest) = tiny_search_fixture(cache.path(), "sharded-check.gguf");
+        let package = Arc::new(package);
+        let catalog = Rc::new(Devices::discover(&[]).unwrap());
+        let d0 = catalog.open_backend(BackendName::Cpu).unwrap();
+        let d1 = catalog.open_backend(BackendName::Cpu).unwrap();
+
+        let def = &manifest.definition;
+        let cap = DeviceCapability::measured(100e9, 1e12, 4 << 30, 10e-6);
+        let geom = ModelGeometry::dense(def.decoder.hidden, 128, 1, 2, 1, def.decoder.vocabulary, 4.0, 64);
+        let link = LinkCurve::single_regime(InterconnectKind::NvLink, 0.0, 1e12, 0.0);
+        let mut placement = solve_placement(&PlacementInput::two_device(
+            [cap.clone(), cap],
+            link,
+            geom,
+            64 << 20,
+            WorkloadPrior::default(),
+        ))
+        .unwrap();
+        assert_eq!(placement.active_devices.len(), 2);
+
+        // 1. Without Prepare marker, UnpreparedUnits::Report stops upfront before opening devices.
+        assert!(!prepared_marker_ready(&manifest, UnpreparedUnits::Report).unwrap());
+        assert!(matches!(
+            load_sharded_mesh_executor_in(
+                &catalog,
+                &manifest,
+                Arc::clone(&package),
+                &placement,
+                vec![d0.clone(), d1.clone()],
+                UnpreparedUnits::Report,
+                64,
+            )
+            .unwrap(),
+            LoadAttempt::Unprepared { planned_prefill_rows: None }
+        ));
+
+        // 2. Store Prepare marker -> prepared_marker_ready succeeds; zero KV budget is rejected.
+        let kc = KernelCache::open(cache.path().to_owned(), DEFAULT_KERNEL_CACHE_BYTES).unwrap();
+        kc.store_prepared(&prepared_key(&manifest).unwrap()).unwrap();
+        assert!(prepared_marker_ready(&manifest, UnpreparedUnits::Report).unwrap());
+
+        placement.active_devices = vec![0, 1];
+        placement.decode_active_devices = vec![0, 1];
+        placement.prefill_active_devices = vec![0, 1];
+        placement.device_kv_bytes = vec![64 << 20, 0];
+        let err = match load_sharded_mesh_executor_in(
+            &catalog,
+            &manifest,
+            package,
+            &placement,
+            vec![d0, d1],
+            UnpreparedUnits::ServeDefaults,
+            64,
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("zero device_kv_bytes must be rejected cleanly"),
+        };
+        assert!(
+            matches!(err, LoadError::Internal { ref reason } if reason.contains("device_kv_bytes")),
+            "expected device_kv_bytes rejection, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn sharded_stage_bounded_whole_admits_rank_local_sliced_weights() {
+        use magnitude_cost_model::{
+            DeviceCapability, IndexRange, InterconnectKind, LinkCurve, ModelGeometry,
+            PlacementInput, WorkloadPrior, solve_placement,
+        };
+        use magnitude_family_contracts::Operator;
+
+        let cache = tempfile::tempdir().unwrap();
+        let (package, mut manifest) = tiny_search_fixture(cache.path(), "sharded-bounded-whole.gguf");
+        let catalog = Rc::new(Devices::discover(&[]).unwrap());
+        let d0 = catalog.open_backend(BackendName::Cpu).unwrap();
+        let d1 = catalog.open_backend(BackendName::Cpu).unwrap();
+        let sel0 = platform::select_device(
+            &catalog,
+            manifest.path,
+            DeviceRequest::Selector(d0.info().selector()),
+            &manifest.release,
+        )
+        .unwrap();
+
+        let def = &manifest.definition;
+        let total_f = def
+            .decoder
+            .blocks
+            .iter()
+            .flat_map(|b| &b.sublayers)
+            .find_map(|s| match &s.op {
+                Operator::DenseFfn(d) => Some(d.intermediate),
+                _ => None,
+            })
+            .expect("tiny_search_fixture has DenseFfn");
+        let (q_heads, kv_heads) = def
+            .decoder
+            .blocks
+            .iter()
+            .flat_map(|b| &b.sublayers)
+            .find_map(|s| match &s.op {
+                Operator::Attention(a) => Some((a.heads, a.kv_heads)),
+                _ => None,
+            })
+            .expect("tiny_search_fixture has Attention");
+        let cap = DeviceCapability::measured(100e9, 1e12, 4 << 30, 10e-6);
+        let geom = ModelGeometry::dense(
+            def.decoder.hidden,
+            total_f,
+            kv_heads,
+            q_heads,
+            def.decoder.blocks.len() as u64,
+            def.decoder.vocabulary,
+            4.0,
+            64,
+        );
+        let link = LinkCurve::single_regime(InterconnectKind::NvLink, 0.0, 1e12, 0.0);
+        let mut placement = solve_placement(&PlacementInput::two_device(
+            [cap.clone(), cap],
+            link,
+            geom,
+            64 << 20,
+            WorkloadPrior::default(),
+        ))
+        .unwrap();
+        assert_eq!(placement.active_devices.len(), 2);
+        placement.active_devices = vec![0, 1];
+        placement.decode_active_devices = vec![0, 1];
+        placement.prefill_active_devices = vec![0, 1];
+        placement.device_kv_bytes = vec![64 << 20, 64 << 20];
+        placement.full_model_overlap_funded = false;
+        let ffn_mid = total_f / 2;
+        let r0_ffn = IndexRange::new(0, ffn_mid);
+        let r1_ffn = IndexRange::new(ffn_mid, total_f);
+        let mut r0_res = placement.sublayers.ffn.residency[0];
+        r0_res.exclusive = r0_ffn;
+        r0_res.resident = r0_ffn;
+        r0_res.overlap_bytes = 0;
+        let mut r1_res = r0_res;
+        r1_res.exclusive = r1_ffn;
+        r1_res.resident = r1_ffn;
+        placement.sublayers.ffn.residency = vec![r0_res, r1_res];
+        for dispatch in &mut placement.sublayers.ffn.dispatch_by_row_class {
+            dispatch.cuts = vec![ffn_mid];
+            dispatch.ranges = vec![r0_ffn, r1_ffn];
+        }
+        placement.sublayers.attention.q_head_ranges = vec![
+            IndexRange::new(0, q_heads / 2),
+            IndexRange::new(q_heads / 2, q_heads),
+        ];
+        placement.sublayers.attention.kv_head_ranges = if kv_heads >= 2 {
+            vec![
+                IndexRange::new(0, kv_heads / 2),
+                IndexRange::new(kv_heads / 2, kv_heads),
+            ]
+        } else {
+            vec![IndexRange::new(0, kv_heads), IndexRange::new(0, kv_heads)]
+        };
+
+        // First stage without a weight bound to measure unsliced vs rank-local sliced weight bytes.
+        let unbanked_draft = magnitude_executor::ExecutionPlanner::prepare(
+            &sel0,
+            &manifest.package,
+            &manifest.definition,
+            magnitude_executor::ComponentSelection { head: false, vision: false },
+            manifest.path,
+            magnitude_executor::PlannedMethod::Plain,
+            manifest.model.kv_codec,
+            magnitude_executor::mesh::default_sharded_limits_for_method(
+                manifest.service.prefill_tokens().max(64) as u64,
+                magnitude_executor::PlannedMethod::Plain,
+            ),
+        )
+        .unwrap();
+        let unsliced_bytes = unbanked_draft.load().weight_bytes().unwrap();
+
+        let baseline = stage_sharded_mesh_ranks(
+            &catalog,
+            &manifest,
+            &package,
+            &placement,
+            vec![d0.clone(), d1.clone()],
+        )
+        .unwrap();
+        let max_rank_sliced_bytes = baseline
+            .staged_ranks
+            .iter()
+            .map(|(_, _, _, _, _, _, load)| load.weight_bytes().unwrap())
+            .max()
+            .unwrap();
+        assert!(
+            max_rank_sliced_bytes < unsliced_bytes,
+            "sharded rank weight bytes ({max_rank_sliced_bytes}) must be strictly smaller than unsliced ({unsliced_bytes})"
+        );
+
+        // Choose a weight bound strictly between max rank-local sliced bytes and full unsliced bytes.
+        // Unsliced `plan_banked(..., Some(PlanForm::Whole))` would reject this; rank-local slicing
+        // BEFORE `plan_banked` must admit `PlanForm::Whole` on every rank.
+        let mid_bound = max_rank_sliced_bytes + (unsliced_bytes - max_rank_sliced_bytes) / 2;
+        manifest.kernel_cache = None;
+        manifest.plan_form = Some(magnitude_executor::PlanForm::Whole);
+        manifest.model.weight_bound = Some(magnitude_executor::WeightBound::Cap(mid_bound));
+
+        let rank_budget = partition_mesh_host_budget(
+            MemoryBudget::of_selected_stable(&sel0).unwrap(),
+            2,
+            sel0.info.is_wddm(),
+        );
+        let unsliced_res = crate::planning::plan_banked::<magnitude_executor::AssessmentMemoryCharge>(
+            &manifest,
+            &sel0,
+            unbanked_draft,
+            manifest.plan_form,
+            &rank_budget,
+        );
+        assert!(
+            unsliced_res.is_err(),
+            "unsliced bounded Whole must reject when unsliced_bytes ({unsliced_bytes}) > mid_bound ({mid_bound})"
+        );
+
+        let staged = stage_sharded_mesh_ranks(&catalog, &manifest, &package, &placement, vec![d0, d1])
+            .expect("rank-local sliced bounded Whole must succeed when each rank fits mid_bound");
+        assert_eq!(staged.staged_ranks.len(), 2);
+        for (_, _, _, _, _, _, load) in &staged.staged_ranks {
+            assert!(load.expert_bank().is_none(), "bounded Whole must remain unbanked");
+            assert!(load.weight_bytes().unwrap() <= mid_bound);
+        }
+    }
+
+    #[test]
+    fn sharded_auto_mesh_2_of_3_viable_subset_selected() {
+        use magnitude_cost_model::{
+            DeviceCapability, InterconnectKind, LinkCurve, ModelGeometry, PlacementInput,
+            WorkloadPrior, solve_placement,
+        };
+
+        assert_eq!(
+            candidate_mesh_groups(3, true),
+            vec![vec![0, 1], vec![0, 2], vec![1, 2], vec![0, 1, 2]]
+        );
+        assert_eq!(candidate_mesh_groups(3, false), vec![vec![0, 1, 2]]);
+
+        // N = 5 (AutoMesh): must enumerate all 2^5 - 5 - 1 = 26 subsets of size 2..=5,
+        // including non-prefix triples such as [1, 2, 3] and [0, 2, 3].
+        let n5_groups = candidate_mesh_groups(5, true);
+        assert_eq!(n5_groups.len(), 26);
+        assert!(n5_groups.contains(&vec![1, 2, 3]));
+        assert!(n5_groups.contains(&vec![0, 2, 3]));
+        assert!(n5_groups.contains(&vec![1, 2, 3, 4]));
+        assert!(n5_groups.contains(&vec![0, 1, 2, 3, 4]));
+        let n5_unique: std::collections::BTreeSet<&Vec<usize>> = n5_groups.iter().collect();
+        assert_eq!(n5_unique.len(), n5_groups.len());
+
+        // N = 7 (AutoMesh): all C(7,2)=21 pairs + all C(7,3)=35 triples + 4 prefix groups (4..=7).
+        let n7_groups = candidate_mesh_groups(7, true);
+        assert_eq!(n7_groups.len(), 21 + 35 + 4);
+        assert!(n7_groups.contains(&vec![1, 2, 3]));
+        assert!(n7_groups.contains(&vec![4, 5, 6]));
+        assert!(n7_groups.contains(&vec![0, 1, 2, 3]));
+        assert!(n7_groups.contains(&vec![0, 1, 2, 3, 4, 5, 6]));
+        let n7_unique: std::collections::BTreeSet<&Vec<usize>> = n7_groups.iter().collect();
+        assert_eq!(n7_unique.len(), n7_groups.len());
+
+        let fast_link = LinkCurve::single_regime(InterconnectKind::NvLink, 5e-6, 400e9, 5e-6);
+
+        // Under AutoMesh, when [0, 1] is viable while [0, 2] returns None and [1, 2] / [0, 1, 2]
+        // fail link probing, collect_measured_group_links retains [0, 1] without failing.
+        let group_links = collect_measured_group_links(3, true, |group| match group {
+            [0, 1] => Ok(Some(fast_link.clone())),
+            [0, 2] => Ok(None),
+            _ => Err(internal("peer link probe failed on device 2")),
+        })
+        .expect("AutoMesh must survive partial subset probe failures");
+        assert_eq!(group_links.len(), 1);
+        assert!(group_links.contains_key(&vec![0, 1]));
+
+        // Explicit Mesh still propagates probe errors for the requested group.
+        assert!(
+            collect_measured_group_links(3, false, |_| {
+                Err(internal("peer link probe failed on device 2"))
+            })
+            .is_err()
+        );
+
+        // Feed the discovered 2-of-3 group_links into solve_placement on a 3-GPU host where
+        // the model requires 2 GPUs of VRAM: solver must select the viable [0, 1] mesh.
+        let cap = DeviceCapability::measured(1e12, 100e12, 16 << 30, 10e-6);
+        let geom = ModelGeometry::dense(4096, 14336, 32, 32, 8, 32768, 2.0, 128);
+        let input = PlacementInput {
+            devices: vec![cap.clone(), cap.clone(), cap],
+            group_links,
+            model: geom,
+            target_kv_budget_bytes: 1 << 30,
+            workload: WorkloadPrior::default(),
+        };
+        let placement = solve_placement(&input).expect("2-of-3 viable subset must be selected");
+        assert_eq!(placement.active_devices, vec![0, 1]);
+    }
+
+    #[test]
+    fn sharded_post_norm_and_scaled_post_norm_gated_before_multi_device() {
+        use magnitude_family_contracts::{OutputForm, RmsNorm, WeightDescriptor};
+
+        let cache = tempfile::tempdir().unwrap();
+        let (_package, mut manifest) = tiny_search_fixture(cache.path(), "sharded-postnorm.gguf");
+        let catalog = Rc::new(Devices::discover(&[]).unwrap());
+        let d0 = catalog.open_backend(BackendName::Cpu).unwrap();
+        let d1 = catalog.open_backend(BackendName::Cpu).unwrap();
+        let sel0 = platform::select_device(
+            &catalog,
+            manifest.path,
+            DeviceRequest::Selector(d0.info().selector()),
+            &manifest.release,
+        )
+        .unwrap();
+        let sel1 = sel0.clone();
+
+        // Standard Residual form is eligible for multi-device.
+        assert_eq!(sharded_mesh_unsupported_feature(&manifest.definition), None);
+
+        // Qwen4Exp (LowRankGated HyperConnections + GatedDelta) and GLM5Next-style
+        // source-0 PooledSelectionAttention are now eligible for ShardedMeshExecutor.
+        let qwen4_def = magnitude_executor::fixtures::qwen4exp_fixture_definition();
+        assert_eq!(sharded_mesh_unsupported_feature(&qwen4_def), None);
+
+        let mut glm5next_def = manifest.definition.clone();
+        if let magnitude_family_contracts::Operator::Attention(attn) =
+            &mut glm5next_def.decoder.blocks[0].sublayers[0].op
+        {
+            let h = glm5next_def.decoder.hidden;
+            attn.history[0].reads = magnitude_family_contracts::HistoryReads::Selected(
+                magnitude_family_contracts::Selection::Own(Box::new(
+                    magnitude_family_contracts::Indexer {
+                        heads: 2,
+                        width: 16,
+                        top: 4,
+                        scale: 1.0,
+                        query: magnitude_family_contracts::IndexerQuery {
+                            input: magnitude_family_contracts::IndexerInput::Hidden,
+                            pre_norm: None,
+                            projection: WeightDescriptor::stored("blk.0.idx_q", vec![32, h]),
+                            norm: magnitude_family_contracts::HeadNorm::None,
+                            rounding: magnitude_family_contracts::RowRounding::None,
+                        },
+                        head_weights: magnitude_family_contracts::HeadWeights::Uniform,
+                        keys: magnitude_family_contracts::IndexerKeys::Pooled(
+                            magnitude_family_contracts::PooledRows {
+                                rate: 4,
+                                projection: WeightDescriptor::stored("blk.0.idx_k", vec![16, h]),
+                                pool: magnitude_family_contracts::Pool::Mean,
+                                norm: magnitude_family_contracts::PoolNorm::Pooled(RmsNorm {
+                                    weight: WeightDescriptor::stored("blk.0.idx_kn", vec![16]),
+                                    epsilon: 1e-6,
+                                }),
+                                rounding: magnitude_family_contracts::RowRounding::None,
+                            },
+                        ),
+                        candidates: magnitude_family_contracts::Candidates::All,
+                    },
+                )),
+            );
+        }
+        assert_eq!(sharded_mesh_unsupported_feature(&glm5next_def), None);
+
+        let hidden = manifest.definition.decoder.hidden;
+        let norm = RmsNorm {
+            weight: WeightDescriptor::stored("blk.0.post_attn_norm.weight", vec![hidden]),
+            epsilon: 1e-6,
+        };
+
+        // PostNorm, ScaledPostNorm, and GatedPostNorm are now supported by ShardedMeshExecutor.
+        manifest.definition.decoder.blocks[0].sublayers[0].output =
+            OutputForm::PostNorm(norm.clone());
+        assert_eq!(sharded_mesh_unsupported_feature(&manifest.definition), None);
+
+        manifest.definition.decoder.blocks[0].sublayers[0].output = OutputForm::ScaledPostNorm {
+            norm: norm.clone(),
+            layer_scale: WeightDescriptor::stored("blk.0.layer_scale.weight", vec![1]),
+        };
+        assert_eq!(sharded_mesh_unsupported_feature(&manifest.definition), None);
+
+        manifest.definition.decoder.blocks[0].sublayers[0].output = OutputForm::GatedPostNorm {
+            norm,
+            residual_scale: WeightDescriptor::stored("blk.0.residual_scale.weight", vec![hidden]),
+        };
+        assert_eq!(
+            crate::planning::sharded_mesh_unsupported_feature(&manifest.definition),
+            None
+        );
+
+        // Genuinely unsupported features (e.g. ShortConv) must still skip
+        // multi-device link discovery cleanly.
+        let mut gated_manifest = manifest.clone();
+        gated_manifest.definition.decoder.blocks[0].sublayers[0].op =
+            magnitude_family_contracts::Operator::ShortConv(Box::new(
+                magnitude_family_contracts::ShortConv {
+                    channels: hidden,
+                    width: 3,
+                    input_gate: WeightDescriptor::stored("blk.0.sc.b", vec![hidden, hidden]),
+                    output_gate: WeightDescriptor::stored("blk.0.sc.c", vec![hidden, hidden]),
+                    value: WeightDescriptor::stored("blk.0.sc.x", vec![hidden, hidden]),
+                    convolution: WeightDescriptor::stored("blk.0.sc.conv", vec![hidden, 3]),
+                    output: WeightDescriptor::stored("blk.0.sc.out", vec![hidden, hidden]),
+                },
+            ));
+        assert_eq!(
+            sharded_mesh_unsupported_feature(&gated_manifest.definition),
+            Some("ShortConv")
+        );
+        let links = discover_and_measure_group_links(
+            &catalog,
+            &gated_manifest,
+            &[sel0, sel1],
+            &[d0, d1],
+        )
+        .unwrap();
+        assert!(
+            links.is_empty(),
+            "ShortConv must skip multi-device link discovery"
+        );
+    }
+
+    #[test]
+    fn domain_refused_maps_device_capacity_error_to_insufficient_memory() {
+        let scope = magnitude_executor::memory::ledger::Ledgers::new();
+        let now = std::time::Instant::now();
+        let host = seismic::HostSample {
+            at: now,
+            page_bytes: 4_096,
+            total: 32 << 30,
+            supply: seismic::Supply {
+                free_beyond_target: 16 << 30,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 0,
+            counted: seismic::Counted { at: now, lag: std::time::Duration::ZERO },
+            cold: seismic::ColdPages { machine: 0, own: None },
+            evicted_anon: 0,
+            swap_used: 0,
+            own_reclaimed: None,
+            wired: None,
+            harm: None,
+            pressure: Some(seismic::PressureLevel::Normal),
+            psi_stall_us: None,
+            lag: seismic::Lag {
+                release: std::time::Duration::ZERO,
+                growth: std::time::Duration::ZERO,
+            },
+            applied_floor: 0,
+            user_reserve: 0,
+            user_cap: None,
+            commit_headroom: None,
+        };
+        let sample = magnitude_executor::memory::ledger::Sample::scripted(scope.changes(), host);
+        let (ledgers, _) = DeviceLedgers::discrete_in(
+            &scope,
+            Arc::new(magnitude_executor::memory::ledger::LoadShape { stores: Vec::new() }),
+        )
+        .read_granted(
+            &sample,
+            magnitude_executor::memory::ledger::DeviceGrant::Own {
+                capacity: 8 << 30,
+                free: 8 << 30,
+                cache_reserve: 256 << 20,
+                reserve_policy: magnitude_executor::memory::supply::DiscreteCacheReservePolicy::TtmSpill,
+            },
+        );
+        let cap_error = magnitude_executor::DomainError::Capacity(
+            magnitude_executor::CapacityError::new(
+                magnitude_executor::ResourceKind::DeviceMemory,
+                12,
+                0,
+            ),
+        );
+        let load_err = domain_refused(cap_error, &ledgers);
+        assert!(
+            matches!(load_err, LoadError::InsufficientMemory { .. }),
+            "DomainError::Capacity from measure_load/write_blocks must map to LoadError::InsufficientMemory, got {load_err:?}"
+        );
+    }
+
+    #[test]
+    fn uncharged_recorded_graph_demand_never_double_counts_charged_graphs() {
+        let demand = ClaimDemand {
+            device: 119_537_664,
+            upload: 4_194_304,
+            ..ClaimDemand::default()
+        };
+        // Nothing charged yet (Vulkan / unrecorded): full demand preserved.
+        assert_eq!(uncharged_recorded_graph_demand(demand, 0), demand);
+        // Partially charged (e.g. decode flights recorded, prefill union pending):
+        // only the uncharged device remainder is reserved; upload stays intact.
+        assert_eq!(
+            uncharged_recorded_graph_demand(demand, 100_663_296),
+            ClaimDemand {
+                device: 119_537_664 - 100_663_296,
+                upload: 4_194_304,
+                ..ClaimDemand::default()
+            }
+        );
+        // Fully charged (or exceeded by prior qualification peak): device
+        // remainder clamps to 0 without underflowing, never double-charging.
+        assert_eq!(
+            uncharged_recorded_graph_demand(demand, 119_537_664),
+            ClaimDemand {
+                device: 0,
+                upload: 4_194_304,
+                ..ClaimDemand::default()
+            }
+        );
+        assert_eq!(
+            uncharged_recorded_graph_demand(demand, 200_000_000),
+            ClaimDemand {
+                device: 0,
+                upload: 4_194_304,
+                ..ClaimDemand::default()
+            }
+        );
+    }
+
+    /// Regression for BUG-018: on a tight 8 GB discrete GPU where Phase B1a
+    /// (`target_weights + target_upload_peak + startup_state + recorded_graphs`)
+    /// and Phase B1b (`target_weights + head_weights + head_upload_peak +
+    /// startup_state + recorded_graphs`) each fit individually within VRAM
+    /// (matching `AssessmentMemoryCharge::phase_peaks`), Phase B1a must admit
+    /// `target import` without overlapping `drafter_reserve` (`head_weights`)
+    /// or double-counting already-charged `recorded_graphs`, and Phase B1b
+    /// must then admit the drafter once `upload_window` is released.
+    #[test]
+    fn phase_b1a_target_import_disjoint_from_b1b_drafter_and_recorded_graphs_not_double_counted() {
+        let catalog = Rc::new(Devices::discover(&[]).unwrap());
+        let opened = catalog.open_backend(BackendName::Cpu).unwrap();
+
+        let target_weights: u64 = 64 << 20;
+        let target_upload_peak: u64 = 8 << 20;
+        let head_weights: u64 = 4 << 20;
+        let head_upload_peak: u64 = 2 << 20;
+        let startup_state: u64 = 4 << 20;
+        let recorded_graphs_planned: u64 = 3 << 20;
+        let recorded_graphs_already_charged: u64 = 2 << 20;
+
+        // Exact Phase B1a peak (disjoint from `head_weights`, recorded graphs counted once).
+        let phase_b1a_peak =
+            target_weights + target_upload_peak + startup_state + recorded_graphs_planned;
+        let phase_b1b_peak =
+            target_weights + head_weights + head_upload_peak + startup_state + recorded_graphs_planned;
+        let budget = phase_b1a_peak.max(phase_b1b_peak);
+        // Confirm the overlap bug would have exceeded `budget`.
+        assert!(
+            phase_b1a_peak + head_weights > budget,
+            "fixture must exceed budget if Phase B1b drafter overlaps Phase B1a target upload"
+        );
+        assert!(
+            phase_b1a_peak + recorded_graphs_already_charged > budget,
+            "fixture must exceed budget if already-charged recorded graphs are double-counted"
+        );
+
+        let startup = startup_with_scripted_room(catalog, &opened, budget * 2, budget);
+
+        // Simulate `record_decode()` having already charged `recorded_graphs_already_charged`
+        // to the ledger, plus `startup_state` (`request_slot`).
+        let _already_charged_graphs = startup
+            .claim_as(
+                "already charged recorded graphs",
+                CommittedKind::Arena,
+                ClaimDemand { device: recorded_graphs_already_charged, ..ClaimDemand::default() },
+            )
+            .expect("already-charged graphs fit");
+        let _startup_state_claim = startup
+            .claim_as(
+                "startup state",
+                CommittedKind::Load,
+                ClaimDemand { device: startup_state, ..ClaimDemand::default() },
+            )
+            .expect("startup state fits");
+
+        // Reserve ONLY the uncharged remainder of recorded graphs (no double-count).
+        let remaining_graphs = uncharged_recorded_graph_demand(
+            ClaimDemand { device: recorded_graphs_planned, ..ClaimDemand::default() },
+            recorded_graphs_already_charged,
+        );
+        let _recorded_graphs_reserve = startup
+            .claim_as("recorded graphs", CommittedKind::Arena, remaining_graphs)
+            .expect("uncharged recorded graphs remainder fits");
+
+        // Phase B1a: claim `upload_window` and `target_weights` WITHOUT `drafter_reserve`.
+        let upload_window = startup
+            .claim_as(
+                "target import",
+                CommittedKind::Upload,
+                ClaimDemand { device: target_upload_peak, ..ClaimDemand::default() },
+            )
+            .expect("target upload window fits");
+        let _target_weights = startup
+            .claim(
+                "target import",
+                ClaimDemand { device: target_weights, ..ClaimDemand::default() },
+            )
+            .expect("Phase B1a target import must succeed without drafter overlap or graph double-count");
+
+        // Release Phase B1a upload window, then enter Phase B1b (drafter + head upload).
+        startup.ledgers.changes().change(|_| drop(upload_window));
+        let _head_weights = startup
+            .claim_as(
+                "drafter reserve",
+                CommittedKind::Component,
+                ClaimDemand { device: head_weights, ..ClaimDemand::default() },
+            )
+            .expect("Phase B1b drafter weights fit once target upload window is released");
+        let _head_upload = startup
+            .claim_as(
+                "the drafter head upload",
+                CommittedKind::Upload,
+                ClaimDemand { device: head_upload_peak, ..ClaimDemand::default() },
+            )
+            .expect("Phase B1b head upload fits once target upload window is released");
+    }
+
+    /// Regression for #504: when startup has already claimed/held memory in a
+    /// store (e.g. 10.6 GB out of a 10.6 GB budget while another process uses
+    /// VRAM) and a subsequent incremental 541.1 MB claim is refused, the
+    /// resulting `LoadError::InsufficientMemory` must report the load's total
+    /// demand vs the store's actual available memory rather than the misleading
+    /// incremental figures (`541.1 MB required / 0 MB available`).
+    #[test]
+    fn incremental_startup_shortage_reports_cumulative_load_demand_and_store_budget() {
+        let catalog = Rc::new(Devices::discover(&[]).unwrap());
+        let opened = catalog.open_backend(BackendName::Cpu).unwrap();
+
+        let total_vram: u64 = 16_000_000_000;
+        let available_vram: u64 = 10_595_991_552;
+        let incremental_claim: u64 = 541_100_000;
+
+        let startup = startup_with_scripted_room(catalog, &opened, total_vram, available_vram);
+        let _weights = startup
+            .claim(
+                "target import",
+                ClaimDemand { device: available_vram, ..ClaimDemand::default() },
+            )
+            .expect("initial claim filling the available budget succeeds");
+
+        let err = match startup.claim_as(
+            "recorded graphs",
+            CommittedKind::Arena,
+            ClaimDemand { device: incremental_claim, ..ClaimDemand::default() },
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("incremental claim beyond budget must fail with InsufficientMemory"),
+        };
+
+        match err {
+            LoadError::InsufficientMemory { memory, .. } => {
+                assert_eq!(
+                    (memory.required, memory.available),
+                    (available_vram + incremental_claim, available_vram),
+                    "must report cumulative demand vs store budget, not incremental {incremental_claim} / 0"
+                );
+            }
+            other => panic!("expected LoadError::InsufficientMemory, got {other:?}"),
+        }
+    }
+
+    /// Issue #904: unified-host shortage normalization maps carve-out
+    /// `DeviceMemory` identities (e.g. Windows Intel Arc iGPU Path 0) to
+    /// `StoreIdentity::HostRam` while preserving `DeviceMemory` on discrete GPUs
+    /// and `Volume` stores everywhere.
+    #[test]
+    fn shortage_store_normalizes_unified_carveout_to_host_ram_and_preserves_discrete_vram() {
+        let igpu = seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([0x12; 16]));
+        let vol = seismic::StoreIdentity::Volume(seismic::VolumeId {
+            device: 1,
+            uuid: Some("disk-0".to_owned()),
+        });
+        assert_eq!(
+            normalize_shortage_store(igpu.clone(), true, &igpu),
+            seismic::StoreIdentity::HostRam,
+            "unified carve-out device shortage must report HostRam"
+        );
+        assert_eq!(
+            normalize_shortage_store(vol.clone(), true, &igpu),
+            vol,
+            "volume shortage on unified host must remain Volume"
+        );
+        assert_eq!(
+            normalize_shortage_store(igpu.clone(), false, &igpu),
+            igpu,
+            "discrete GPU VRAM shortage must preserve DeviceMemory"
+        );
+        assert_eq!(
+            normalize_shortage_store(seismic::StoreIdentity::HostRam, false, &igpu),
+            seismic::StoreIdentity::HostRam,
+            "discrete GPU host-staging shortage must remain HostRam"
+        );
+    }
+
+    #[test]
+    fn issue_883_prepared_key_distinguishes_memory_limits_for_mesh_and_capped_single() {
+        const GIB: u64 = 1 << 30;
+        let base_single = manifest_with_kernel_cache(Some(PathBuf::from("/cache/kernels")));
+        let base_mesh = base_single.clone().with_device_selection(
+            crate::options::DeviceSelection::AutoMesh {
+                backend: Some(BackendName::Cuda),
+            },
+        );
+
+        let mut limits_2x12 = seismic::MemoryLimits::default();
+        limits_2x12.vram = seismic::StoreMemoryLimit {
+            max_bytes: Some(12 * GIB),
+            reserve_bytes: None,
+        };
+        let mut limits_12_8 = seismic::MemoryLimits::default();
+        limits_12_8.devices.insert(
+            seismic::PhysicalIdentity::Uuid([0x11; 16]),
+            seismic::StoreMemoryLimit {
+                max_bytes: Some(12 * GIB),
+                reserve_bytes: None,
+            },
+        );
+        limits_12_8.devices.insert(
+            seismic::PhysicalIdentity::Uuid([0x22; 16]),
+            seismic::StoreMemoryLimit {
+                max_bytes: Some(8 * GIB),
+                reserve_bytes: None,
+            },
+        );
+
+        let mesh_default = prepared_key(&base_mesh).unwrap();
+        let mesh_2x12 = prepared_key(&base_mesh.clone().with_memory_limits(limits_2x12.clone())).unwrap();
+        let mesh_12_8 = prepared_key(&base_mesh.clone().with_memory_limits(limits_12_8)).unwrap();
+        assert_ne!(
+            mesh_default, mesh_2x12,
+            "#883: AutoMesh 2x24 GiB and 2x12 GiB must have distinct prepared_keys"
+        );
+        assert_ne!(
+            mesh_2x12, mesh_12_8,
+            "#883: AutoMesh 2x12 GiB and 12+8 GiB must have distinct prepared_keys"
+        );
+        assert_ne!(
+            mesh_default, mesh_12_8,
+            "#883: AutoMesh 2x24 GiB and 12+8 GiB must have distinct prepared_keys"
+        );
+
+        let single_default = prepared_key(&base_single).unwrap();
+        let single_capped = prepared_key(&base_single.clone().with_memory_limits(limits_2x12)).unwrap();
+        assert_ne!(
+            single_default, single_capped,
+            "#883: capped single-GPU must not collide with uncapped prepared_key"
+        );
+    }
+
+    /// Issue #865: the `"loaded"` memory log splits raw unallocated room
+    /// (`device_free_bytes = estimate.free()`) from evictable cache
+    /// (`device_evictable_bytes = estimate.cache()`) alongside existing
+    /// `device_allocated_bytes`, `device_room_bytes`, and `charge` fields.
+    #[test]
+    fn issue_865_loaded_memory_record_splits_device_free_and_evictable_cache() {
+        use magnitude_executor::memory::ledger::{CacheKind, DeviceGrant, Ledgers, Reclaim, Sample};
+        use magnitude_executor::memory::supply::DiscreteCacheReservePolicy;
+        use magnitude_executor::{LoadCharge, StateBytes, StoreStateBytes};
+        use std::time::{Duration, Instant};
+
+        const GIB: u64 = 1 << 30;
+        let catalog = Devices::discover(&[]).unwrap();
+        let device = catalog.open_backend(BackendName::Cpu).unwrap();
+
+        let scope = Ledgers::new();
+        let now = Instant::now();
+        let host = seismic::HostSample {
+            at: now,
+            page_bytes: 4096,
+            total: 64 * GIB,
+            supply: seismic::Supply {
+                free_beyond_target: (32 * GIB) as i64,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 0,
+            counted: seismic::Counted { at: now, lag: Duration::ZERO },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            swap_used: 0,
+            own_reclaimed: None,
+            wired: None,
+            harm: None,
+            pressure: None,
+            psi_stall_us: None,
+            lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            applied_floor: 0,
+            user_reserve: 0,
+            user_cap: None,
+            commit_headroom: None,
+        };
+        let sample = Sample::scripted(scope.changes(), host);
+        let (ledgers, _) = DeviceLedgers::discrete_in(&scope, Arc::new(LoadShape { stores: Vec::new() }))
+            .read_granted(
+                &sample,
+                DeviceGrant::Own {
+                    capacity: 16 * GIB,
+                    free: 16 * GIB,
+                    cache_reserve: 0,
+                    reserve_policy: DiscreteCacheReservePolicy::Fixed,
+                },
+            );
+        let ledger = ledgers.device();
+        let committed_claim = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, 4 * GIB))
+            .expect("committed load claim fits");
+        let cached_bank = ledger
+            .cache(CacheKind::Bank, 3 * GIB, Reclaim::Unbacked)
+            .expect("evictable bank cache fits");
+
+        let estimate = ledger.estimate();
+        assert_eq!(estimate.cache(), 3 * GIB);
+        assert_eq!(estimate.free(), 9 * GIB);
+
+        let charge = LoadCharge {
+            allocated: 7 * GIB,
+            state: StateBytes {
+                target: StoreStateBytes { committed: GIB, occupied: 0 },
+                head: None,
+            },
+            graph_pools: 256 << 20,
+            owned_features: 64 << 20,
+            target_weights: 5 * GIB,
+            optional_weights: 0,
+            prepared_programs: 32 << 20,
+            bound_constants: 16 << 20,
+        };
+
+        let record = loaded_memory_record(&device, &charge, &estimate).unwrap();
+        assert_eq!(record["moment"], "loaded");
+        assert!(record["device_allocated_bytes"].is_u64());
+        assert!(record["device_room_bytes"].is_u64());
+        assert_eq!(record["device_free_bytes"], 9 * GIB);
+        assert_eq!(record["device_evictable_bytes"], 3 * GIB);
+        assert_eq!(record["charge"]["allocated"], 7 * GIB);
+        assert_eq!(record["charge"]["weights"], 5 * GIB);
+        assert_eq!(record["charge"]["state"], GIB);
+
+        drop((cached_bank, committed_claim));
     }
 }

@@ -1,8 +1,9 @@
-import { FetchHttpClient, FileSystem, Path } from "@effect/platform"
+import { FetchHttpClient, FileSystem, HttpClient, Path } from "@effect/platform"
 import {
   acquireRelease,
   currentHost,
   defaultArtifactDownloadPolicy,
+  explainRequestFailure,
   installArtifact,
   isCompleteInferenceArtifact,
   NodeArchiveExtractor,
@@ -17,12 +18,17 @@ import {
   checkHostedUpdate,
   resolveHostedDownload,
   downloadUpdateArtifact,
+  fetchAvailableVersions,
+  fetchInstallationOffer,
   isGithubReleaseAssetUrl,
   updateInstallerFilename,
   releaseTargetOf,
+  type HostedUpdateCheckFailed,
   type HostedUpdateConnection,
+  type InstallationOffer,
 } from "@magnitudedev/release/hosted-update"
-import { Effect, Option } from "effect"
+import { releaseChannelOf } from "@magnitudedev/release"
+import { Effect, Layer, Option } from "effect"
 import type { KeyObject } from "node:crypto"
 import { join } from "node:path"
 import { PreparedUpdateStore } from "../desktop-native/prepared-update"
@@ -101,49 +107,120 @@ const prestageInferenceArtifact = (
     Effect.logWarning(`Could not pre-stage inference engine for Magnitude ${version}; startup will download it instead.`, error)),
 )
 
+const explainHostedUpdateFailure = (error: HostedUpdateCheckFailed, origin: string): string => {
+  switch (error.reason) {
+    case "network": return explainRequestFailure({ message: error.detail ?? "request failed", transient: true, category: error.category }, origin)
+    case "response": return explainRequestFailure({ message: error.status === undefined ? "unexpected response" : `HTTP ${error.status}`, transient: false }, origin,
+      error.status === 401 || error.status === 403 ? "Check that your computer's clock is right, and check your VPN or proxy settings." : "Try again later.")
+    case "publisher": return explainRequestFailure({ message: "unverified release", transient: false }, origin, "Try again later.")
+    case "request": return "(the request could not be prepared). Restart Magnitude, then try again."
+  }
+}
+
 /** All native installers consume the same authenticated, checksum-verified transfer. */
 export const hostedUpdateSource = (options: HostedUpdateSourceOptions, stage: ApplicationUpdateSource["stage"]) => Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
   const path = yield* Path.Path
   const store = yield* PreparedUpdateStore
   const hardwareSource = yield* UpdateHardwareSource
+  const existingHttpClient = yield* Effect.serviceOption(HttpClient.HttpClient)
+  const customFetch = yield* Effect.serviceOption(FetchHttpClient.Fetch)
+  const httpClientLayer: Layer.Layer<HttpClient.HttpClient> = Option.match(existingHttpClient, {
+    onSome: client => Layer.succeed(HttpClient.HttpClient, client),
+    onNone: () => Option.match(customFetch, {
+      onSome: fetch => FetchHttpClient.layer.pipe(Layer.provide(Layer.succeed(FetchHttpClient.Fetch, fetch))),
+      onNone: () => FetchHttpClient.layer,
+    }),
+  })
+  const downloadFromUrl = (
+    url: string,
+    release: InstallationOffer["release"],
+    progress: (completed: number, total?: number) => Effect.Effect<void>,
+  ) => Effect.gen(function* () {
+    const engineBaseUrl = resolveEngineBaseUrl(url, options.releaseBaseUrl)
+    const pendingEngine = Option.isSome(engineBaseUrl)
+      ? yield* planInferencePrestage(engineBaseUrl.value, release.version, options.dataDirectory)
+      : Option.none<PendingInferenceArtifact>()
+    const totalBytes = release.bytes + Option.match(pendingEngine, { onNone: () => 0, onSome: engine => engine.artifact.bytes })
+    if (Option.isSome(pendingEngine)) yield* progress(0, totalBytes)
+    const transfers = join(options.dataDirectory, "update-downloads")
+    yield* fs.makeDirectory(transfers, { recursive: true, mode: 0o700 })
+    const directory = yield* fs.makeTempDirectoryScoped({ directory: transfers, prefix: "desktop-update-" })
+    const downloaded = yield* downloadUpdateArtifact({
+      url,
+      destination: join(directory, updateInstallerFilename(yield* releaseTargetOf(options.metadata))),
+      release,
+      onProgress: Option.some(value => progress(value.acceptedBytes, totalBytes)),
+    })
+    if (Option.isSome(pendingEngine)) {
+      yield* prestageInferenceArtifact(
+        release.version,
+        pendingEngine.value,
+        completedBytes => progress(release.bytes + completedBytes, totalBytes),
+      )
+    }
+    return downloaded.destination
+  }).pipe(
+    Effect.tapError(error => Effect.logWarning(`Update download failed for Magnitude ${release.version}.`, error)),
+    Effect.mapError(error => new ApplicationUpdateFailed({
+      message: error._tag !== "ArtifactDownloadError" || error.phase === "filesystem"
+        ? `Could not save the download of Magnitude ${release.version}. Check that the disk has free space and that Magnitude can write to ${options.dataDirectory}.`
+        : error.phase === "integrity"
+          ? `The download of Magnitude ${release.version} did not match its signed size and checksum, so it was not installed.`
+          : `Could not download Magnitude ${release.version} ${explainRequestFailure(error, url)}`,
+    })),
+    Effect.provideService(FileSystem.FileSystem, fs),
+    Effect.provideService(Path.Path, path),
+    Effect.provide(httpClientLayer),
+  )
+
   return ApplicationUpdateSource.of({
-    check: reason => Effect.gen(function* () {
+    check: (reason, checkOptions) => Effect.gen(function* () {
       const outcome = yield* store.outcome.pipe(Effect.orElseSucceed(() => Option.none()))
       const hardware = yield* hardwareSource.current
-      const candidate = yield* checkHostedUpdate(options, { reason, outcome, hardware })
+      const candidate = yield* checkHostedUpdate(options, {
+        reason,
+        ...(checkOptions?.pinned ? { pinned: true } : {}),
+        outcome,
+        hardware,
+      })
       if (Option.isSome(outcome)) yield* store.markOutcomeReported.pipe(Effect.ignore)
       return candidate
     }).pipe(
-      Effect.mapError(() => new ApplicationUpdateFailed({ message: "Could not check for updates." })), Effect.provide(FetchHttpClient.layer),
+      Effect.tapError(error => Effect.logWarning("Application update check failed.", error)),
+      Effect.mapError(error => new ApplicationUpdateFailed({ message: `Could not check for updates ${explainHostedUpdateFailure(error, options.origin)}` })), Effect.provide(httpClientLayer),
     ),
-    download: (candidate, progress) => Effect.gen(function* () {
-      const url = yield* resolveHostedDownload({ ...options, release: candidate })
-      const engineBaseUrl = resolveEngineBaseUrl(String(url), options.releaseBaseUrl)
-      const pendingEngine = Option.isSome(engineBaseUrl)
-        ? yield* planInferencePrestage(engineBaseUrl.value, candidate.version, options.dataDirectory)
-        : Option.none<PendingInferenceArtifact>()
-      const totalBytes = candidate.bytes + Option.match(pendingEngine, { onNone: () => 0, onSome: engine => engine.artifact.bytes })
-      if (Option.isSome(pendingEngine)) yield* progress(0, totalBytes)
-      const transfers = join(options.dataDirectory, "update-downloads")
-      yield* fs.makeDirectory(transfers, { recursive: true, mode: 0o700 })
-      const directory = yield* fs.makeTempDirectoryScoped({ directory: transfers, prefix: "desktop-update-" })
-      const downloaded = yield* downloadUpdateArtifact({
-        url, destination: join(directory, updateInstallerFilename(yield* releaseTargetOf(options.metadata))),
-        release: candidate,
-        onProgress: Option.some(value => progress(value.acceptedBytes, totalBytes)),
-      })
-      if (Option.isSome(pendingEngine)) {
-        yield* prestageInferenceArtifact(
-          candidate.version,
-          pendingEngine.value,
-          completedBytes => progress(candidate.bytes + completedBytes, totalBytes),
-        )
-      }
-      return downloaded.destination
-    }).pipe(Effect.mapError(error => new ApplicationUpdateFailed({ message: error._tag === "ArtifactDownloadError" && error.phase === "integrity"
-      ? `The download of Magnitude ${candidate.version} did not match its signed size and checksum, so it was not installed.`
-      : `Could not download Magnitude ${candidate.version}.` })), Effect.provideService(FileSystem.FileSystem, fs), Effect.provideService(Path.Path, path), Effect.provide(FetchHttpClient.layer)),
+    download: (candidate, progress) => resolveHostedDownload({ ...options, release: candidate }).pipe(
+      Effect.provide(httpClientLayer),
+      Effect.tapError(error => Effect.logWarning(`Could not resolve download URL for Magnitude ${candidate.version}.`, error)),
+      Effect.mapError(error => new ApplicationUpdateFailed({ message: `Could not download Magnitude ${candidate.version} ${explainHostedUpdateFailure(error, options.origin)}` })),
+      Effect.flatMap(url => downloadFromUrl(String(url), candidate, progress)),
+    ),
+    resolveVersion: version => Effect.gen(function* () {
+      const target = yield* releaseTargetOf(options.metadata).pipe(
+        Effect.mapError(() => new ApplicationUpdateFailed({ message: "Could not determine the installation target." })),
+      )
+      return yield* fetchInstallationOffer({
+        origin: options.origin,
+        target,
+        selector: { _tag: "Version", version },
+        trustedPublishers: options.trustedPublishers,
+        userAgent: options.userAgent,
+      }).pipe(Effect.mapError(error => new ApplicationUpdateFailed({ message: error.message })))
+    }).pipe(Effect.provide(httpClientLayer)),
+    downloadOffer: (offer, progress) => downloadFromUrl(offer.download, offer.release, progress),
+    listVersions: Effect.gen(function* () {
+      const target = yield* releaseTargetOf(options.metadata).pipe(
+        Effect.mapError(() => new ApplicationUpdateFailed({ message: "Could not determine the installation target." })),
+      )
+      const channel = releaseChannelOf(options.metadata.version)
+      return yield* fetchAvailableVersions({
+        origin: options.origin,
+        target,
+        channel: channel === "unknown" ? "stable" : channel,
+        userAgent: options.userAgent,
+      }).pipe(Effect.mapError(error => new ApplicationUpdateFailed({ message: error.message })))
+    }).pipe(Effect.provide(httpClientLayer)),
     stage,
   })
 })

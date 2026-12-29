@@ -3,8 +3,9 @@ use magnitude_artifacts::{
     gguf::{Array, ByteOrder, Directory, Encoding, Metadata, Scalar, TensorDescriptor, Value},
 };
 use magnitude_family_contracts::{
-    HistoryReads, Operator, ResidualForm, Selection,
+    HistoryReads, ModelFamily, Operator, ResidualForm, Selection, SublayerIndex, TapPoint,
 };
+use magnitude_family_qwen4exp::Qwen4ExpFamily;
 
 fn u32_meta(name: &str, v: u64) -> Metadata {
     Metadata {
@@ -322,4 +323,101 @@ fn qwen4_dense_with_qsa_and_unselected_mtp_heads_are_accepted() {
             Operator::DenseFfn(_)
         ));
     }
+}
+
+#[test]
+fn qwen4exp_layer_entry_maps_completed_layer_ids_to_next_entry_or_exit() {
+    let dir = synthetic_qwen4_dense(false, false, None);
+    let def = magnitude_family_qwen4exp::inspect_components(&dir, None, identity()).unwrap();
+    // 2 decoder blocks (indices 0 and 1): completed layer 0 enters block 1,
+    // completed layer 1 (and explicit block count 2) tap Exit, and 3 errors.
+    assert_eq!(
+        Qwen4ExpFamily.layer_entry(&def, 0).unwrap(),
+        TapPoint::Sublayer(SublayerIndex { block: 1, sublayer: 0 })
+    );
+    assert_eq!(Qwen4ExpFamily.layer_entry(&def, 1).unwrap(), TapPoint::Exit);
+    assert_eq!(Qwen4ExpFamily.layer_entry(&def, 2).unwrap(), TapPoint::Exit);
+    assert!(Qwen4ExpFamily.layer_entry(&def, 3).is_err());
+}
+
+#[test]
+fn custom_prediction_package_without_unsloth_flag_and_with_target_ple_metadata_binds() {
+    let target_dir = synthetic_qwen4_dense(true, false, None);
+    let target = magnitude_family_qwen4exp::inspect_components(&target_dir, None, identity())
+        .expect("target inspects");
+
+    // Extract a standalone MTP package from the trailing prediction block WITHOUT Unsloth's
+    // proprietary `qwen4exp.nextn_shared_target_tensors` key, while retaining target PLE and
+    // vocab_size metadata keys that custom extractors copy from the target header.
+    let mut draft = synthetic_qwen4_dense(true, false, Some(0));
+    draft
+        .tensors
+        .retain(|tensor| tensor.name.starts_with("blk.2."));
+    draft
+        .metadata
+        .push(u32_meta("qwen4exp.embedding_length_per_layer_input", 1024));
+    draft
+        .metadata
+        .push(u64_arr("qwen4exp.ple.layers", vec![1]));
+    draft
+        .metadata
+        .push(u32_meta("qwen4exp.ple.ngram_size", 3));
+    draft
+        .metadata
+        .push(u32_meta("qwen4exp.vocab_size", target.decoder.vocabulary));
+
+    let head = magnitude_family_qwen4exp::inspect_head(&draft, &target)
+        .expect("custom MTP drafter sharing target tables without Unsloth flag must bind");
+    assert_eq!(
+        head.component,
+        magnitude_family_contracts::HeadComponent::Draft
+    );
+
+    // Explicit `nextn_shared_target_tensors = true` (Unsloth convention) still binds.
+    let mut unsloth = draft.clone();
+    unsloth.metadata.push(Metadata {
+        name: "qwen4exp.nextn_shared_target_tensors".into(),
+        value: Value::Scalar(Scalar::Bool(true)),
+    });
+    assert!(magnitude_family_qwen4exp::inspect_head(&unsloth, &target).is_ok());
+
+    // Explicit `nextn_shared_target_tensors = false` is refused with a clear mismatch.
+    let mut explicit_false = draft.clone();
+    explicit_false.metadata.push(Metadata {
+        name: "qwen4exp.nextn_shared_target_tensors".into(),
+        value: Value::Scalar(Scalar::Bool(false)),
+    });
+    let err = magnitude_family_qwen4exp::inspect_head(&explicit_false, &target)
+        .expect_err("explicit nextn_shared_target_tensors = false must be rejected");
+    assert!(
+        err.to_string().contains("nextn_shared_target_tensors"),
+        "unexpected error: {err}"
+    );
+
+    // Bundling token_embd.weight or output.weight is refused as non-shared.
+    let mut bundled = draft.clone();
+    bundled
+        .tensors
+        .push(tensor("token_embd.weight", &[target.decoder.vocabulary, target.decoder.hidden]));
+    let err = magnitude_family_qwen4exp::inspect_head(&bundled, &target)
+        .expect_err("MTP drafter bundling token_embd.weight must be rejected");
+    assert!(
+        err.to_string().contains("token_embd.weight"),
+        "unexpected error: {err}"
+    );
+
+    // Mismatched vocab_size is refused.
+    let mut bad_vocab = draft.clone();
+    bad_vocab
+        .metadata
+        .retain(|entry| entry.name != "qwen4exp.vocab_size");
+    bad_vocab
+        .metadata
+        .push(u32_meta("qwen4exp.vocab_size", target.decoder.vocabulary + 1));
+    let err = magnitude_family_qwen4exp::inspect_head(&bad_vocab, &target)
+        .expect_err("MTP drafter with different vocab_size must be rejected");
+    assert!(
+        err.to_string().contains("vocabulary"),
+        "unexpected error: {err}"
+    );
 }

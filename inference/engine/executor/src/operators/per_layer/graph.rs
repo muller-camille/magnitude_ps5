@@ -178,6 +178,7 @@ pub(crate) struct PerLayerEntryPorts {
     pub norm: NativePort,
     /// The operand an absent scale or bound port binds.
     pub absent: NativePort,
+    pub rht: NativePort,
     /// The projection's second-level scale (`WeightPlan::scale_extent`),
     /// where it has one.
     pub projection_scale: Option<NativePort>,
@@ -207,14 +208,20 @@ pub(crate) fn per_layer_entry<'a, G: GraphDraft + 'a>(
             .map(|extent| graph.port(Element::f32(), std::slice::from_ref(extent)))
             .transpose()
     };
-    let projection_scale = operand(&projection.scale)?;
+    let projection_scale_dim = match projection.scale.as_deref() {
+        Some([extent]) => Some(extent.clone()),
+        Some(other) => return Err(format!("per-layer projection scale expects 1D shape, got {other:?}").into()),
+        None => None,
+    };
+    let projection_scale = operand(&projection_scale_dim)?;
     let projection_bound = operand(&projection.bound)?;
     let none = || Dim::from(0);
     let (scale_extent, bound_extent) =
-        (projection.scale.clone().unwrap_or_else(none), projection.bound.clone().unwrap_or_else(none));
+        (projection_scale_dim.unwrap_or_else(none), projection.bound.clone().unwrap_or_else(none));
     let projection = graph.weight_port(projection.resident, &projection.shape)?;
     let norm = graph.weight_port(norm.resident, &norm.shape)?;
     let absent = graph.port(Element::f32(), &[0])?;
+    let rht = graph.port(Element::i32(), &[0, 0])?;
     let hidden = graph.port(Element::f32(), &[rows.clone(), width.clone()])?;
     let table_dimensions = [("B", Dim::from(1)), ("N", rows.clone()), ("K", channels.clone())];
     let gathered = match entries.table {
@@ -242,12 +249,14 @@ pub(crate) fn per_layer_entry<'a, G: GraphDraft + 'a>(
                 ("N", channels.clone()),
                 ("WS", scale_extent),
                 ("WB", bound_extent),
+                ("RHT", Dim::from(0u64)),
             ],
             project_rows::WorkflowArgs {
                 source: (&rounded.reshape(&[rows.clone(), width.clone()])).into(),
                 weight: projection.tensor().into(),
                 weight_scale: projection_scale.as_ref().unwrap_or(&absent).tensor().into(),
                 weight_bound: projection_bound.as_ref().unwrap_or(&absent).tensor().into(),
+                rht: rht.tensor().into(),
             },
         )?
         .value;
@@ -302,6 +311,7 @@ pub(crate) fn per_layer_entry<'a, G: GraphDraft + 'a>(
         projection,
         norm,
         absent,
+        rht,
         projection_scale,
         projection_bound,
     })
@@ -397,6 +407,9 @@ pub(crate) fn per_layer<'a, G: GraphDraft + 'a>(
                 gate_scale: (&weights.gate.scale.tensor).into(),
             },        )?
         .value;
+    let PostNorm::Scaled { epsilon, scale } = *tail else {
+        return Err("per-layer conditioning does not admit a gated post-norm tail".into());
+    };
     post_norm(
         graph,
         entries.output,
@@ -411,6 +424,8 @@ pub(crate) fn per_layer<'a, G: GraphDraft + 'a>(
             inputs: width.clone(),
             outputs: hidden.clone(),
         },
-        tail,
+        epsilon.f32(),
+        scale.f32(),
+        0,
     )
 }

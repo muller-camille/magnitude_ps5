@@ -2,7 +2,6 @@ import { ServingUsageRequest, ServingUsageSnapshot } from "../schemas/serving-us
 import { Rpc } from "@effect/rpc"
 import { replaySafe, atMostOnce } from "../transport/recovery"
 import { Option, Schema } from "effect"
-import { ProviderIdSchema } from "@magnitudedev/ai/provider/model"
 import { OpenAiModelsResponse } from "@magnitudedev/icn-protocol/schemas"
 import {
   CustomModelMutationError,
@@ -10,8 +9,6 @@ import {
   LocalModelMutationFailed,
   ModelCandidateError,
   ModelLocationError,
-  ModelPreferenceMutationFailed,
-  ModelSlotUpdateError,
   ModelVersionNotRunnable,
   ServableModelsUnavailable,
 } from "../errors"
@@ -20,9 +17,13 @@ import {
   AddedModelSchema,
   CandidateInspectionUpdateSchema,
   CandidateInspectionSchema,
+  ContextCandidatesResponseSchema,
+  ContextChoiceSchema,
+  ContextTargetSchema,
   DrafterCandidateSchema,
   DrafterChoiceSchema,
   DrafterTargetSchema,
+  DrafterWithheldReasonSchema,
   HuggingFaceRepositoryCheckSchema,
   HuggingFaceRepositoryIdSchema,
   HuggingFaceSearchQuerySchema,
@@ -34,12 +35,8 @@ import {
   ModelLocationSchema,
   ModelCatalogStateSchema,
   CountryCodeSchema,
-  ModelLoadPlanSchema,
   RecommendationsSchema,
-  ModelSlotsStateSchema,
-  ProviderModelIdentitySchema,
-  SlotIdSchema,
-  SlotSelectionSchema,
+  SamplingDefaultsSchema,
 } from "../schemas/model-state"
 
 const GetServingUsage = Rpc.make("GetServingUsage", { payload: ServingUsageRequest, success: ServingUsageSnapshot }).pipe(replaySafe)
@@ -67,45 +64,17 @@ const GetRecommendations = Rpc.make("GetRecommendations", {
   success: RecommendationsSchema,
 }).pipe(replaySafe)
 
-const GetSlots = Rpc.make("GetModelSlots", {
-  payload: Schema.Struct({}),
-  success: ModelSlotsStateSchema,
-}).pipe(replaySafe)
-
 const GetLocalEnvironment = Rpc.make("GetLocalInferenceEnvironment", {
   payload: Schema.Struct({}),
   success: LocalInferenceHardwareSchema,
 }).pipe(replaySafe)
 
-const RefreshCatalog = Rpc.make("RefreshModelCatalog", {
-  payload: Schema.Struct({
-    providerId: Schema.optionalWith(ProviderIdSchema, { as: "Option", exact: true }),
-  }),
-  success: Schema.Struct({}),
-  error: Schema.Never,
-}).pipe(atMostOnce)
-
-const AssignSlot = Rpc.make("AssignModelSlot", {
-  payload: Schema.Struct({ slotId: SlotIdSchema, selection: SlotSelectionSchema }),
-  success: Schema.Struct({}),
-  error: ModelSlotUpdateError,
-}).pipe(replaySafe)
-
-const ClearSlot = Rpc.make("ClearModelSlot", {
-  payload: Schema.Struct({ slotId: SlotIdSchema }),
-  success: Schema.Struct({}),
-  error: ModelSlotUpdateError,
-}).pipe(replaySafe)
-
-const SetFavorite = Rpc.make("SetModelFavorite", {
-  payload: Schema.Struct({ model: ProviderModelIdentitySchema, favorite: Schema.Boolean }),
-  success: Schema.Struct({}),
-  error: ModelPreferenceMutationFailed,
-}).pipe(replaySafe)
-
 /** A catalog model not yet on this computer that needs more memory than it can provide is refused (ModelVersionNotRunnable). */
 const SyncLocalModel = Rpc.make("SyncLocalModel", {
-  payload: Schema.Struct({ modelId: ModelIdSchema }),
+  payload: Schema.Struct({
+    modelId: ModelIdSchema,
+    context: Schema.optionalWith(ContextChoiceSchema, { as: "Option", exact: true }),
+  }),
   success: Schema.Struct({ outcome: LocalModelSyncOutcomeSchema }),
   error: Schema.Union(LocalInferenceError, ModelVersionNotRunnable),
 }).pipe(atMostOnce)
@@ -158,24 +127,6 @@ const StopLocalModel = Rpc.make("StopLocalModel", {
   error: LocalInferenceError,
 }).pipe(atMostOnce)
 
-const LoadSlot = Rpc.make("LoadModelSlot", {
-  payload: Schema.Struct({ slotId: SlotIdSchema }),
-  success: Schema.Struct({}),
-  error: LocalInferenceError,
-}).pipe(atMostOnce)
-
-const StopSlot = Rpc.make("StopModelSlot", {
-  payload: Schema.Struct({ slotId: SlotIdSchema }),
-  success: Schema.Struct({}),
-  error: LocalInferenceError,
-}).pipe(atMostOnce)
-
-const PreviewSlotLoad = Rpc.make("PreviewModelSlotLoad", {
-  payload: Schema.Struct({ slotId: SlotIdSchema }),
-  success: ModelLoadPlanSchema,
-  error: LocalInferenceError,
-}).pipe(replaySafe)
-
 const optional = <A, I, R>(schema: Schema.Schema<A, I, R>) =>
   Schema.optionalWith(schema, { as: "Option", exact: true })
 
@@ -198,7 +149,8 @@ const SearchHuggingFaceModels = Rpc.make("SearchHuggingFaceModels", {
 /**
  * What a repository search listed holds on this machine: its model file's header, then the version its inspection
  * would recommend. `architecture` is the one the search listed, which decides only when the header can't be read;
- * `restricted` is whether it listed the repository as gated or private.
+ * `restricted` is whether it listed the repository as gated or private; `background` marks idle prewarming checks
+ * that yield to interactive and catalog work.
  */
 const CheckHuggingFaceRepository = Rpc.make("CheckHuggingFaceRepository", {
   payload: Schema.Struct({
@@ -206,6 +158,7 @@ const CheckHuggingFaceRepository = Rpc.make("CheckHuggingFaceRepository", {
     commit: NonEmptyString,
     architecture: optional(NonEmptyString),
     restricted: Schema.Boolean,
+    background: Schema.optional(Schema.Boolean),
   }),
   success: HuggingFaceRepositoryCheckSchema,
   error: ModelCandidateError,
@@ -247,6 +200,15 @@ const ListDrafterCandidates = Rpc.make("ListDrafterCandidates", {
   error: ModelCandidateError,
 }).pipe(replaySafe)
 
+/** Context rungs for a model or candidate, assessed from its native limit down to 4K. */
+const ListContextRungs = Rpc.make("ListContextRungs", {
+  payload: Schema.Struct({
+    target: ContextTargetSchema,
+  }),
+  success: ContextCandidatesResponseSchema,
+  error: ModelCandidateError,
+}).pipe(replaySafe)
+
 const ListModelLocations = Rpc.make("ListModelLocations", {
   payload: Schema.Struct({}),
   success: Schema.Struct({ locations: Schema.Array(ModelLocationSchema) }),
@@ -265,6 +227,7 @@ const AddHuggingFaceModel = Rpc.make("AddHuggingFaceModel", {
     revision: optional(NonEmptyString),
     version: optional(NonEmptyString),
     drafter: DrafterChoiceSchema,
+    context: optional(ContextChoiceSchema),
     force: Schema.Boolean,
   }),
   success: AddedModelSchema,
@@ -274,7 +237,32 @@ const AddHuggingFaceModel = Rpc.make("AddHuggingFaceModel", {
 /** Adds, changes, or turns off a custom model's drafter; downloads only the drafter when needed. */
 const SetModelDrafter = Rpc.make("SetModelDrafter", {
   payload: Schema.Struct({ modelId: ModelIdSchema, drafter: DrafterChoiceSchema }),
-  success: Schema.Struct({ drafter: optional(DrafterCandidateSchema), drafterDownloadStarted: Schema.Boolean }),
+  success: Schema.Struct({
+    drafter: optional(DrafterCandidateSchema),
+    drafterDownloadStarted: Schema.Boolean,
+    withheldReason: Schema.optional(DrafterWithheldReasonSchema),
+  }),
+  error: CustomModelMutationError,
+}).pipe(atMostOnce)
+
+/** Sets or resets a model's context window (Auto or Fixed rung in tokens). */
+const SetModelContext = Rpc.make("SetModelContext", {
+  payload: Schema.Struct({ modelId: ModelIdSchema, context: ContextChoiceSchema }),
+  success: Schema.Struct({ context: ContextChoiceSchema }),
+  error: CustomModelMutationError,
+}).pipe(atMostOnce)
+
+/** Reads a model's shared per-model sampling defaults (absent fields use engine defaults). */
+const GetModelSampling = Rpc.make("GetModelSampling", {
+  payload: Schema.Struct({ modelId: ModelIdSchema }),
+  success: Schema.Struct({ sampling: SamplingDefaultsSchema }),
+  error: CustomModelMutationError,
+}).pipe(replaySafe)
+
+/** Sets or resets a model's shared per-model sampling defaults across Chat, local API, and connected agents. */
+const SetModelSampling = Rpc.make("SetModelSampling", {
+  payload: Schema.Struct({ modelId: ModelIdSchema, sampling: SamplingDefaultsSchema }),
+  success: Schema.Struct({ sampling: SamplingDefaultsSchema }),
   error: CustomModelMutationError,
 }).pipe(atMostOnce)
 
@@ -313,12 +301,7 @@ export const Models = {
   listServableModels: ListServableModels,
   getCatalog: GetCatalog,
   getRecommendations: GetRecommendations,
-  getSlots: GetSlots,
   getLocalEnvironment: GetLocalEnvironment,
-  refreshCatalog: RefreshCatalog,
-  assignSlot: AssignSlot,
-  clearSlot: ClearSlot,
-  setFavorite: SetFavorite,
   syncLocalModel: SyncLocalModel,
   downloadModelPart: DownloadModelPart,
   cancelLocalModelSync: CancelLocalModelSync,
@@ -327,17 +310,18 @@ export const Models = {
   load: LoadLocalModel,
   stop: StopActiveLocalModel,
   stopModel: StopLocalModel,
-  loadSlot: LoadSlot,
-  stopSlot: StopSlot,
-  previewSlotLoad: PreviewSlotLoad,
   searchHuggingFaceModels: SearchHuggingFaceModels,
   checkHuggingFaceRepository: CheckHuggingFaceRepository,
   streamModelCandidateInspection: StreamModelCandidateInspection,
   inspectModelCandidate: InspectModelCandidate,
   listDrafterCandidates: ListDrafterCandidates,
+  listContextRungs: ListContextRungs,
   listModelLocations: ListModelLocations,
   addHuggingFaceModel: AddHuggingFaceModel,
   setModelDrafter: SetModelDrafter,
+  setModelContext: SetModelContext,
+  getModelSampling: GetModelSampling,
+  setModelSampling: SetModelSampling,
   hideModel: HideModel,
   unhideModel: UnhideModel,
   addModelFolder: AddModelFolder,

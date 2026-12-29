@@ -16,14 +16,18 @@ import {
 } from "@magnitudedev/storage"
 import { ModelIdSchema } from "@magnitudedev/acn-protocol"
 import {
+  configuredContextChoice,
   configuredDrafterChoice,
+  configuredSamplingDefaults,
   CustomModels,
   CustomModelsLive,
   isHidden,
   localModelsConfiguration,
   withCanonicalReferences,
+  withContextChoice,
   withDrafterChoice,
   withLocationEnabled,
+  withSamplingDefaults,
 } from "./custom-models"
 
 const local = "local:my-finetune-q4_k_m:9f2c1a7b3e04"
@@ -104,6 +108,80 @@ describe("local-models configuration snapshot", () => {
 
   it("sends hidden models to ICN, which lists them apart without assessing them", () => {
     expect(localModelsConfiguration(sampleConfig(), []).hidden).toEqual(["hf:owner/hidden/model.gguf"])
+  })
+
+  it("reads, writes, canonicalizes, and forwards per-model context choices", () => {
+    const id = ModelIdSchema.make("hf:owner/repo-GGUF/model-Q4_K_M.gguf")
+    const localId = ModelIdSchema.make(local)
+    const relabeled = ModelIdSchema.make("local:my-finetune-v2-q4_k_m:9f2c1a7b3e04")
+    const base = sampleConfig()
+    expect(configuredContextChoice(base, id)).toEqual({ _tag: "Auto" })
+    const pinned = withContextChoice(withContextChoice(base, id, { _tag: "Fixed", tokens: 24_576 }), localId, { _tag: "Fixed", tokens: 65_536 })
+    expect(configuredContextChoice(pinned, id)).toEqual({ _tag: "Fixed", tokens: 24_576 })
+    expect(configuredContextChoice(pinned, relabeled)).toEqual({ _tag: "Fixed", tokens: 65_536 })
+    expect(localModelsConfiguration(pinned, []).contexts).toEqual(Option.some([
+      { modelId: id, context: { _tag: "Fixed", tokens: 24_576 } },
+      { modelId: local, context: { _tag: "Fixed", tokens: 65_536 } },
+    ]))
+    const reset = withContextChoice(pinned, relabeled, { _tag: "Auto" })
+    expect(configuredContextChoice(reset, relabeled)).toEqual({ _tag: "Auto" })
+    expect(Object.keys(reset.contexts)).toEqual([id])
+    const renamed = withCanonicalReferences(pinned, (modelId) =>
+      Option.some(modelId.endsWith(":9f2c1a7b3e04") ? relabeled : ModelIdSchema.make(modelId)))
+    expect(renamed.contexts[relabeled]).toBe(65_536)
+  })
+
+  it("reads, writes, canonicalizes, and forwards per-model sampling defaults", () => {
+    const id = ModelIdSchema.make("hf:owner/repo-GGUF/model-Q4_K_M.gguf")
+    const localId = ModelIdSchema.make(local)
+    const relabeled = ModelIdSchema.make("local:my-finetune-v2-q4_k_m:9f2c1a7b3e04")
+    const base = sampleConfig()
+    expect(Option.isNone(configuredSamplingDefaults(base, id).temperature)).toBe(true)
+
+    const samplingA = {
+      temperature: Option.some(0.7),
+      topP: Option.none(),
+      topK: Option.some(40),
+      minP: Option.none(),
+      repetitionPenalty: Option.some(1.15),
+      presencePenalty: Option.none(),
+      frequencyPenalty: Option.none(),
+    }
+    const samplingLocal = {
+      temperature: Option.some(0.3),
+      topP: Option.some(0.85),
+      topK: Option.none(),
+      minP: Option.some(0.05),
+      repetitionPenalty: Option.none(),
+      presencePenalty: Option.some(0.2),
+      frequencyPenalty: Option.some(-0.1),
+    }
+    const configured = withSamplingDefaults(
+      withSamplingDefaults(base, id, samplingA),
+      localId,
+      samplingLocal,
+    )
+    expect(configuredSamplingDefaults(configured, id)).toEqual(samplingA)
+    expect(configuredSamplingDefaults(configured, relabeled)).toEqual(samplingLocal)
+    expect(localModelsConfiguration(configured, []).sampling).toEqual(Option.some([
+      { modelId: id, sampling: samplingA },
+      { modelId: local, sampling: samplingLocal },
+    ]))
+
+    const cleared = withSamplingDefaults(configured, relabeled, {
+      temperature: Option.none(),
+      topP: Option.none(),
+      topK: Option.none(),
+      minP: Option.none(),
+      repetitionPenalty: Option.none(),
+      presencePenalty: Option.none(),
+      frequencyPenalty: Option.none(),
+    })
+    expect(Object.keys(cleared.sampling)).toEqual([id])
+
+    const renamed = withCanonicalReferences(configured, (modelId) =>
+      Option.some(modelId.endsWith(":9f2c1a7b3e04") ? relabeled : ModelIdSchema.make(modelId)))
+    expect(renamed.sampling[relabeled]).toEqual(samplingLocal)
   })
 })
 

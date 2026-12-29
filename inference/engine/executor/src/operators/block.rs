@@ -36,25 +36,30 @@ use super::routed::fused_graph::{
     self as routed_graph, CheckedRoutedEntries, ExpertShape, RoutedGraphEntries, RoutedTopology,
 };
 use super::routed::graph::{
-    CheckedGeneralRoutedEntries, GeneralRoutedGraphEntries, GeneralRoutedLayer, GeneralRoutedTopology,
-    RoutedSum, general_pass, general_routed, split as general_split,
+    CheckedGeneralRoutedEntries, GeneralRoutedGraphEntries, GeneralRoutedLayer,
+    GeneralRoutedOptions, GeneralRoutedTailEntry, GeneralRoutedTopology, RoutedInput, RoutedSum,
+    RoutedTarget, UnifiedDecodeFront,
+    begin_shortcut_unified_decode as begin_routed_shortcut_unified_decode, general_pass,
+    general_routed, split as general_split,
 };
 use super::routed::split::{PassPorts, Split};
 use super::routed::streamed::{BankForm, BankNumbers, LayerBank, scratch_fill};
 use super::routed::ExpansionForm;
-use super::output::PostNorm;
+use super::output::{PostNorm, gated_post_norm_tail, post_norm_tail};
 use super::short_conv::graph::{
     CheckedShortConvEntries, ShortConvBlock, ShortConvGraphEntries, ShortConvTopology, short_conv,
 };
 use super::state_space::graph::{
     CheckedStateSpaceEntries, StateSpaceBlock, StateSpaceGraphEntries, StateSpaceTopology, state_space,
 };
-use super::streams::graph::{SiteEntry, StreamsEntries, join as stream_join, mix_site, sinkhorn_site};
+use super::streams::graph::{
+    SiteEntry, StreamsEntries, join as stream_join, mix_site, sinkhorn_site, static_site,
+    static_site_dual,
+};
 use super::streams::{ResidualCarry, SinkhornTopology, StreamsGeometry};
 use super::{
     FeedForward, InputForm, Join, Mixer, PairedBlock, SublayerInput, SublayerSource,
     attention as attention_operator, bank_component_index, dense_ffn, gated_delta,
-    post_norm_epsilon,
 };
 use crate::native::{AttestedFeedForward, AttestedMixer, OutputScales};
 use crate::programs::graph::{
@@ -80,8 +85,19 @@ use seismic::{
 
 /// The post-norm tail of a sublayer ending in `output`, at the layer's
 /// output `scale`; none of a residual tail.
-fn post_norm(output: &OutputForm, scale: f32) -> Option<PostNorm<f64>> {
-    post_norm_epsilon(output).map(|epsilon| PostNorm { epsilon, scale: f64::from(scale) })
+pub(crate) fn post_norm(output: &OutputForm, scale: f32) -> Option<PostNorm<f64>> {
+    match output {
+        OutputForm::PostNorm(norm) | OutputForm::ScaledPostNorm { norm, .. } => {
+            Some(PostNorm::Scaled {
+                epsilon: norm.epsilon,
+                scale: f64::from(scale),
+            })
+        }
+        OutputForm::GatedPostNorm { norm, .. } => Some(PostNorm::Gated {
+            epsilon: norm.epsilon,
+        }),
+        OutputForm::Residual | OutputForm::BlockCommit | OutputForm::Scatter => None,
+    }
 }
 
 /// A block's state ports and their per-launch controls: its attention
@@ -321,6 +337,7 @@ pub(crate) enum ReadTopology<R = Argument<f64>> {
     Norm,
     Mix { epsilon: R },
     Sinkhorn(SinkhornTopology<R>),
+    Static,
 }
 
 impl<R> Numbers<R> for ReadTopology<R> {
@@ -330,6 +347,7 @@ impl<R> Numbers<R> for ReadTopology<R> {
             Self::Norm => ReadTopology::Norm,
             Self::Mix { epsilon } => ReadTopology::Mix { epsilon: f(epsilon) },
             Self::Sinkhorn(mixing) => ReadTopology::Sinkhorn(mixing.map(&mut *f)),
+            Self::Static => ReadTopology::Static,
         }
     }
 }
@@ -346,6 +364,12 @@ impl ReadTopology<f64> {
                     .ok_or("a Sinkhorn sublayer source without Sinkhorn streams")?
                     .topology(),
             ),
+            SublayerSource::Static(_) => {
+                streams
+                    .and_then(StreamsGeometry::static_mix)
+                    .ok_or("a static sublayer source without static streams")?;
+                Self::Static
+            }
         })
     }
 }
@@ -475,6 +499,16 @@ pub(crate) struct SublayersTopology<R = Argument<f64>, T = Table> {
 }
 
 impl<R, T> SublayersTopology<R, T> {
+    /// Whether this block's feed-forward sublayer is a general routed MoE with
+    /// a pre-mixer shortcut input (`RoutedFfn::routed_input`).
+    pub(crate) fn has_shortcut_routed(&self) -> bool {
+        matches!(
+            &self.feed_forward,
+            Some((_, FeedForwardTopology::GeneralRouted(topology)))
+                if topology.form.shortcut_norm.is_some()
+        )
+    }
+
     /// It with its tables `f` of its own (`MixerTopology::tables`).
     pub(crate) fn tables<U>(self, mut f: impl FnMut(T) -> U) -> SublayersTopology<R, U> {
         let (read, mixer) = self.mixer;
@@ -563,8 +597,8 @@ impl<D: Clone> SublayersNumbers<D> {
 }
 
 /// What a sublayer reads of the residual, and how its output joins it
-/// (`SublayerGraph::read`).
-struct SublayerRead {
+/// (`SublayerGraph::read` or a fused pre-mixer dual static read).
+pub(crate) struct SublayerRead {
     input: WorkflowTensor,
     form: InputForm,
     join: Join,
@@ -775,8 +809,15 @@ impl BlockSublayers<'_> {
                             Ok::<_, GraphError>(SelectionSite {
                                 shape,
                                 scored,
-                                window_rows: u64::try_from(window.rows).map_err(|_| "indexer rows exceed u64")?,
-                                window_slab_rows: window.slab_rows,
+                                window: window
+                                    .map(|window| {
+                                        Ok::<_, GraphError>(PickedPlane {
+                                            rows: u64::try_from(window.rows)
+                                                .map_err(|_| "indexer rows exceed u64")?,
+                                            slab_rows: window.slab_rows,
+                                        })
+                                    })
+                                    .transpose()?,
                                 block_rows: u64::try_from(blocks.rows).map_err(|_| "indexer rows exceed u64")?,
                                 block_slab_rows: blocks.slab_rows,
                             })
@@ -856,12 +897,15 @@ impl BlockSublayers<'_> {
                         (FeedForwardTopology::Routed(topology), FeedForwardNumbers::Routed(numbers))
                     }
                     FeedForward::GeneralRouted(operator) => {
-                        if let Some(SublayerSource::Mix(_)) = sublayer.input {
-                            return Err("a general routed feed-forward over low-rank streams".into());
-                        }
-                        let shape =
-                            GeneralRoutedShape::of(hidden, operator).map_err(|error| error.to_string())?;
-                        let (topology, numbers) = general_split(load, scope, &shape, bank)?;
+                        let shape = GeneralRoutedShape::of_with_media(
+                            hidden,
+                            operator,
+                            load.vision().is_some(),
+                        )
+                        .map_err(|error| error.to_string())?;
+                        let post_norm = post_norm(sublayer.output, output_scales.feed_forward);
+                        let (topology, numbers) =
+                            general_split(load, scope, &shape, operator.input_basis, post_norm, bank)?;
                         (FeedForwardTopology::GeneralRouted(topology), FeedForwardNumbers::GeneralRouted(numbers))
                     }
                     FeedForward::Parallel(branches) => {
@@ -971,6 +1015,25 @@ pub(crate) struct SublayerGraph<'s, W: ?Sized> {
     pub weights: &'s W,
 }
 
+/// The mixer sublayer's result: updated residual carry, state/control ports,
+/// and (under low-rank gated hyper-connections) the `[rows, H]` mixed input
+/// produced by the mixer's hyper-connection site for draft tapping.
+pub(crate) struct MixerOutput {
+    pub carry: ResidualCarry<WorkflowTensor>,
+    pub state: BlockState,
+    pub mixed_input: Option<WorkflowTensor>,
+}
+
+/// The feed-forward sublayer's result: updated residual carry, optional
+/// streamed-bank step inputs, and (under low-rank gated hyper-connections)
+/// the `[rows, H]` mixed input produced by the feed-forward's hyper-connection
+/// site for draft tapping.
+pub(crate) struct FeedForwardOutput {
+    pub carry: ResidualCarry<WorkflowTensor>,
+    pub step_inputs: Option<crate::operators::routed::streamed::StepInputs>,
+    pub mixed_input: Option<WorkflowTensor>,
+}
+
 impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
     fn index(&self, sublayer: u32) -> SublayerIndex {
         SublayerIndex { block: self.block, sublayer }
@@ -1028,6 +1091,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                     epsilon.f32(),
                     true,
                     weights,
+                    constants,
                 )?;
                 let inject = site.inject.ok_or("a sublayer's mix site without inject values")?;
                 Ok(SublayerRead {
@@ -1061,6 +1125,111 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                     pre: site.pre,
                 })
             }
+            ReadTopology::Static => {
+                let geometry = self.streams_geometry()?;
+                let Some(SiteEntry::Static(entry)) = site else {
+                    return Err("a static mix site without static streams and their entries".into());
+                };
+                let site = static_site(
+                    graph,
+                    entry,
+                    self.weights,
+                    self.scope(sublayer),
+                    geometry.clone(),
+                    &hidden.rows,
+                    rows.clone(),
+                    weights,
+                    constants,
+                )?;
+                Ok(SublayerRead {
+                    input: site.input,
+                    form: read.form(),
+                    join: Join::streams(geometry, site.join, Some("M")),
+                    pre: None,
+                })
+            }
+        }
+    }
+
+    /// Fused pre-mixer static stream read (`W = 1, D = 1`) for a shortcut MoE
+    /// block: reads the mixer's `HyperConnectionRead`/`Write`/`Mix` and the
+    /// feed-forward's `ShortcutStreamRead` in a single pass over `hidden.rows`.
+    pub(crate) fn read_mixer_with_shortcut<'e, G: GraphDraft + 'e>(
+        &self,
+        graph: &mut G,
+        streams: StreamsEntries<'e, G>,
+        hidden: &ResidualCarry<WorkflowTensor>,
+        weights: &mut Vec<(WeightPort, NativePort)>,
+    ) -> Result<(SublayerRead, WorkflowTensor), GraphError> {
+        let (read, _) = self.topology.mixer;
+        if !matches!(read, ReadTopology::Static) {
+            return Err("fused mixer+shortcut static read requires Static mixer read topology".into());
+        }
+        let geometry = self.streams_geometry()?;
+        let static_entries = streams
+            .static_mix()
+            .ok_or("fused mixer+shortcut static read requires static stream entries")?;
+        let dual = static_site_dual(
+            graph,
+            static_entries.read_dual,
+            self.weights,
+            self.scope(0),
+            self.scope(1),
+            WeightKind::ShortcutStreamRead,
+            geometry.clone(),
+            &hidden.rows,
+            self.numbers.rows.clone(),
+            weights,
+        )?;
+        Ok((
+            SublayerRead {
+                input: dual.input,
+                form: read.form(),
+                join: Join::streams(geometry, dual.join, Some("M")),
+                pre: None,
+            },
+            dual.secondary,
+        ))
+    }
+
+    /// Hoist the unified 3-tier streamed decode front (`routed_select_streamed`,
+    /// `ffn_latent_down`, `site_request`, `routed_stage_host`) ahead of the
+    /// mixer for a shortcut MoE block.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_shortcut_unified_decode<'e, G: GraphDraft + 'e>(
+        &self,
+        graph: &mut G,
+        feed_forward: &mut FeedForwardGraph<'_, 'e, G>,
+        shortcut_input: &WorkflowTensor,
+        weights: &mut Vec<(WeightPort, NativePort)>,
+        constants: &mut Vec<GraphConstant>,
+        media_mask: Option<&WorkflowTensor>,
+    ) -> Result<Option<UnifiedDecodeFront>, GraphError> {
+        match (
+            &self.topology.feed_forward,
+            &self.numbers.feed_forward,
+            feed_forward.entries.as_ref(),
+        ) {
+            (
+                Some((_, FeedForwardTopology::GeneralRouted(topology))),
+                Some(FeedForwardNumbers::GeneralRouted(numbers)),
+                Some(FeedForwardEntries::GeneralRouted(entries)),
+            ) if topology.form.shortcut_norm.is_some() => begin_routed_shortcut_unified_decode(
+                graph,
+                entries,
+                feed_forward.bank.reborrow(),
+                topology,
+                numbers,
+                self.weights,
+                self.scope(1),
+                weights,
+                constants,
+                shortcut_input,
+                &self.numbers.rows,
+                self.topology.epsilon.f32(),
+                media_mask,
+            ),
+            _ => Ok(None),
         }
     }
 
@@ -1080,7 +1249,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                 join: Join::single(Some("M")),
                 pre: carry.pre.clone(),
             }),
-            ReadTopology::Mix { .. } | ReadTopology::Sinkhorn(_) => {
+            ReadTopology::Mix { .. } | ReadTopology::Sinkhorn(_) | ReadTopology::Static => {
                 let geometry = self.streams_geometry()?;
                 let join_values = join
                     .ok_or("a split streams back crosses no join values")?
@@ -1100,19 +1269,25 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
     /// state and control ports.
     /// `mixer`'s class scope where it keeps a bank: its request slots
     /// (`B`), which no other entry of the block reads by that name.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mixer<'e, G: GraphDraft + 'e>(
         &self,
         graph: &mut G,
         entries: MixerEntries<'e, G>,
         streams: Option<StreamsEntries<'e, G>>,
         carry: &ResidualCarry<WorkflowTensor>,
+        pre_read: Option<SublayerRead>,
         weights: &mut Vec<(WeightPort, NativePort)>,
         constants: &mut Vec<GraphConstant>,
-    ) -> Result<(ResidualCarry<WorkflowTensor>, BlockState), GraphError> {
+    ) -> Result<MixerOutput, GraphError> {
         let scope = self.scope(0);
         let planned = self.weights;
         let (read, ref mixer) = self.topology.mixer;
-        let SublayerRead { input: input_rows, form, join, pre } = self.read(graph, read, streams, 0, carry, weights, constants)?;
+        let SublayerRead { input: input_rows, form, join, pre } = match pre_read {
+            Some(pre_read) => pre_read,
+            None => self.read(graph, read, streams, 0, carry, weights, constants)?,
+        };
+        let mixed_input = matches!(read, ReadTopology::Mix { .. }).then(|| input_rows.clone());
         let hidden = &carry.rows;
         let input = SublayerInput { rows: &input_rows, form };
         let (mixed, block_state) = match (mixer, &self.numbers.mixer, entries) {
@@ -1126,7 +1301,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                     planned,
                     scope,
                     (topology, numbers),
-                    (form, true),
+                    (form, true, entries.fuses_indexer_query()),
                     None,
                     (&mut *weights, &mut *constants),
                 )?;
@@ -1180,7 +1355,11 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
             }
             _ => return Err("target block mixer and its kernel entries disagree".into()),
         };
-        Ok((ResidualCarry { rows: mixed, pre }, block_state))
+        Ok(MixerOutput {
+            carry: ResidualCarry { rows: mixed, pre },
+            state: block_state,
+            mixed_input,
+        })
     }
 
     /// The scope of the block's streamed routed layer and how it reads its
@@ -1283,11 +1462,13 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
         feed_forward: FeedForwardGraph<'_, 'e, G>,
         streams: Option<StreamsEntries<'e, G>>,
         carry: Option<ResidualCarry<WorkflowTensor>>,
+        routed_input: RoutedInput<'_>,
         weights: &mut Vec<(WeightPort, NativePort)>,
         constants: &mut Vec<GraphConstant>,
         split: Option<Split<'_>>,
         operand: Option<routed_graph::OperandOut<'_, G::Forms>>,
-    ) -> Result<(ResidualCarry<WorkflowTensor>, Option<crate::operators::routed::streamed::StepInputs>), GraphError> {
+        media_mask: Option<&WorkflowTensor>,
+    ) -> Result<FeedForwardOutput, GraphError> {
         let FeedForwardGraph { entries, bank } = feed_forward;
         let (planned, rows, scope) = (self.weights, &self.numbers.rows, self.scope(1));
         let epsilon = self.topology.epsilon.f32();
@@ -1304,7 +1485,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
         let (read, topology, entries) = match (&self.topology.feed_forward, entries) {
             (None, None) => {
                 let carry = carry.ok_or("a lone mixer block reads no residual carry")?;
-                return Ok((carry, None));
+                return Ok(FeedForwardOutput { carry, step_inputs: None, mixed_input: None });
             }
             (Some((read, topology)), Some(entries)) => (*read, topology, entries),
             _ => return Err("target block feed-forward and its kernel entries disagree".into()),
@@ -1320,6 +1501,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                 let read = read.unwrap_or(ReadTopology::Norm);
                 let SublayerRead { input: input_rows, form, join, pre } =
                     self.read(graph, read, streams, 1, carry, weights, constants)?;
+                let mixed_input = matches!(read, ReadTopology::Mix { .. }).then(|| input_rows.clone());
                 let output = dense(
                     graph,
                     entries,
@@ -1337,7 +1519,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                     epsilon,
                     post_norm.as_ref(),
                 )?;
-                return Ok((carried(output, pre), None));
+                return Ok(FeedForwardOutput { carry: carried(output, pre), step_inputs: None, mixed_input });
             }
             (
                 FeedForwardTopology::Routed(topology),
@@ -1352,6 +1534,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                 // input — only its `join` (and Sinkhorn `pre`), which the front
                 // already computed and crossed. Reusing them avoids running
                 // `stream_mix` twice per layer.
+                let is_combine = matches!(split, Some(Split::Combine(..)));
                 let SublayerRead { input: input_rows, form, join, pre } = match &mut split {
                     Some(Split::Combine(back, _)) => {
                         self.crossed_read(read, carry, back.crossing.join.as_ref(), back.crossing.pre.as_ref())?
@@ -1363,6 +1546,8 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                     }
                     None => self.read(graph, read, streams, 1, carry, weights, constants)?,
                 };
+                let mixed_input = (!is_combine && matches!(read, ReadTopology::Mix { .. }))
+                    .then(|| input_rows.clone());
                 let (output, sequence) = routed_graph::routed(
                     graph,
                     entries,
@@ -1381,47 +1566,226 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                     split,
                     operand,
                 )?;
-                return Ok((carried(output, pre), sequence));
+                return Ok(FeedForwardOutput { carry: carried(output, pre), step_inputs: sequence, mixed_input });
             }
             (
                 FeedForwardTopology::GeneralRouted(topology),
                 Some(FeedForwardNumbers::GeneralRouted(numbers)),
                 FeedForwardEntries::GeneralRouted(entries),
             ) => {
-                let routed = |graph: &mut G,
-                              weights: &mut Vec<(WeightPort, NativePort)>,
-                              constants: &mut Vec<GraphConstant>,
-                              input: Option<&WorkflowTensor>,
-                              sum| {
-                    general_routed(
-                        graph, entries, bank, topology, numbers, planned, scope, weights, constants, input, sum, rows,
-                        epsilon, split,
-                    )
-                };
                 return match read {
                     None | Some(ReadTopology::Norm) => {
-                        let (output, sequence) =
-                            routed(graph, weights, constants, carry.as_ref().map(|c| &c.rows), RoutedSum::Residual)?;
-                        let pre = carry.as_ref().and_then(|c| c.pre.clone());
-                        Ok((carried(output, pre), sequence))
-                    }
-                    // Over Sinkhorn streams the routed branch sums onto zeros (`RoutedSum::Branch`).
-                    Some(read @ ReadTopology::Sinkhorn(_)) => match &carry {
-                        Some(carry) => self.sinkhorn_branch(
+                        let sum = if topology.post_norm.is_some() {
+                            RoutedSum::Branch
+                        } else {
+                            RoutedSum::Residual
+                        };
+                        let (output, sequence) = general_routed(
                             graph,
-                            read,
-                            streams,
-                            carry,
+                            entries,
+                            bank,
+                            topology,
+                            numbers,
+                            planned,
+                            scope,
                             weights,
                             constants,
-                            front,
-                            |graph, weights, constants, input| {
-                                routed(graph, weights, constants, Some(input), RoutedSum::Branch)
+                            carry.as_ref().map(|c| &c.rows),
+                            RoutedTarget::Full(sum),
+                            rows,
+                            epsilon,
+                            GeneralRoutedOptions {
+                                input: routed_input,
+                                split,
+                                media_mask,
+                                ..Default::default()
                             },
-                        ),
+                        )?;
+                        let output = match (front, &topology.post_norm, entries.tail) {
+                            (true, _, _) | (false, None, None) => output,
+                            (
+                                false,
+                                Some(PostNorm::Scaled { epsilon, scale }),
+                                Some(GeneralRoutedTailEntry::PostNorm(entry)),
+                            ) => {
+                                let residual = &carry
+                                    .as_ref()
+                                    .ok_or("a post-norm general routed layer reads no residual carry")?
+                                    .rows;
+                                let norm = weight(graph, planned, scope, WeightKind::PostNorm, weights)?;
+                                let out_rows = GraphConstant::row_identity(graph, rows, Some("M"))?;
+                                let combined = post_norm_tail(
+                                    graph,
+                                    entry,
+                                    residual,
+                                    &output,
+                                    &norm,
+                                    out_rows.port().tensor(),
+                                    rows.clone(),
+                                    rows.clone(),
+                                    numbers.shape.hidden.clone(),
+                                    epsilon.f32(),
+                                    scale.f32(),
+                                )?;
+                                constants.push(out_rows);
+                                combined
+                            }
+                            (
+                                false,
+                                Some(PostNorm::Gated { epsilon }),
+                                Some(GeneralRoutedTailEntry::GatedPostNorm(entry)),
+                            ) => {
+                                let residual = &carry
+                                    .as_ref()
+                                    .ok_or("a gated post-norm general routed layer reads no residual carry")?
+                                    .rows;
+                                let norm = weight(graph, planned, scope, WeightKind::PostNorm, weights)?;
+                                let gate = weight(graph, planned, scope, WeightKind::ResidualScale, weights)?;
+                                let out_rows = GraphConstant::row_identity(graph, rows, Some("M"))?;
+                                let combined = gated_post_norm_tail(
+                                    graph,
+                                    entry,
+                                    residual,
+                                    &output,
+                                    &norm,
+                                    &gate,
+                                    out_rows.port().tensor(),
+                                    rows.clone(),
+                                    rows.clone(),
+                                    numbers.shape.hidden.clone(),
+                                    epsilon.f32(),
+                                )?;
+                                constants.push(out_rows);
+                                combined
+                            }
+                            _ => {
+                                return Err(
+                                    "general routed tail entries disagree with its post-norm tail".into(),
+                                );
+                            }
+                        };
+                        let pre = carry.as_ref().and_then(|c| c.pre.clone());
+                        Ok(FeedForwardOutput {
+                            carry: carried(output, pre),
+                            step_inputs: sequence,
+                            mixed_input: None,
+                        })
+                    }
+                    // Over Sinkhorn or static streams the routed branch sums onto zeros (`RoutedSum::Branch`).
+                    Some(read @ (ReadTopology::Sinkhorn(_) | ReadTopology::Static)) => match &carry {
+                        Some(carry) => {
+                            let (carry, step_inputs) = self.sinkhorn_branch(
+                                graph,
+                                read,
+                                streams,
+                                carry,
+                                weights,
+                                constants,
+                                front,
+                                |graph, weights, constants, input| {
+                                    general_routed(
+                                        graph,
+                                        entries,
+                                        bank,
+                                        topology,
+                                        numbers,
+                                        planned,
+                                        scope,
+                                        weights,
+                                        constants,
+                                        Some(input),
+                                        RoutedTarget::Full(RoutedSum::Branch),
+                                        rows,
+                                        epsilon,
+                                        GeneralRoutedOptions {
+                                            input: routed_input,
+                                            split,
+                                            media_mask,
+                                            ..Default::default()
+                                        },
+                                    )
+                                },
+                            )?;
+                            Ok(FeedForwardOutput { carry, step_inputs, mixed_input: None })
+                        }
                         None => Err("a Sinkhorn general routed layer reads no residual carry".into()),
                     },
-                    Some(ReadTopology::Mix { .. }) => Err("a general routed feed-forward over low-rank streams".into()),
+                    Some(read @ ReadTopology::Mix { .. }) => {
+                        let carry = carry
+                            .as_ref()
+                            .ok_or("a low-rank general routed layer reads no residual carry")?;
+                        let mut split = split;
+                        let is_combine = matches!(split, Some(Split::Combine(..)));
+                        let sublayer_read = match &mut split {
+                            Some(Split::Combine(back, _)) => self.crossed_read(
+                                read,
+                                carry,
+                                back.crossing.join.as_ref(),
+                                back.crossing.pre.as_ref(),
+                            )?,
+                            Some(Split::Front(crossing)) => {
+                                let sublayer_read =
+                                    self.read(graph, read, streams, 1, carry, weights, constants)?;
+                                store_crossed_read(
+                                    graph,
+                                    &sublayer_read,
+                                    crossing.join.as_mut(),
+                                    crossing.pre.as_mut(),
+                                )?;
+                                sublayer_read
+                            }
+                            None => self.read(graph, read, streams, 1, carry, weights, constants)?,
+                        };
+                        let mixed_input = (!is_combine).then(|| sublayer_read.input.clone());
+                        let (output, step_inputs) = general_routed(
+                            graph,
+                            entries,
+                            bank,
+                            topology,
+                            numbers,
+                            planned,
+                            scope,
+                            weights,
+                            constants,
+                            (!is_combine).then_some(&sublayer_read.input),
+                            RoutedTarget::Full(RoutedSum::Branch),
+                            rows,
+                            epsilon,
+                            GeneralRoutedOptions {
+                                split,
+                                media_mask,
+                                ..Default::default()
+                            },
+                        )?;
+                        if front {
+                            return Ok(FeedForwardOutput {
+                                carry: carry.clone(),
+                                step_inputs,
+                                mixed_input,
+                            });
+                        }
+                        let entry = streams
+                            .ok_or("a low-rank join without its entry")?
+                            .join;
+                        let joined = stream_join(
+                            graph,
+                            entry,
+                            self.streams_geometry()?.clone(),
+                            &carry.rows,
+                            &output,
+                            sublayer_read
+                                .join
+                                .values
+                                .as_ref()
+                                .ok_or("a low-rank site without its join values")?,
+                            rows.clone(),
+                        )?;
+                        Ok(FeedForwardOutput {
+                            carry: ResidualCarry { rows: joined, pre: sublayer_read.pre },
+                            step_inputs,
+                            mixed_input,
+                        })
+                    }
                 };
             }
             (
@@ -1449,7 +1813,11 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                     epsilon,
                     split,
                 )?;
-                return Ok((carried(output, pre), sequence));
+                return Ok(FeedForwardOutput {
+                    carry: carried(output, pre),
+                    step_inputs: sequence,
+                    mixed_input: None,
+                });
             }
             _ => Err("target block feed-forward and its kernel entries disagree".into()),
         }
@@ -1483,8 +1851,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
             return Ok((carry.clone(), value));
         }
         let entry = streams
-            .and_then(|streams| streams.sinkhorn())
-            .ok_or("a Sinkhorn join without its entry")?
+            .ok_or("a streams join without its entry")?
             .join;
         let joined = stream_join(
             graph,
@@ -1552,6 +1919,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
         residual: WorkflowTensor,
         weights: &mut Vec<(WeightPort, NativePort)>,
         constants: &mut Vec<GraphConstant>,
+        media_mask: Option<&WorkflowTensor>,
     ) -> Result<(WorkflowTensor, Option<NGramStepPorts>), GraphError> {
         let (topology, numbers, entries) = match (&self.topology.ngram, &self.numbers.ngram, entries) {
             (None, None, None) => return Ok((residual, None)),
@@ -1569,6 +1937,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
             constants,
             &residual,
             block.bank.as_ref().map(|bank| &bank.controls),
+            media_mask,
         )?;
         let NGramPorts { bank, step, controls } = ports;
         block.join_ngram(bank, controls)?;

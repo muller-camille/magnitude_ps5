@@ -10,8 +10,8 @@ use super::DenseBesideRouted;
 use crate::native::ParallelKernels;
 use crate::operators::dense_ffn::graph::DenseNumbers;
 use crate::operators::routed::graph::{
-    CheckedGeneralRoutedEntries, GeneralRoutedGraphEntries, GeneralRoutedLayer, GeneralRoutedTopology, RoutedSum,
-    general_routed,
+    CheckedGeneralRoutedEntries, GeneralRoutedGraphEntries, GeneralRoutedLayer,
+    GeneralRoutedOptions, GeneralRoutedTopology, RoutedSum, RoutedTarget, general_routed,
 };
 use crate::operators::routed::{ExpansionForm, split::Split, streamed::LayerBank};
 use crate::operators::scalar;
@@ -70,7 +70,14 @@ pub(crate) fn split<G: GraphDraft>(
     let [dense_scope, routed_scope] = DenseBesideRouted::scopes(sublayer);
     let (expansion, dense) = crate::operators::dense_ffn::graph::split(load, dense_scope, &branches.dense.up)?;
     let shape = GeneralRoutedShape::of(hidden, branches.routed).map_err(|error| error.to_string())?;
-    let (routed_topology, routed) = crate::operators::routed::graph::split(load, routed_scope, &shape, bank)?;
+    let (routed_topology, routed) = crate::operators::routed::graph::split(
+        load,
+        routed_scope,
+        &shape,
+        branches.routed.input_basis,
+        None,
+        bank,
+    )?;
     Ok((
         ParallelTopology { dense: expansion, routed: routed_topology, scale: f64::from(scale) },
         ParallelNumbers { dense, routed },
@@ -172,10 +179,13 @@ pub(crate) fn parallel<'a, G: GraphDraft + 'a>(
         weights,
         constants,
         residual,
-        RoutedSum::Branch,
+        RoutedTarget::Full(RoutedSum::Branch),
         rows,
         epsilon,
-        split,
+        GeneralRoutedOptions {
+            split,
+            ..Default::default()
+        },
     )?;
     if front {
         return Ok((routed, sequence));
@@ -213,6 +223,7 @@ pub(crate) fn parallel<'a, G: GraphDraft + 'a>(
                     ("GB", gate.operands.bound.extent.clone()),
                     ("UB", up.operands.bound.extent.clone()),
                     ("LB", Dim::from(crate::operators::glu_limit_word(expansion.limit))),
+                    ("RHT", Dim::from(0u64)),
                 ],
             ]
             .concat(),
@@ -229,6 +240,7 @@ pub(crate) fn parallel<'a, G: GraphDraft + 'a>(
                 gate_bound: (&gate.operands.bound.tensor).into(),
                 up_bound: (&up.operands.bound.tensor).into(),
                 glu_limit: (&crate::operators::glu_limit(out_rows.port().tensor(), expansion.limit)).into(),
+                rht: (&crate::operators::rht_mode(out_rows.port().tensor(), 0)).into(),
             },
         )?
         .value;
@@ -242,12 +254,14 @@ pub(crate) fn parallel<'a, G: GraphDraft + 'a>(
                 ("N", hidden.clone()),
                 ("WS", down.operands.scale.extent.clone()),
                 ("WB", down.operands.bound.extent.clone()),
+                ("RHT", Dim::from(0u64)),
             ],
             project_rows::WorkflowArgs {
                 source: (&product).into(),
                 weight: (&down.weight).into(),
                 weight_scale: (&down.operands.scale.tensor).into(),
                 weight_bound: (&down.operands.bound.tensor).into(),
+                rht: (&crate::operators::rht_mode(out_rows.port().tensor(), 0)).into(),
             },
         )?
         .value;

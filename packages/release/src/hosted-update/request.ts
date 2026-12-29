@@ -57,6 +57,7 @@ export const UpdateRequestFields = Schema.Struct({
   distro_version: Schema.optionalWith(PlatformVersion, { as: "Option", exact: true }),
   owner: Schema.optionalWith(UpdateOwner, { as: "Option", exact: true }),
   reason: Schema.optionalWith(UpdateCheckReason, { as: "Option", exact: true }),
+  pinned: Schema.optionalWith(Schema.Literal("1"), { as: "Option", exact: true }),
   outcome: Schema.optionalWith(UpdateOutcomeKind, { as: "Option", exact: true }),
   outcome_version: Schema.optionalWith(Version, { as: "Option", exact: true }),
   outcome_reason: Schema.optionalWith(UpdateOutcomeReason, { as: "Option", exact: true }),
@@ -89,7 +90,7 @@ export const decodeUpdateRequest = (url: URL, nowSeconds: number) => Effect.gen(
   const request = yield* Schema.decodeUnknown(UpdateRequest)(fields, { onExcessProperty: "error" }).pipe(Effect.mapError(() => new InvalidUpdateRequest()))
   if (Math.abs(nowSeconds - request.ts) > 300) return yield* new ExpiredUpdateRequest()
   const compatible = request.os === "darwin" ? request.package === "mac-zip" || request.package === "cli-only"
-    : request.os === "windows" ? (request.package === "windows-exe" || request.package === "cli-only") && request.arch === "x64"
+    : request.os === "windows" ? request.package === "windows-exe" || request.package === "cli-only"
     : request.package === "cli-only" || Schema.is(LinuxInstallationKind)(request.package)
   if (!compatible) return yield* new InvalidUpdateRequest()
   return request

@@ -82,15 +82,15 @@ impl InProcessWorker {
 pub(super) struct Started {
     pub(super) process: InProcessWorker,
     pub(super) stdin: UnixStream,
-    pub(super) stdout: UnixStream,
+    pub(super) ipc_read: UnixStream,
     pub(super) stderr: UnixStream,
 }
 
 #[cfg(target_vendor = "sie")]
 impl From<Started> for super::BlockingChild {
     fn from(started: Started) -> Self {
-        let Started { process, stdin, stdout, stderr } = started;
-        Self { process, stdin, stdout, stderr }
+        let Started { process, stdin, ipc_read, stderr } = started;
+        Self { process, stdin, ipc_read, stderr }
     }
 }
 
@@ -102,7 +102,7 @@ pub(super) fn start(command: WorkerCommand) -> anyhow::Result<Started> {
     let (diagnostics, worker_diagnostics) =
         UnixStream::pair().context("failed to pair a worker's diagnostics")?;
     let kill = worker.try_clone().context("failed to share a worker's transport")?;
-    let stdout = host.try_clone().context("failed to share a worker's transport")?;
+    let ipc_read = host.try_clone().context("failed to share a worker's transport")?;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let thread = seismic::threads::spawn(format!("magnitude-{}-{id}", role.subcommand()), move || {
         // Held until the role ends: the host reads its end then.
@@ -125,7 +125,7 @@ pub(super) fn start(command: WorkerCommand) -> anyhow::Result<Started> {
             transport: kill,
         },
         stdin: host,
-        stdout,
+        ipc_read,
         stderr: diagnostics,
     })
 }
@@ -143,7 +143,7 @@ mod tests {
     /// it, and its end stays observed.
     #[test]
     fn a_killed_worker_ends() {
-        let Started { mut process, stdin: _stdin, stdout: _stdout, mut stderr } = inference();
+        let Started { mut process, stdin: _stdin, ipc_read: _ipc_read, mut stderr } = inference();
         process.kill().unwrap();
         let status = process.wait().unwrap();
         assert!(status.success(), "a worker whose host is lost ends as a process would: {status}");
@@ -155,10 +155,10 @@ mod tests {
     /// A worker whose host dropped its ends ends, and each worker has its own id.
     #[test]
     fn a_worker_whose_host_is_gone_ends() {
-        let Started { mut process, stdin, stdout, .. } = inference();
+        let Started { mut process, stdin, ipc_read, .. } = inference();
         let other = inference();
         assert_ne!(process.id(), other.process.id());
-        drop((stdin, stdout, other));
+        drop((stdin, ipc_read, other));
         assert!(process.wait().unwrap().success());
     }
 }

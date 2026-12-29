@@ -48,6 +48,41 @@
 
 pub mod api;
 pub use backends::unmeasured_graph_cost;
+pub use seismic_cuda::{BatchOpKind, DirectExternalOp};
+pub use seismic_native_target::library::harden_process_dll_search;
+
+/// Quiesce any active GPU command queues before terminating the process via
+/// `libc::_exit`. On macOS, closes every Metal hold queue and drains every
+/// live `MTLCommandQueue` so no command buffer is still executing on AGX when
+/// the process exits; a no-op on other platforms.
+pub fn quiesce_for_process_exit() {
+    #[cfg(target_os = "macos")]
+    seismic_metal::quiesce_for_process_exit();
+}
+
+/// Live headroom reading of a discrete device's non-device-local host-tier
+/// heap (Vulkan GTT / WDDM shared heap, or Windows WDDM CUDA DXGI non-local
+/// segment), keeping submission headroom free:
+/// - `available`: additional bytes admissible before reaching `budget - reserve`.
+/// - `excess`: bytes by which live usage exceeds `budget - reserve` (`0` when
+///   within budget; nonzero when external budget tightened below live usage).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostTierHeadroom {
+    pub available: u64,
+    pub excess: u64,
+}
+
+/// Live local VRAM budget and remaining headroom for a discrete device store
+/// (Windows WDDM CUDA `DXGI_MEMORY_SEGMENT_GROUP_LOCAL` bounded by
+/// `cuMemGetInfo`, or Windows WDDM Vulkan `VK_EXT_memory_budget` over
+/// `DEVICE_LOCAL` heaps):
+/// - `budget`: the process's live local VRAM budget in bytes.
+/// - `left`: remaining unallocated headroom below `budget` in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeviceLocalHeadroom {
+    pub budget: u64,
+    pub left: u64,
+}
 /// What the process's large-page host backing came to (the host pages of
 /// host ranges whose granules are whole large pages, backed in them or not),
 /// and the time their backing took by phase.

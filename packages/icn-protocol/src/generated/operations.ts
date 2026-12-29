@@ -360,7 +360,7 @@ export const createAnthropicMessageOperation = {
       mediaType: "application/json",
     },
     {
-      status: 503,
+      status: 529,
       schema: S.suspend((): S.Schema<Schemas.ErrorEnvelope, Schemas.ErrorEnvelopeEncoded> => Schemas.ErrorEnvelope),
       mediaType: "application/json",
     },
@@ -685,6 +685,55 @@ export const getHardwareOperation = {
   ],
 } as const
 
+export const getHardwareDevicesOperation = {
+  operationId: "getHardwareDevices",
+  transport: "http",
+  method: "GET",
+  path: "/api/v1/hardware/devices",
+  group: "system",
+  successes: [
+    {
+      status: 200,
+      schema: S.suspend(
+        (): S.Schema<Schemas.HardwareDeviceSelection, Schemas.HardwareDeviceSelectionEncoded> =>
+          Schemas.HardwareDeviceSelection,
+      ),
+      mediaType: "application/json",
+    },
+  ],
+  errors: [
+    {
+      status: 500,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+  ],
+} as const
+
+export const getHardwareMemoryLimitsOperation = {
+  operationId: "getHardwareMemoryLimits",
+  transport: "http",
+  method: "GET",
+  path: "/api/v1/hardware/memory-limits",
+  group: "system",
+  successes: [
+    {
+      status: 200,
+      schema: S.suspend(
+        (): S.Schema<Schemas.HardwareMemoryLimits, Schemas.HardwareMemoryLimitsEncoded> => Schemas.HardwareMemoryLimits,
+      ),
+      mediaType: "application/json",
+    },
+  ],
+  errors: [
+    {
+      status: 500,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+  ],
+} as const
+
 export const getLocalModelsConfigurationOperation = {
   operationId: "getLocalModelsConfiguration",
   transport: "http",
@@ -727,6 +776,30 @@ export const getModelAssessmentsOperation = {
     },
   ],
   errors: [],
+} as const
+
+export const getModelIdleTimeoutOperation = {
+  operationId: "getModelIdleTimeout",
+  transport: "http",
+  method: "GET",
+  path: "/api/v1/residency/idle-timeout",
+  group: "system",
+  successes: [
+    {
+      status: 200,
+      schema: S.suspend(
+        (): S.Schema<Schemas.ModelIdleTimeout, Schemas.ModelIdleTimeoutEncoded> => Schemas.ModelIdleTimeout,
+      ),
+      mediaType: "application/json",
+    },
+  ],
+  errors: [
+    {
+      status: 500,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+  ],
 } as const
 
 export const getModelInstanceOperation = {
@@ -910,6 +983,57 @@ export const inspectModelCandidateOperation = {
   payload: S.suspend(
     (): S.Schema<Schemas.CandidateInspectionRequest, Schemas.CandidateInspectionRequestEncoded> =>
       Schemas.CandidateInspectionRequest,
+  ),
+  payloadMediaType: "application/json",
+  payloadRequired: true,
+} as const
+
+export const listContextCandidatesOperation = {
+  operationId: "listContextCandidates",
+  transport: "http",
+  method: "POST",
+  path: "/api/v1/candidates/contexts",
+  group: "candidates",
+  successes: [
+    {
+      status: 200,
+      schema: S.suspend(
+        (): S.Schema<Schemas.ContextCandidatesResponse, Schemas.ContextCandidatesResponseEncoded> =>
+          Schemas.ContextCandidatesResponse,
+      ),
+      mediaType: "application/json",
+    },
+  ],
+  errors: [
+    {
+      status: 400,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+    {
+      status: 404,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+    {
+      status: 409,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+    {
+      status: 422,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+    {
+      status: 500,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+  ],
+  payload: S.suspend(
+    (): S.Schema<Schemas.ContextCandidatesRequest, Schemas.ContextCandidatesRequestEncoded> =>
+      Schemas.ContextCandidatesRequest,
   ),
   payloadMediaType: "application/json",
   payloadRequired: true,
@@ -1265,6 +1389,120 @@ export const searchHuggingFaceModelsOperation = {
   payload: S.suspend(
     (): S.Schema<Schemas.HuggingFaceModelSearchRequest, Schemas.HuggingFaceModelSearchRequestEncoded> =>
       Schemas.HuggingFaceModelSearchRequest,
+  ),
+  payloadMediaType: "application/json",
+  payloadRequired: true,
+} as const
+
+export const setHardwareDevicesOperation = {
+  operationId: "setHardwareDevices",
+  transport: "http",
+  method: "PUT",
+  path: "/api/v1/hardware/devices",
+  group: "system",
+  successes: [
+    {
+      status: 200,
+      schema: S.suspend(
+        (): S.Schema<Schemas.HardwareDeviceSelection, Schemas.HardwareDeviceSelectionEncoded> =>
+          Schemas.HardwareDeviceSelection,
+      ),
+      mediaType: "application/json",
+    },
+  ],
+  errors: [
+    {
+      status: 400,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+    {
+      status: 409,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+    {
+      status: 500,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+  ],
+  payload: S.suspend(
+    (): S.Schema<Schemas.SetHardwareDevicesRequest, Schemas.SetHardwareDevicesRequestEncoded> =>
+      Schemas.SetHardwareDevicesRequest,
+  ),
+  payloadMediaType: "application/json",
+  payloadRequired: true,
+} as const
+
+export const setHardwareMemoryLimitsOperation = {
+  operationId: "setHardwareMemoryLimits",
+  transport: "http",
+  method: "PUT",
+  path: "/api/v1/hardware/memory-limits",
+  group: "system",
+  successes: [
+    {
+      status: 200,
+      schema: S.suspend(
+        (): S.Schema<Schemas.HardwareMemoryLimits, Schemas.HardwareMemoryLimitsEncoded> => Schemas.HardwareMemoryLimits,
+      ),
+      mediaType: "application/json",
+    },
+  ],
+  errors: [
+    {
+      status: 400,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+    {
+      status: 409,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+    {
+      status: 500,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+  ],
+  payload: S.suspend(
+    (): S.Schema<Schemas.HardwareMemoryLimits, Schemas.HardwareMemoryLimitsEncoded> => Schemas.HardwareMemoryLimits,
+  ),
+  payloadMediaType: "application/json",
+  payloadRequired: true,
+} as const
+
+export const setModelIdleTimeoutOperation = {
+  operationId: "setModelIdleTimeout",
+  transport: "http",
+  method: "PUT",
+  path: "/api/v1/residency/idle-timeout",
+  group: "system",
+  successes: [
+    {
+      status: 200,
+      schema: S.suspend(
+        (): S.Schema<Schemas.ModelIdleTimeout, Schemas.ModelIdleTimeoutEncoded> => Schemas.ModelIdleTimeout,
+      ),
+      mediaType: "application/json",
+    },
+  ],
+  errors: [
+    {
+      status: 400,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+    {
+      status: 500,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+  ],
+  payload: S.suspend(
+    (): S.Schema<Schemas.ModelIdleTimeout, Schemas.ModelIdleTimeoutEncoded> => Schemas.ModelIdleTimeout,
   ),
   payloadMediaType: "application/json",
   payloadRequired: true,

@@ -1,4 +1,4 @@
-//! Windows x64: `GlobalMemoryStatusEx`, the memory performance counters,
+//! Windows: `GlobalMemoryStatusEx`, the memory performance counters,
 //! the memory nodes' free pages, job-object memory limits, hard faults and
 //! the low-memory resource notification, each read through [`Sys`].
 //!
@@ -39,9 +39,11 @@ pub(crate) trait Sys {
     fn os_version(&self) -> OSVERSIONINFOW;
     /// The processor's identifying fields ([`super::cpu_identity`]):
     /// `GetNativeSystemInfo`'s architecture, count, level and revision with
-    /// CPUID's vendor, signature and feature, and brand leaves.
+    /// CPUID leaves on x86_64 or the `CentralProcessor\0` registry identity
+    /// (`CP 4000` / `MIDR_EL1` and `ProcessorNameString`) on aarch64.
     fn cpu_identity(&self) -> String;
-    /// Human-readable CPU brand string from CPUID extended leaves; none when
+    /// Human-readable CPU brand string (CPUID extended leaves on x86_64,
+    /// `CentralProcessor\0\ProcessorNameString` on aarch64); none when
     /// unavailable.
     fn cpu_brand(&self) -> Option<String>;
     /// The records `GetLogicalProcessorInformationEx(relationship)` writes,
@@ -77,6 +79,12 @@ pub(crate) trait Sys {
     /// (`seismic_threads::quota`, their one owner: `available_parallelism`,
     /// its affinity under a cgroup's CPU quota, or one).
     fn parallelism(&self) -> NonZeroUsize;
+    /// Additional virtual commit bytes Windows' active growable pagefiles can
+    /// expand by beyond their current on-disk sizes (from `PagingFiles` /
+    /// `ExistingPageFiles`, `FindFirstFileW`, and `GetDiskFreeSpaceExW`); zero
+    /// when pagefiles are disabled, fixed-size, at their ceiling, or
+    /// disk-constrained.
+    fn pagefile_expansion_room(&self, total_phys: u64) -> u64;
 }
 
 /// The running OS's readings.
@@ -85,6 +93,43 @@ pub(crate) struct LiveSys;
 /// The last OS error as the outcome of the read `what`.
 fn last_error<T>(what: &str) -> Option<T> {
     read(what, Err(std::io::Error::last_os_error()))
+}
+
+/// Maximum attempts for a Win32 size-then-fill buffer query that returns
+/// `ERROR_INSUFFICIENT_BUFFER` when the required size changes between calls
+/// (preventing an unbounded spin if the API persistently requests more space).
+const MAX_BUFFER_ATTEMPTS: usize = 8;
+
+/// Run a Win32 buffer-fill attempt with a bounded retry limit on
+/// `ERROR_INSUFFICIENT_BUFFER`.
+fn retry_insufficient_buffer<T>(
+    what: &str,
+    mut attempt_fn: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    let insufficient = ERROR_INSUFFICIENT_BUFFER as i32;
+    let mut last_error = std::io::Error::from_raw_os_error(insufficient);
+    for attempt in 1..=MAX_BUFFER_ATTEMPTS {
+        match attempt_fn() {
+            Ok(value) => return Ok(value),
+            Err(error) if error.raw_os_error() == Some(insufficient) => {
+                tracing::debug!(
+                    call = what,
+                    attempt,
+                    max_attempts = MAX_BUFFER_ATTEMPTS,
+                    "Win32 buffer query returned ERROR_INSUFFICIENT_BUFFER; retrying"
+                );
+                last_error = error;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    tracing::warn!(
+        call = what,
+        attempts = MAX_BUFFER_ATTEMPTS,
+        "Win32 buffer query persistently returned ERROR_INSUFFICIENT_BUFFER; aborting retry loop"
+    );
+    Err(last_error)
 }
 
 /// A Win32 call that answers on every Windows: `answered` true, or an
@@ -97,9 +142,104 @@ fn always(what: &str, answered: bool) {
     );
 }
 
-/// CPUID brand string (leaves `0x8000_0002..=0x8000_0004`), trimmed; none
-/// where the CPU does not support the extended brand leaves or on non-x86_64.
-fn cpuid_brand_string() -> Option<String> {
+#[cfg(target_arch = "aarch64")]
+mod aarch64_registry {
+    use std::ffi::c_void;
+
+    const HKEY_LOCAL_MACHINE: *mut c_void = -2147483646i32 as isize as *mut c_void;
+    const RRF_RT_REG_SZ: u32 = 2;
+    const RRF_RT_QWORD: u32 = 72;
+    const ERROR_SUCCESS: u32 = 0;
+    const CPU0_SUBKEY: &str = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0";
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: *mut c_void,
+            lpsubkey: *const u16,
+            lpvalue: *const u16,
+            dwflags: u32,
+            pdwtype: *mut u32,
+            pvdata: *mut c_void,
+            pcbdata: *mut u32,
+        ) -> u32;
+    }
+
+    fn encode_wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Reads `HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0\ProcessorNameString`.
+    pub(super) fn processor_name_string() -> Option<String> {
+        let subkey = encode_wide(CPU0_SUBKEY);
+        let value = encode_wide("ProcessorNameString");
+        let mut bytes = 0u32;
+        // SAFETY: querying the required byte count for a NUL-terminated subkey/value name.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut bytes,
+            )
+        };
+        if status != ERROR_SUCCESS || bytes == 0 {
+            return None;
+        }
+        let mut wide = vec![0u16; (bytes as usize).div_ceil(2)];
+        bytes = u32::try_from(wide.len().checked_mul(2)?).ok()?;
+        // SAFETY: `wide` holds `bytes` writable bytes for `RegGetValueW` to fill.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                wide.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let units = (bytes as usize / 2).min(wide.len());
+        let slice = &wide[..units];
+        let end = slice.iter().position(|&unit| unit == 0).unwrap_or(slice.len());
+        let text = String::from_utf16_lossy(&slice[..end]).trim().to_owned();
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Reads `HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0\CP 4000`
+    /// (Windows ARM64's cached `MIDR_EL1` system register value).
+    pub(super) fn midr_el1() -> Option<u64> {
+        let subkey = encode_wide(CPU0_SUBKEY);
+        let value = encode_wide("CP 4000");
+        let mut midr = 0u64;
+        let mut bytes = std::mem::size_of::<u64>() as u32;
+        // SAFETY: `midr` provides 8 writable bytes for a REG_QWORD value.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_QWORD,
+                std::ptr::null_mut(),
+                (&mut midr as *mut u64).cast(),
+                &mut bytes,
+            )
+        };
+        (status == ERROR_SUCCESS && bytes == std::mem::size_of::<u64>() as u32).then_some(midr)
+    }
+}
+
+/// Human-readable CPU brand string, trimmed: CPUID extended leaves
+/// (`0x8000_0002..=0x8000_0004`) on x86_64, `CentralProcessor\0\ProcessorNameString`
+/// on aarch64, or none when unavailable.
+fn cpu_brand_string() -> Option<String> {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         use std::arch::x86_64::__cpuid;
@@ -119,7 +259,11 @@ fn cpuid_brand_string() -> Option<String> {
         let text = String::from_utf8_lossy(&bytes[..end]).trim().to_owned();
         (!text.is_empty()).then_some(text)
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        aarch64_registry::processor_name_string()
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         None
     }
@@ -156,42 +300,72 @@ impl Sys for LiveSys {
         let mut system: SYSTEM_INFO = unsafe { std::mem::zeroed() };
         unsafe { GetNativeSystemInfo(&mut system) };
         let architecture = unsafe { system.Anonymous.Anonymous.wProcessorArchitecture };
-        // CPUID's vendor, model/stepping and brand leaves identify the Windows
-        // x64 backend's processor; GetNativeSystemInfo supplies its width.
-        let mut cpu: Vec<(u32, u32, u32, u32, u32)> = Vec::new();
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            use std::arch::x86_64::__cpuid;
-            let max = __cpuid(0).eax;
-            for leaf in [0, 1] {
-                if leaf <= max {
-                    let report = __cpuid(leaf);
-                    // Leaf 1 EBX contains the executing core's APIC ID. It is
-                    // not part of the machine-wide hardware identity.
-                    let ebx = if leaf == 0 { report.ebx } else { 0 };
-                    cpu.push((leaf, report.eax, ebx, report.ecx, report.edx));
+        {
+            // CPUID's vendor, model/stepping and brand leaves identify the Windows
+            // x64 backend's processor; GetNativeSystemInfo supplies its width.
+            let mut cpu: Vec<(u32, u32, u32, u32, u32)> = Vec::new();
+            unsafe {
+                use std::arch::x86_64::__cpuid;
+                let max = __cpuid(0).eax;
+                for leaf in [0, 1] {
+                    if leaf <= max {
+                        let report = __cpuid(leaf);
+                        // Leaf 1 EBX contains the executing core's APIC ID. It is
+                        // not part of the machine-wide hardware identity.
+                        let ebx = if leaf == 0 { report.ebx } else { 0 };
+                        cpu.push((leaf, report.eax, ebx, report.ecx, report.edx));
+                    }
+                }
+                let extended = __cpuid(0x8000_0000).eax;
+                for leaf in 0x8000_0002..=0x8000_0004 {
+                    if leaf <= extended {
+                        let report = __cpuid(leaf);
+                        cpu.push((leaf, report.eax, report.ebx, report.ecx, report.edx));
+                    }
                 }
             }
-            let extended = __cpuid(0x8000_0000).eax;
-            for leaf in 0x8000_0002..=0x8000_0004 {
-                if leaf <= extended {
-                    let report = __cpuid(leaf);
-                    cpu.push((leaf, report.eax, report.ebx, report.ecx, report.edx));
-                }
-            }
+            serde_json::to_string(&(
+                architecture,
+                system.dwNumberOfProcessors,
+                system.wProcessorLevel,
+                system.wProcessorRevision,
+                cpu,
+            ))
+            .unwrap_or_else(|error| panic!("invariant violated: integers serialize: {error}"))
         }
-        serde_json::to_string(&(
-            architecture,
-            system.dwNumberOfProcessors,
-            system.wProcessorLevel,
-            system.wProcessorRevision,
-            cpu,
-        ))
-        .unwrap_or_else(|error| panic!("invariant violated: integers serialize: {error}"))
+        #[cfg(target_arch = "aarch64")]
+        {
+            // Windows ARM64 caches MIDR_EL1 (`CP 4000`) and `ProcessorNameString`
+            // under `CentralProcessor\0`; combine with `GetNativeSystemInfo`.
+            let midr = aarch64_registry::midr_el1();
+            let brand = aarch64_registry::processor_name_string();
+            serde_json::to_string(&(
+                architecture,
+                system.dwNumberOfProcessors,
+                system.wProcessorLevel,
+                system.wProcessorRevision,
+                midr,
+                brand,
+            ))
+            .unwrap_or_else(|error| {
+                panic!("invariant violated: aarch64 identity serializes: {error}")
+            })
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            serde_json::to_string(&(
+                architecture,
+                system.dwNumberOfProcessors,
+                system.wProcessorLevel,
+                system.wProcessorRevision,
+            ))
+            .unwrap_or_else(|error| panic!("invariant violated: integers serialize: {error}"))
+        }
     }
 
     fn cpu_brand(&self) -> Option<String> {
-        cpuid_brand_string()
+        cpu_brand_string()
     }
 
     fn processor_records(
@@ -200,6 +374,7 @@ impl Sys for LiveSys {
     ) -> Option<topology::ProcessorRecords> {
         use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
         use windows_sys::Win32::System::SystemInformation::GetLogicalProcessorInformationEx;
+        let what = format!("GetLogicalProcessorInformationEx({relationship})");
         let mut length = 0u32;
         if unsafe {
             GetLogicalProcessorInformationEx(relationship, std::ptr::null_mut(), &mut length)
@@ -209,9 +384,9 @@ impl Sys for LiveSys {
         }
         let first_err = std::io::Error::last_os_error();
         if first_err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
-            return read(format!("GetLogicalProcessorInformationEx({relationship})"), Err(first_err));
+            return read(&what, Err(first_err));
         }
-        loop {
+        match retry_insufficient_buffer(&what, || {
             let mut buffer = vec![0u64; (length as usize).div_ceil(8)];
             if unsafe {
                 GetLogicalProcessorInformationEx(
@@ -221,14 +396,16 @@ impl Sys for LiveSys {
                 )
             } != 0
             {
-                let byte_len = length as usize;
+                let byte_len = (length as usize).min(buffer.len().saturating_mul(8));
                 buffer.truncate(byte_len.div_ceil(8));
-                return Some(topology::ProcessorRecords::new(buffer, byte_len));
+                Ok(topology::ProcessorRecords::new(buffer, byte_len))
+            } else {
+                Err(std::io::Error::last_os_error())
             }
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
-                return read(format!("GetLogicalProcessorInformationEx({relationship})"), Err(error));
-            }
+        }) {
+            Ok(records) => Some(records),
+            Err(error) if error.raw_os_error() == Some(ERROR_INSUFFICIENT_BUFFER as i32) => None,
+            Err(error) => read(&what, Err(error)),
         }
     }
 
@@ -270,16 +447,18 @@ impl Sys for LiveSys {
         if first_err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
             return read("GetProcessGroupAffinity", Err(first_err));
         }
-        loop {
+        match retry_insufficient_buffer("GetProcessGroupAffinity", || {
             let mut groups = vec![0u16; usize::from(count)];
             if unsafe { GetProcessGroupAffinity(process, &mut count, groups.as_mut_ptr()) } != 0 {
                 groups.truncate(usize::from(count));
-                return Some(groups);
+                Ok(groups)
+            } else {
+                Err(std::io::Error::last_os_error())
             }
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
-                return read("GetProcessGroupAffinity", Err(error));
-            }
+        }) {
+            Ok(groups) => Some(groups),
+            Err(error) if error.raw_os_error() == Some(ERROR_INSUFFICIENT_BUFFER as i32) => None,
+            Err(error) => read("GetProcessGroupAffinity", Err(error)),
         }
     }
 
@@ -436,6 +615,10 @@ impl Sys for LiveSys {
     fn parallelism(&self) -> NonZeroUsize {
         seismic_threads::quota()
     }
+
+    fn pagefile_expansion_room(&self, total_phys: u64) -> u64 {
+        memory::live_pagefile_expansion_room(total_phys)
+    }
 }
 
 /// A PDH call's `status`: `Some(())` on `ERROR_SUCCESS` (`0`), `None` for any
@@ -455,7 +638,8 @@ pub(super) fn cpu_identity(sys: &impl Sys) -> String {
     sys.cpu_identity()
 }
 
-/// Human-readable CPU brand string from CPUID, falling back to `"CPU (<arch>)"`.
+/// Human-readable CPU brand string (CPUID on x86_64, registry on aarch64),
+/// falling back to `"CPU (<arch>)"`.
 pub(super) fn cpu_model(sys: &impl Sys) -> String {
     resolve(
         &[((), &|| sys.cpu_brand())],
@@ -524,5 +708,6 @@ mod tests;
 /// No cross-sample history is latched on Windows.
 pub(crate) fn reset_sample_history() {}
 
-pub(crate) use memory::sample;
-pub(crate) use topology::{device_node, firmware, pin, place_process, processors};
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use memory::{commit_headroom, sample, sample_with_limits};
+pub(crate) use topology::{device_drm_memory, device_node, firmware, pin, place_process, processors};

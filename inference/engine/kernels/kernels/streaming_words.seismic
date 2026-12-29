@@ -167,7 +167,17 @@ const POLICY_LINK_CONTENDED_NS = 12
 # on-device coalesced SM staging (`routed_stage_host`). Written by
 # `TierServicePrices::ce_min_experts()`; 0 disables SM staging.
 const POLICY_CE_MIN_EXPERTS = 13
-const POLICY_WORDS = 14
+# Disjoint EP ownership interval `[POLICY_OWN_START, POLICY_OWN_END)` enforced
+# by `streaming_resolve` (`resolve` in `routed.seismic`): when
+# `POLICY_OWN_MASKED != 0`, only experts in `[POLICY_OWN_START, POLICY_OWN_END)`
+# resolve, compute, request, offload, or publish front hints on this rank;
+# unowned experts write `SOURCE_RECORD = -1`, `SOURCE_SITE = -1`, and
+# `ROUTING_SOURCE = -1`. Zero by default (`unmasked`) for `P = 1` and
+# un-sharded draft layers.
+const POLICY_OWN_MASKED = 14
+const POLICY_OWN_START = 15
+const POLICY_OWN_END = 16
+const POLICY_WORDS = 17
 
 # Shared-memory ABI upper bound (in expert slots) for coalesced on-device
 # SM staging (`routed_stage_host`); runtime per-group VRAM scratch size is
@@ -187,6 +197,11 @@ const READY_RING_STAGE_BASE = 10
 const READY_RING_MASK_HITS = 11
 const READY_RING_READY_GEN = 12
 const READY_RING_FILE_GATE_ADDR = 14
+# Exact count of unique host-RAM experts SM-staged into tail VRAM scratch by
+# `routed_stage_host` (`0` under `direct_tier`, CE DMA, or hit-only flights;
+# `1..=DECODE_STAGE_SLOTS` when SM-staged). Single owner so `DecodeReactor`
+# never re-derives SM-staging counts from `front_sources_host`.
+const READY_RING_STAGE_COUNT = 16
 const READY_RING_WORDS = 32
 
 const READY_FLAG_FILE_PENDING = 1
@@ -271,6 +286,12 @@ const SLOT_VIOLATED = 5
 const VIOLATED_STAMP = 2147483648
 const SLOT_EXPIRED = 6
 const SLOT_PAYLOAD = 8
+# Cache-line granule for exchange table lanes (128 bytes = 32 i32 words,
+# matching `READY_RING_WORDS`): every lane of `ScratchTable`, `FileTable`, and
+# `SiteTable` starts on a disjoint 128-byte cache line so concurrent host and
+# device writes to neighbouring lanes or pipelined step slots never false-share
+# on non-coherent GPU caches (e.g. Vulkan).
+const SLOT_CACHE_LINE_WORDS = 32
 # The failure bit of an answer, bit 63: bit 31 of its high word.
 const SLOT_FAILED = 2147483648
 # The host's pulse period, and the spins a wait sees its pulse still before
@@ -445,7 +466,7 @@ const SCRATCH_ASK = 0
 const SCRATCH_ROUND = 1
 const SCRATCH_STAGED = 8
 const SCRATCH_FOLLOWED = 9
-const SCRATCH_SLOT = 10
+const SCRATCH_SLOT = 32
 
 # The lane of a scratch slot's round lane `R` (window w's round r: R = w RW +
 # r): a slot of R round lanes has ROUND_LANE(R) lanes.

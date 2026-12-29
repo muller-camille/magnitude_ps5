@@ -19,7 +19,7 @@ import { Queue, Stream } from "effect"
 import { clientServicesLayer, type ClientServices } from "../state/client-services"
 import type { AcnClientRequirements } from "../state/agent-client"
 import { fakeAcnImplementationsLayer } from "../state/fake-acn-implementations"
-import { MagnitudeOperations } from "../state/application-operations"
+import { AcnQueries as MagnitudeOperations } from "../operations"
 
 const localModelsState: LocalModelsState = {
   preparation: {
@@ -211,7 +211,7 @@ describe("shared local-model command hooks", () => {
         actions.install(second)
         await Effect.runPromise(Effect.sleep("20 millis"))
       })
-      expect(started).toEqual([{ modelId: first }, { modelId: second }])
+      expect(started).toEqual([{ modelId: first, context: Option.none() }, { modelId: second, context: Option.none() }])
       expect(completed).toBe(0)
       await act(async () => {
         await Effect.runPromise(Deferred.succeed(release, undefined))

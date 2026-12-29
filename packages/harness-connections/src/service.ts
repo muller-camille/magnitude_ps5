@@ -42,6 +42,7 @@ import { resolveHarnessConnectionPaths, type HarnessConnectionPaths } from "./pa
 import { describeHarnessSetup } from "./setup"
 import { makeHarnessConnectorRegistry, type HarnessConnectorRegistry } from "./registry"
 import { OPENAI_BASE_URL, readOr } from "./shared"
+import { envVar } from "./shell-env"
 import bundledSkill from "./magnitude-skill.md" with { type: "text" }
 
 const skillContents = skillText(bundledSkill)
@@ -49,9 +50,11 @@ const skillContents = skillText(bundledSkill)
 export {
   ANTHROPIC_BASE_URL,
   CODEX_PROXY_BASE_URL,
+  HERMES_PROXY_BASE_URL,
   OPENAI_BASE_URL,
   anthropicLocalModelId,
   codexLocalModelId,
+  hermesLocalModelId,
   removeOwnedJsonc,
   updateJsonc,
   updateYaml,
@@ -72,7 +75,7 @@ export {
 } from "./connectors/pi"
 export { makeHarnessConnectorRegistry } from "./registry"
 export { describeHarnessSetup, type HarnessSetup, type HarnessSetupTarget, type SetupPlatform } from "./setup"
-export { resolveHarnessEnvironment, harnessCommandExecutor } from "./shell-env"
+export { envVar, resolveHarnessEnvironment, harnessCommandExecutor } from "./shell-env"
 export * from "./types"
 export { harnessConnectionPaths, resolveHarnessConnectionPaths, type HarnessConnectionPaths } from "./paths"
 export type { HarnessConnectionSpec, HarnessConnector, HarnessInstallation, HarnessModel } from "./contract"
@@ -99,7 +102,7 @@ const failure = (
   harness?: HarnessId,
 ) => new HarnessConnectionError({ operation, harness, message })
 
-export const harnessExecutableSearchPath = (value = process.env.PATH ?? ""): string => value
+export const harnessExecutableSearchPath = (value = envVar(process.env, "PATH") ?? ""): string => value
   .split(delimiter)
   .filter((directory) => !directory.replaceAll("\\", "/").endsWith("/node_modules/.bin"))
   .join(delimiter)
@@ -137,6 +140,26 @@ const upsertManifest = (
     { harness, models: [...models], restore, companion, skillInstalled, updatedAt: now().toISOString() },
   ],
 }) satisfies Manifest
+
+/** What disconnect restores: the first connection's record, with any endpoint of the user's own replaced since. */
+const mergeRestore = (
+  recorded: Option.Option<HarnessRestore>,
+  captured: Option.Option<HarnessRestore>,
+): Option.Option<HarnessRestore> => Option.match(Option.all([recorded, captured]), {
+  onNone: () => Option.orElse(recorded, () => captured),
+  onSome: ([first, { baseUrl, cline }]) => Option.some({
+    ...first,
+    ...(baseUrl === undefined ? {} : { baseUrl }),
+    ...(cline === undefined ? {} : {
+      cline: {
+        ...cline,
+        ...(cline.models === undefined && first.cline?.models !== undefined
+          ? { models: first.cline.models }
+          : {}),
+      },
+    }),
+  }),
+})
 
 const entrySpec = (entry: ManifestEntry) => ({
   models: entry.models,
@@ -325,9 +348,7 @@ export const makeHarnessConnectionService = (options: HarnessConnectionOptions =
     if (shouldInstallStartup) yield* installStartup
     if (shouldInstallSkill) yield* installSkill(harness)
     const captured = yield* connectorOperation("connect", connector, connector.connect(spec))
-    const restore = existing !== undefined && Option.isSome(existing.restore)
-      ? existing.restore
-      : captured
+    const restore = mergeRestore(existing?.restore ?? Option.none(), captured)
     const companion = Option.match(companionResult, {
       onNone: () => Option.none<HarnessCompanionState>(),
       onSome: ({ state }) => Option.some(state),
@@ -384,12 +405,13 @@ export const makeHarnessConnectionService = (options: HarnessConnectionOptions =
             previous: entry.companion,
           })))
       if (connector.skillRequired === true || Option.getOrElse(entry.skillInstalled, () => false)) yield* installSkill(entry.harness)
-      yield* connectorOperation("sync", connector, connector.connect(spec))
+      const captured = yield* connectorOperation("sync", connector, connector.connect(spec))
       yield* updateManifest((current) => upsertManifest(
         current,
         entry.harness,
         models,
-        entry.restore,
+        // A sync that only renames a selection replaces nothing of the user's.
+        mergeRestore(entry.restore, Option.filter(captured, ({ baseUrl, cline }) => baseUrl !== undefined || cline !== undefined)),
         Option.match(companionResult, {
           onNone: () => Option.none(),
           onSome: ({ state }) => Option.some(state),
@@ -418,19 +440,23 @@ export const makeHarnessConnectionService = (options: HarnessConnectionOptions =
   /**
    * Syncs only the managed connections that are stale, and returns them: those whose selection names an
    * ID that now means another model, and those written with a context window a model is no longer served
-   * at (this computer serves it at another context tier). Connections that are current, and configuration
-   * Magnitude doesn't manage, are not touched, so running it again changes nothing.
+   * at (this computer serves it at another context tier). Connections that are current, those the user has
+   * since pointed at their own endpoint, and configuration Magnitude doesn't manage, are not touched, so
+   * running it again changes nothing.
    */
   const syncStaleConnections: HarnessConnection["syncStaleConnections"] = provide(Effect.gen(function* () {
     const manifest = yield* readManifest
     if (manifest.connections.length === 0) return []
     const models = uniqueModels(yield* resolveModels)
     const windows = new Map(models.map((model) => [model.id, model.contextWindow]))
-    const resized = (entry: ManifestEntry) => entry.models.some((written) => {
-      const served = windows.get(written.id)
-      return served !== undefined && served !== written.contextWindow
-    })
-    const stale = yield* Effect.filter(manifest.connections, (entry) => resized(entry)
+    const modelsChanged = (entry: ManifestEntry) =>
+      entry.models.length !== models.length
+      || entry.models.some((written) => windows.get(written.id) !== written.contextWindow)
+    const managed = yield* Effect.filter(manifest.connections, (entry) =>
+      Effect.orElseSucceed(registry.get(entry.harness).takenOver ?? Effect.succeed(false), () => false).pipe(
+        Effect.map((takenOver) => !takenOver),
+      ))
+    const stale = yield* Effect.filter(managed, (entry) => modelsChanged(entry)
       ? Effect.succeed(true)
       : registry.get(entry.harness).selectedModel.pipe(
         Effect.flatMap(Option.match({

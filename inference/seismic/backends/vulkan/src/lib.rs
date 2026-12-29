@@ -27,34 +27,76 @@ pub mod toolchain;
 pub mod topology;
 pub mod transfer;
 mod uniformity;
+pub mod watchdog;
 
 pub use ash::vk;
 pub use device::{Device, DeviceHandle, HeapBudget, MemoryBudget, OpenError};
 pub use device_info::{
-    Allocation, Description, DeviceInfo, DeviceType, FormationTarget, Limits, MemoryHeap,
-    MemoryLayout, MemoryType, Probed, Properties, SUBGROUP_WIDTH,
+    floor_probe_failure, stored_floor_probe_failure, Allocation, Description, DeviceInfo,
+    DeviceType, FormationTarget, Limits, MemoryHeap, MemoryLayout, MemoryType, Probed, Properties,
+    SUBGROUP_WIDTH,
 };
+pub use seal::InlineCalls;
 pub use graph_cost::{graph_cost, UNMEASURED as UNMEASURED_GRAPH_COST};
+pub use watchdog::WatchdogBudget;
 
 /// The programs of one opened device under its toolchain: the one way the
 /// backend's code forms a program (the runtime's program former, over the
 /// process's program store).
 pub type VulkanPrograms = std::sync::Arc<dyn seismic_native_target::Programs<toolchain::VulkanToolchain>>;
 pub use instance::LoaderError;
-pub use memory::{Buffer, MemoryStores};
+pub use memory::{Buffer, MemoryStores, ReconcileHeadroom};
 
 /// Enumerate the physical devices against the floor, from their reported
 /// properties alone: discovery opens no logical device. GPUs come first, so
 /// the first device of the backend is a GPU when there is one.
 pub fn discover() -> Result<Vec<Description>, LoaderError> {
-    let instance = instance::instance()?;
-    let mut descriptions = instance
-        .physical_devices()?
-        .into_iter()
-        .map(|physical| device_info::describe(&instance, physical))
-        .collect::<Result<Vec<_>, _>>()?;
+    discover_reported().map(|(descriptions, _)| descriptions)
+}
+
+/// Enumerate every Vulkan 1.3+ physical device alongside diagnostic messages
+/// for devices skipped (pre-1.3 drivers or per-device query failures) so one
+/// unusable physical device cannot prevent discovering healthy ones.
+pub(crate) fn discover_reported() -> Result<(Vec<Description>, Vec<String>), LoaderError> {
+    discover_with(instance::instance()?)
+}
+
+/// Re-enumerate physical devices on a freshly created Vulkan instance,
+/// bypassing any cached instance that may have been poisoned by a GPU driver
+/// timeout / TDR.
+pub(crate) fn discover_fresh() -> Result<Vec<Description>, LoaderError> {
+    discover_with(instance::fresh()?).map(|(descriptions, _)| descriptions)
+}
+
+fn discover_with(
+    instance: std::sync::Arc<instance::Instance>,
+) -> Result<(Vec<Description>, Vec<String>), LoaderError> {
+    let physical_devices = instance.physical_devices()?;
+    let mut descriptions = Vec::with_capacity(physical_devices.len());
+    let mut skipped = Vec::new();
+    for (index, physical) in physical_devices.into_iter().enumerate() {
+        match device_info::describe(&instance, physical) {
+            Ok(device_info::Described::Device(description)) => descriptions.push(description),
+            Ok(device_info::Described::UnsupportedVersion { name, api_version }) => {
+                skipped.push(format!(
+                    "{name}: supports Vulkan {}.{}.{}; Vulkan 1.3 is required",
+                    vk::api_version_major(api_version),
+                    vk::api_version_minor(api_version),
+                    vk::api_version_patch(api_version),
+                ));
+            }
+            Err(error) => {
+                tracing::warn!(
+                    index,
+                    %error,
+                    "failed to describe Vulkan physical device; skipping"
+                );
+                skipped.push(format!("physical device {index}: {error}"));
+            }
+        }
+    }
     descriptions.sort_by_key(|description| !description.info.is_gpu());
-    Ok(descriptions)
+    Ok((descriptions, skipped))
 }
 
 /// One tally, bounding nothing, as every store of a device of `info`: a
@@ -181,7 +223,7 @@ mod tests {
             subgroup_uniform_control_flow: true,
             maximal_reconvergence: true,
             merge_maximal_reconvergence_returns: false,
-            inline_calls: false,
+            inline_calls: InlineCalls::None,
         };
         // Sealed as for a module that relies on its selections rejoining.
         let sealed = seal::seal(&compiled, declared, true, false).expect("seal");
@@ -276,7 +318,7 @@ mod tests {
             subgroup_uniform_control_flow: true,
             maximal_reconvergence: false,
             merge_maximal_reconvergence_returns: false,
-            inline_calls: false,
+            inline_calls: InlineCalls::None,
         };
         // Each invocation starts at its lane: they leave at different
         // iterations.

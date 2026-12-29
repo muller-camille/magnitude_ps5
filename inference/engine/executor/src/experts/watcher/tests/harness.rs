@@ -280,6 +280,29 @@ pub(super) fn hosted(name: &str, records: u64, tier: u32) -> Harness {
     hosted_layers(name, records, 1, tier)
 }
 
+/// [`hosted`] with a [`crate::experts::mirror::DeviceTableMirror`] attached to
+/// the watcher's `policy` tables so tests can verify discrete-VRAM policy sync.
+pub(super) fn hosted_mirrored(name: &str, records: u64, tier: u32) -> Harness {
+    lending_windowed_passes_with_stacks_and_transport_and_mirror(
+        name,
+        EXPERTS,
+        records,
+        1,
+        1,
+        STAGING,
+        DECODE,
+        tier,
+        Placer::Tier,
+        false,
+        0,
+        false,
+        PLACES as usize,
+        PLACES as usize,
+        None,
+        true,
+    )
+}
+
 /// [`hosted`] of `layers` layers, one group.
 pub(super) fn hosted_layers(name: &str, records: u64, layers: usize, tier: u32) -> Harness {
     lending(name, EXPERTS, records, layers, STAGING, DECODE, tier, Placer::Tier, false)
@@ -519,6 +542,45 @@ pub(super) fn lending_windowed_passes_with_stacks_and_transport(
     pass_launches: usize,
     transport_override: Option<Arc<crate::experts::transport::ExpertTransport>>,
 ) -> Harness {
+    lending_windowed_passes_with_stacks_and_transport_and_mirror(
+        name,
+        stored,
+        records,
+        layers,
+        stacks,
+        staging_records,
+        conveying,
+        tier,
+        placer,
+        promotes,
+        bank_lent,
+        whole,
+        window_slots,
+        pass_launches,
+        transport_override,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lending_windowed_passes_with_stacks_and_transport_and_mirror(
+    name: &str,
+    stored: usize,
+    records: u64,
+    layers: usize,
+    stacks: usize,
+    staging_records: u32,
+    conveying: Conveying,
+    tier: u32,
+    placer: Placer,
+    promotes: bool,
+    bank_lent: usize,
+    whole: bool,
+    window_slots: usize,
+    pass_launches: usize,
+    transport_override: Option<Arc<crate::experts::transport::ExpertTransport>>,
+    attach_mirror: bool,
+) -> Harness {
     let layer_window = EXPERTS.min(window_slots);
     let window_count = EXPERTS.div_ceil(window_slots) as u64;
     let window_rounds = (window_slots as u64).div_ceil(ROUND_RECORDS);
@@ -600,7 +662,7 @@ pub(super) fn lending_windowed_passes_with_stacks_and_transport(
     let copies = crate::experts::copies::Copies::with_transport(
         seismic::Transfer::new(&device).unwrap(),
         steps.events().clone(),
-        transport.clone(),
+        Arc::downgrade(&transport),
     );
     let copier = (placer == Placer::Tier && promotes).then(|| super::Copier { copies: copies.clone() });
     let tier_tensors = host
@@ -669,7 +731,7 @@ pub(super) fn lending_windowed_passes_with_stacks_and_transport(
     let placement = match placer {
         Placer::Tier => crate::experts::directory::Placement::Tier {
             bank_maps: std::mem::take(&mut maps),
-            tier_maps: host.maps.iter().map(|words| LandingMap::Tier(words.clone())).collect(),
+            tier_maps: host.maps.iter().map(|words| LandingMap::tier(words.clone(), steps.clone())).collect(),
             lent: (0, bank_lent),
             stage_slots: vec![0],
         },
@@ -709,6 +771,7 @@ pub(super) fn lending_windowed_passes_with_stacks_and_transport(
                 stack: index % stacks,
                 next_visit: (index + stacks < layers).then_some(index + stacks),
                 draft: false,
+                direct_tier: false,
                 experts: EXPERTS,
                 layer_window,
                 map: layer.0.clone(),
@@ -785,7 +848,26 @@ pub(super) fn lending_windowed_passes_with_stacks_and_transport(
         line: None,
         transport,
         prefill_converter: None,
-        mirror: None,
+        mirror: attach_mirror.then(|| {
+            let policy_host: Vec<_> = all.iter().map(|layer| layer.5.tensor().clone()).collect();
+            let policy_dev: Vec<_> = policy_host
+                .iter()
+                .map(|host| seismic::Tensor::mirrored(&charges, host).unwrap())
+                .collect();
+            let policy_dirty = (0..policy_host.len())
+                .map(|_| std::sync::atomic::AtomicBool::new(true))
+                .collect();
+            crate::experts::mirror::DeviceTableMirror::from_parts(
+                &charges,
+                policy_host,
+                policy_dev,
+                policy_dirty,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap()
+        }),
         trip: Box::new(move |report: String| *tripped.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report)),
     }, Box::new(|| crate::experts::exchange::Bounds {
         // Synthetic 48-byte fixture reads complete in nanoseconds from page
@@ -895,7 +977,7 @@ pub(super) fn begin_as(shared: &Arc<Shared>, launches: &[(StepRoute, LaunchWork)
     let (first, rest) = launches.split_first().expect("a group of steps");
     let mut chain = crate::programs::Chain::one(*first);
     rest.iter().for_each(|&launch| chain.push(launch));
-    let steps = shared.begin(chain, |&(route, _)| route, |&(_, work)| work, || Ok(scratch)).map_err(|(error, _)| error)?.0;
+    let steps = shared.begin(chain, |&(route, _)| route, |&(_, work)| work, || Ok(crate::experts::watcher::GroupServing::streamed(scratch))).map_err(|(error, _)| error)?.0;
     Ok(steps.into_iter().map(|(_, step)| step).collect())
 }
 
@@ -1458,6 +1540,38 @@ impl Harness {
             rounds.push(pairs);
         });
         rounds
+    }
+
+    /// Like [`Self::rounds_checked`], but supports compact scratch slot remapping
+    /// (`slot != expert`): verifies every `(from, slot)` holds one consistent
+    /// expert across all 3 tensors (`(100 * kind + expert) as u8`), returns the
+    /// decoded `(expert, slot)` pairs across rounds, and checks `window[expert] == slot`.
+    pub(super) fn rounds_checked_compact(&self, step: &ExpertStep, layer: usize) -> Vec<(i32, i32)> {
+        let mut pairs = Vec::new();
+        self.park_answering(step, layer, true, |index| {
+            for (from, slot) in self.round_listed(step, layer, index) {
+                assert!(
+                    (0..self.window_slots as i32).contains(&slot),
+                    "compact slot {slot} outside window_slots {}",
+                    self.window_slots
+                );
+                assert!(from < self.conveyor_records as i32, "from {from} out of conveyor range");
+                let read = |kind: u64| match from {
+                    0.. => self.conveyed(kind, from),
+                    _ => self.slotted(kind, -1 - from),
+                };
+                let expert = i32::from(read(0));
+                for kind in 0..3 {
+                    assert_eq!(
+                        read(kind),
+                        (100 * kind + expert as u64) as u8,
+                        "inconsistent tensor {kind} bytes for expert {expert} in from={from} -> slot={slot}"
+                    );
+                }
+                pairs.push((expert, slot));
+            }
+        });
+        pairs
     }
 
     /// [`Self::rounds`], the device arriving at the round after the last

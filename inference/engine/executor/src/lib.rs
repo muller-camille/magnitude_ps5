@@ -56,6 +56,7 @@ mod error;
 mod execution_path;
 mod experts;
 pub use experts::{
+    abort_for_process_exit,
     GroupLend as ExpertGroupLend, ExpertCosts, GroupCost as PromptGroupCost, GroupLayer as PromptGroupLayer, LayerTimeline as PromptLayerTimeline, Span as PromptSpan, StepTimeline as PromptStepTimeline, LayerCost as ExpertLayerCost, LayerExperts,
     RecordedRoutes, RoutedStep, SITE_TERM_NAMES, SiteServed, StepCost as ExpertStepCost, STEP_TRACE as EXPERT_STEP_TRACE, LayerCurve, MissCurve, RoutedRead,
 };
@@ -67,6 +68,15 @@ mod inventory;
 mod kernel_cache;
 mod lanes;
 pub mod memory;
+pub mod mesh;
+pub use mesh::{
+    definition_for_readout_prepare, definition_for_readout_prepare_with_owned,
+    resolve_readout_vocab, AxisSlice, ConditioningOverlay, CopyEnginePrefillSchedule,
+    DeviceGroup, LayerRouterCapture, MeshShardPlan, MeshStepOutput, MeshStepTiming,
+    MeshVerifyOutput, PipelinedPrefillFault, RankReadoutVocab, RankRouterCapture, RankShardPlan,
+    RouterForceMask, RouterProbeConfig, ShardedDrafterRuntime, ShardedMeshExecutor,
+    ShardedRankInit, ShardedVisionRuntime,
+};
 mod native;
 #[cfg(test)]
 mod ngram_steps_tests;
@@ -75,6 +85,7 @@ mod windowed_conveyor_tests;
 #[cfg(any(test, feature = "fixtures"))]
 mod test_support;
 mod operation;
+pub use operation::LaunchWork;
 mod operators;
 mod planning;
 pub mod programs;
@@ -110,18 +121,18 @@ pub use device_resources::{
     ResourceError, WeakFeatureRef,
 };
 pub use domain::{
-    MEMORY_TRACE, BankHolding, BankResize, BankResized, BankStep, Followed, FrontRegime, MemoryStanding, StreamedVerifyPrior, TwoRowPricing, Yielded, TableResidency, DeviceReader, LoadRoom, MachineReading, DomainError, DomainRequirements, DomainReservation, ExecutorDomain, Unchained,
+    MEMORY_TRACE, BankHolding, BankResize, BankResized, BankStep, DrafterYieldSignal, Followed, FrontRegime, MemoryStanding, PrefixValuation, StreamedVerifyPrior, TwoRowPricing, Yielded, TableResidency, DeviceReader, LoadRoom, MachineReading, DomainError, DomainRequirements, DomainReservation, ExecutorDomain, Unchained,
     ExpertMeasures, LoadCosts, LoadMeasures, ExpertCover, ExpertResidency, ExpertResizes, HeldBy, HostResidency, ThreadHeld, OptionalComponent,
     ExpertTargets, HeadFlight, LaunchDuration, LoadCharge, MemoryRead, MemoryReading, MemoryResponse, NativeFamily, OpenRequirements,
     PendingOperationOutcome, PhysicalDecision, PrimingCompletionFlight, ProgramFamily,
-    ReservedResources, ResumeState, RunningBegun, RunningPressure, StateBindings, StateBytes, StoreAllocation, StoreStateBytes, SubmitFailure, request_slot_bytes,
+    ReservedResources, ResumeState, RunningBegun, RunningPressure, StateBindings, StateBytes, StoreAllocation, StoreStateBytes, SubmitFailure, operations_require_head, request_slot_bytes,
     TargetContinuation, TargetFlight, TargetHostTiming, TrafficHold, VisionFlight, SizingFigures, SizingTerm, SizingTerms,
 };
 #[cfg(any(test, feature = "fixtures"))]
 pub use domain::{SlotRelease, StateShrink, StateYield};
 pub use error::{
-    CapacityError, DeviceError, InvariantError, PlanError, ResourceKind, SubmitError,
-    UnstreamedExperts, WeightReadError,
+    CapacityError, DeviceError, InvariantError, PlanError, ResourceKind, ResourceMeasure,
+    SubmitError, UnstreamedExperts, WeightReadError,
 };
 pub use execution_path::ExecutionPath;
 pub use inventory::kernel_inventory;
@@ -160,7 +171,7 @@ pub use operation::{
 };
 pub use two_row::{BuiltForm, CHAINED_ROWS, FrontGrant, FrontPass, TwoRowDecode, fronted_requests};
 pub use operators::routed::{
-    Expansion, ExpertScales, GeneralRoutedBinding, GeneralRoutedScales, GeneralRoutedShape,
+    Expansion, ExpertScale, ExpertScales, GeneralRoutedBinding, GeneralRoutedScales, GeneralRoutedShape,
 };
 pub use operators::short_conv::{ShortConvBinding, ShortConvShape};
 pub use operators::state_space::{StateSpaceBinding, StateSpaceScales, StateSpaceShape};
@@ -168,8 +179,8 @@ pub use operators::vision::{VisionEntry, VisionKernel};
 pub use planning::{
     growth_target,
     ArtifactComponent, ArtifactComponentKind, AssessmentFit, AssessmentFitVerdict,
-    AssessmentGraphResourceBounds, AssessmentHeaderBounds, AssessmentMemoryBounds, TargetGraphBounds, UndraftedBounds, VisionGraphBounds,
-    AssessmentMemoryCharge, AssessmentMemoryTerms, AttentionBinding, AttentionShape, StoreDemands, prompt_places_at,
+    AssessmentGraphResourceBounds, AssessmentHeaderBounds, AssessmentMemoryBounds, TargetGraphBounds, UndraftedBounds, VisionGraphBounds, VisionGraphRuntimeBounds,
+    AssessmentMemoryCharge, AssessmentMemoryTerms, AttentionBinding, AttentionShape, MeshRankOverhead, StoreDemands, device_supports_streamed_experts, prompt_places_at,
     RoundingArgs,
     BackendPlan,
     BankAllocation, BankBinding, BankSubstrate, BankTier, ConveyorCarrier, ExpertBankPlan, Holding, HostTier, StoredPart, StoredStack,
@@ -177,13 +188,13 @@ pub use planning::{
     ConvolutionBinding, ConvolvedLayerBinding, CorrectorBinding, CorrectorLayerBinding,
     DenseBinding, DenseBranchBinding, DenseScales, DeviceProcessBytes, DraftBlockBinding,
     bank_growth_device_claim_bytes, device_claim_bytes_for_allocations,
-    DraftProgramPlan, DrafterProgramPlan, DraftWidths,
+    DraftProgramPlan, DraftShortlist, DrafterProgramPlan, DraftWidths,
     BankForm, ChargedDraft, EmbeddingBinding, ExecutionPlan, ExecutionPlanDraft, ExecutionPlanner, FeaturesBinding, FloorForms, HeldForm, HeldBound, HeldCharge, Placed, Unplaced, WeightBound,
     FeedForwardProgramSlot, FlightDepth, GraphSlots, HeadBinding, HeadProgramPlan, HostProcessBytes,
-    CandidatePool, CandidatesBinding, HostTablePlan, ImportProgramSlot, IndexerBinding,
+    CandidatePool, CandidatesBinding, HostTablePlan, ImportPlan, ImportProgramSlot, IndexerBinding,
     LowRankQueryBinding, PickedBinding,
     PooledBinding, MAX_DRAFT_PROPOSALS, MAX_IMAGE_CELLS, MarkovBinding,
-    MixerProgramSlot, ModelLoadPlan, NGramBinding, NGramGateForm, NGramTaps, NoBank, MemoryBudget, PlanForm, StoreBudget, WholeFit, NativeGraphCharge, ParallelBinding,
+    MixerProgramSlot, ModelLoadPlan, NGramBinding, NGramGateForm, NGramTaps, NoBank, MemoryBudget, MeshBudget, PlanForm, StoreBudget, WholeFit, NativeGraphCharge, ParallelBinding,
     PassLaunches, PlanForms, PlanPrices, PlanSteps, PerLayerBinding, PerLayerEntryBinding, PlannedDevice, PlannedMethod, ProgramPlan, StreamedPrefillCosts,
     ReadoutBinding, ReadoutClassChoice, ReadoutHead, RecurrentBinding, RecurrentForm, ResolvedPolicy,
     ResourceBytes, ResourceCapacity, ResourceLimits, StepAllowances, EVALUATION_PREFILL_ROWS, PrefillAllowance, ResourcePlan, ResourcePlanner, RoutedBinding,
@@ -203,7 +214,7 @@ pub fn head_admitted(definition: &magnitude_family_contracts::ModelDefinition) -
 pub use residency::{
     ComponentLoader, ImportArtifactTensor, ResidentWeight, Stored, StoredTensor, WeightImportError,
 };
-pub use experts::LoadPools;
+pub use experts::{LoadComplete, LoadPools};
 pub use residency::{ImportReport, ResidencyStore};
 pub use storage_thread::Releases;
 pub use resident_weights::{

@@ -31,7 +31,7 @@
 //! runs every step's front of a layer, then each merge set's fills, pass
 //! and backs.
 
-use crate::native::{BankRouteKernels, ExpertBankKernels};
+use crate::native::{BankExpansionPart, BankRouteKernels, ExpertBankKernels};
 use crate::planning::{
     BankBinding, BankPart, BankedFeedForward, ExpertBankPlan, RecordTensors, RoutedTensor,
 };
@@ -71,11 +71,12 @@ use crate::ModelLoadPlan;
 use crate::programs::native_target_graph::PlannedWeights;
 use magnitude_family_contracts::{WeightRole, WeightScope};
 use magnitude_kernels::{
-    routed_copy, routed_down_project, routed_down_sited, routed_gate_up, routed_gate_up_part,
+    block_fwht_256, routed_copy, routed_down_project, routed_down_sited, routed_gate_up,
+    routed_gate_up_part,
     routed_land, routed_list_grid, routed_output_project,
     routed_output_sited, routed_output_streamed, routed_pass_map, routed_round, routed_route_streamed,
     routed_scratch_grids, routed_scratch_request, routed_seed_commit, routed_select_streamed,
-    routed_site_request, routed_stage_host, routed_step,
+    routed_site_request, routed_stage_host, routed_step, routed_up, routed_up_part,
 };
 use seismic::{
     Dim, Element, NativeGraph, NativePort, NativeTimelinePort, WorkflowTensor,
@@ -120,10 +121,10 @@ pub(crate) struct BankGraphEntries<'a, G: GraphDraft + 'a> {
     /// decoupled from `site` for general routed layers so UMA layers can
     /// overlap early-hit `routed_down_project` with `routed_land`.
     pub combine: Option<BankCombineEntry<'a, G>>,
-    /// A gated layer's gate/up passes, its held choices' before the tier
-    /// wait and the wait's after it (`native::ExpertBankKernels::gate_up`);
-    /// none of up-only experts.
-    pub gate_up: Option<G::Ranged<'a, routed_gate_up_part::Entry>>,
+    /// A streamed layer's decode expansion passes over one product
+    /// (`routed_gate_up_part` for gated experts, `routed_up_part` for plain
+    /// experts).
+    pub expansion: Option<BankExpansionPartEntry<'a, G>>,
     /// Whether the target backend's `routed_down_project` kernel supports
     /// masked-write skip semantics (`mode == 1` hit-only / `mode == 2` skip
     /// `code == -1` without overwriting `published`).
@@ -131,6 +132,20 @@ pub(crate) struct BankGraphEntries<'a, G: GraphDraft + 'a> {
     /// Unified device-classified 3-tier decode staging + self-gate
     /// (`routed_stage_host`, 4 CTAs x 256 threads), present on CUDA `Placer::Tier`.
     pub stage_host: Option<G::Binding<'a, routed_stage_host::Entry>>,
+}
+
+/// A streamed layer's decode expansion passes over one product
+/// (`native::BankExpansionPart`).
+pub(crate) enum BankExpansionPartEntry<'a, G: GraphDraft + 'a> {
+    Gated(G::Ranged<'a, routed_gate_up_part::Entry>),
+    Plain(G::Ranged<'a, routed_up_part::Entry>),
+}
+
+impl<'a, G: GraphDraft + 'a> Copy for BankExpansionPartEntry<'a, G> {}
+impl<'a, G: GraphDraft + 'a> Clone for BankExpansionPartEntry<'a, G> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 /// A streamed layer's CPU site request entry (`native::BankSite`).
@@ -207,7 +222,7 @@ impl<'a, G: GraphDraft + 'a> BankGraphEntries<'a, G> {
     /// (`DecodeHits` + `DecodeBack` inside the unified streamed decode graph).
     pub(crate) fn can_split_hits(&self) -> bool {
         self.masked_down_project
-            && self.gate_up.is_some()
+            && self.expansion.is_some()
             && self.site.is_some()
             && matches!(self.combine, Some(BankCombineEntry::General { .. }))
     }
@@ -245,7 +260,10 @@ impl<'a> BankGraphEntries<'a, NativeGraph> {
                 crate::native::BankCombine::Fused { project, sited } => BankCombineEntry::Fused { project, sited },
                 crate::native::BankCombine::General { project, sited } => BankCombineEntry::General { project, sited },
             }),
-            gate_up: kernels.gate_up.as_ref(),
+            expansion: kernels.expansion.as_ref().map(|expansion| match expansion {
+                BankExpansionPart::Gated(gate_up) => BankExpansionPartEntry::Gated(gate_up),
+                BankExpansionPart::Plain(up) => BankExpansionPartEntry::Plain(up),
+            }),
             masked_down_project: routed_down_project_supports_masked_write(backend),
             stage_host: kernels.stage_host.as_ref(),
         }
@@ -281,13 +299,21 @@ pub(crate) struct CheckedBankEntries {
     site: Option<CheckedSite>,
     /// The split decode combine (`native::BankCombine::served`).
     combine: Option<CheckedCombine>,
-    /// The gate/up passes', of gated experts.
-    gate_up: Option<[(&'static str, Element); 3]>,
+    /// The decode expansion passes' element assignments (`routed_gate_up_part`
+    /// or `routed_up_part`).
+    expansion: Option<CheckedExpansionPart>,
     /// Whether the target backend's `routed_down_project` supports masked-write
     /// skip semantics (`routed_down_project_supports_masked_write`).
     masked_down_project: bool,
     /// Unified device-classified 3-tier decode staging (`routed_stage_host`).
     stage_host: Option<[(&'static str, Element); 3]>,
+}
+
+/// A streamed layer's decode expansion passes' element assignments.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CheckedExpansionPart {
+    Gated([(&'static str, Element); 3]),
+    Plain([(&'static str, Element); 2]),
 }
 
 /// A CPU site's request element assignments.
@@ -339,21 +365,33 @@ impl CheckedBankEntries {
         ];
         let general = |binding: crate::GeneralRoutedBinding| CheckedRoute::General {
             select: [
-                ("NW", binding.norm),
+                ("NW", binding.shortcut_norm.unwrap_or(binding.norm)),
                 ("RNW", binding.router_norm),
                 ("RW", binding.router),
                 ("A", binding.activation),
             ],
         };
-        let gate_up = match slot {
-            BankedFeedForward::Routed(binding) => {
-                Some([("EGW", binding.expert_gate), ("EUW", binding.expert_up), ("A", binding.activation)])
-            }
-            BankedFeedForward::GeneralRouted(binding) | BankedFeedForward::Parallel(crate::ParallelBinding { routed: binding, .. }) => {
-                // An up-only layer has no passes; a gated one's gate
-                // element is its resident gate/up's.
-                let gate = binding.expert_gate.unwrap_or(binding.expert_up);
-                binding.shape.experts_expansion.gated.then_some([("EGW", gate), ("EUW", binding.expert_up), ("A", binding.activation)])
+        let expansion = match slot {
+            BankedFeedForward::Routed(binding) => Some(CheckedExpansionPart::Gated([
+                ("EGW", binding.expert_gate),
+                ("EUW", binding.expert_up),
+                ("A", binding.activation),
+            ])),
+            BankedFeedForward::GeneralRouted(binding)
+            | BankedFeedForward::Parallel(crate::ParallelBinding { routed: binding, .. }) => {
+                if binding.shape.experts_expansion.gated {
+                    let gate = binding.expert_gate.unwrap_or(binding.expert_up);
+                    Some(CheckedExpansionPart::Gated([
+                        ("EGW", gate),
+                        ("EUW", binding.expert_up),
+                        ("A", binding.activation),
+                    ]))
+                } else {
+                    Some(CheckedExpansionPart::Plain([
+                        ("EUW", binding.expert_up),
+                        ("A", binding.activation),
+                    ]))
+                }
             }
         };
         let route = match slot {
@@ -364,6 +402,16 @@ impl CheckedBankEntries {
                     ("SRW", Element::f32()),
                     ("SGW", binding.shared_gate),
                     ("SUW", binding.shared_up),
+                    ("A", binding.activation),
+                ],
+            },
+            BankedFeedForward::GeneralRouted(binding) if binding.plain_input => CheckedRoute::Fused {
+                route: [
+                    ("NW", Element::f32()),
+                    ("RW", binding.router),
+                    ("SRW", Element::f32()),
+                    ("SGW", binding.activation),
+                    ("SUW", binding.activation),
                     ("A", binding.activation),
                 ],
             },
@@ -412,7 +460,7 @@ impl CheckedBankEntries {
             seed: bank.record.map(|_, tensor| [("U", tensor.resident)]),
             site,
             combine,
-            gate_up,
+            expansion,
             masked_down_project: routed_down_project_supports_masked_write(backend),
             stage_host,
         })
@@ -459,7 +507,14 @@ impl CheckedBankEntries {
                     sited: G::bind(&sited[..]),
                 },
             }),
-            gate_up: self.gate_up.as_ref().map(|gate_up| G::bind_ranged(&gate_up[..])),
+            expansion: self.expansion.as_ref().map(|expansion| match expansion {
+                CheckedExpansionPart::Gated(gate_up) => {
+                    BankExpansionPartEntry::Gated(G::bind_ranged(&gate_up[..]))
+                }
+                CheckedExpansionPart::Plain(up) => {
+                    BankExpansionPartEntry::Plain(G::bind_ranged(&up[..]))
+                }
+            }),
             masked_down_project: self.masked_down_project,
             stage_host: self.stage_host.as_ref().map(|sh| G::bind(&sh[..])),
         }
@@ -476,6 +531,11 @@ pub(crate) struct UnifiedDecodePorts {
     pub back_sources: NativePort,
     pub file_sources: NativePort,
     pub ready_slot: NativePort,
+    /// Boundary-parked (`!parks_in_kernels`, Vulkan) `DecodeFront` completion
+    /// signal emitted immediately before `land_gate` so it coalesces onto
+    /// `DecodeFront`'s existing submission after its trailing
+    /// `SHADER_WRITE -> HOST_READ` barrier. `None` on CUDA.
+    pub front_done: Option<NativeTimelinePort<seismic::timeline::Reached>>,
     pub land_gate: NativeTimelinePort<seismic::timeline::Gate>,
     /// GPU->Host completion signal (`WRITE_VALUE_32`) emitted immediately after
     /// `DecodeBack_Host` (Wave 1) and before `file_gate` (Wave 2), proving all
@@ -511,6 +571,7 @@ impl UnifiedDecodePorts {
             back_sources,
             file_sources,
             ready_slot,
+            front_done,
             land_gate,
             host_done,
             file_gate,
@@ -523,6 +584,13 @@ impl UnifiedDecodePorts {
         bindings.set(charges, back_sources, &flight.back_sources)?;
         bindings.set(charges, file_sources, &flight.file_sources)?;
         bindings.set(charges, ready_slot, &flight.ready_slot)?;
+        if let Some(front_done) = front_done {
+            let timeline = flight
+                .front_done
+                .as_ref()
+                .expect("unified decode graph declares front_done without a flight front_done timeline");
+            bindings.set_timeline(*front_done, timeline, flight.gen)?;
+        }
         bindings.set_timeline(*land_gate, &flight.land_gate, flight.gen)?;
         if let Some(host_done) = host_done {
             bindings.set_timeline(*host_done, &flight.host_done, flight.gen)?;
@@ -562,7 +630,7 @@ pub(crate) enum LayerBank<'p, 'a, G: GraphDraft + 'a> {
     Home,
 }
 
-impl<'a, G: GraphDraft + 'a> LayerBank<'_, 'a, G> {
+impl<'p, 'a, G: GraphDraft + 'a> LayerBank<'p, 'a, G> {
     /// The part of the planned expert stacks the layer's graph binds: the
     /// layer's home records in its resident form, else the planned values (a
     /// streamed layer's its group's records, `ResidentTarget::bound`).
@@ -576,6 +644,21 @@ impl<'a, G: GraphDraft + 'a> LayerBank<'_, 'a, G> {
     /// Whether the layer's experts are its bank's.
     pub(crate) fn banked(&self) -> bool {
         !matches!(self, Self::Held)
+    }
+
+    /// Reborrow this layer bank for a pre-mixer stage that precedes the main
+    /// feed-forward call on the same block.
+    pub(crate) fn reborrow(&mut self) -> LayerBank<'_, 'a, G> {
+        match self {
+            Self::Held => LayerBank::Held,
+            Self::Home => LayerBank::Home,
+            Self::Streamed(bank) => LayerBank::Streamed(BankGraph {
+                entries: bank.entries,
+                ports: &mut *bank.ports,
+                parks: &mut *bank.parks,
+                unified: bank.unified.as_deref_mut(),
+            }),
+        }
     }
 }
 
@@ -664,6 +747,14 @@ pub(crate) struct BankTopology {
     /// enqueued hardware DMA (`ExpertBankPlan::tier_copy_dma`) rather than SM
     /// `routed_copy`.
     pub tier_copy_dma: bool,
+    /// Whether `FusedInline` unified decode reads host-RAM misses directly
+    /// via zero-copy (`ExpertBankPlan::direct_tier_for_group`) instead of
+    /// routing through `DecodeReactor` CE DMA + zero-recopy VRAM admission.
+    pub direct_tier: bool,
+    /// Whether the target backend parks inside kernels (`BackendName::parks_in_kernels`).
+    /// False on Vulkan, where `DecodeFront` signals a host-visible `front_done`
+    /// timeline semaphore before `DecodeReactor` reads `ready_slot`.
+    pub parks_in_kernels: bool,
     pub record: RecordTensors<Element>,
     pub stored: RecordTensors<Element>,
 }
@@ -773,6 +864,8 @@ pub(crate) fn split<G: GraphDraft>(
         fronts: load.fronts_target() && !layer.is_draft(),
         placer: binding.placer,
         tier_copy_dma: plan.tier_copy_dma(),
+        direct_tier: plan.direct_tier_for_group(layer.group),
+        parks_in_kernels: plan.backend().parks_in_kernels(),
         record: binding.record.map(|_, tensor| tensor.resident),
         stored: binding.record.map(|_, tensor| tensor.source),
     };
@@ -829,11 +922,27 @@ pub(crate) struct ResidentGateUp<'d, A> {
     pub dimensions: &'d [(&'static str, Dim)],
 }
 
+/// A plain-expansion layer's resident up, which its streamed decode up
+/// computes each choice by ([`StreamedLayer::up`]): its arguments, at
+/// its dimensions.
+pub(crate) struct ResidentUp<'d, A> {
+    pub args: A,
+    pub dimensions: &'d [(&'static str, Dim)],
+}
+
 /// The extents a streamed layer's decode entries take beside its bank's.
 pub(crate) struct DecodeShape<'d> {
     /// `M`: the launch's rows.
     pub rows: &'d Dim,
 }
+
+type StreamedRht<'a, 'd, G> = (
+    <G as GraphDraft>::Binding<'a, block_fwht_256::Entry>,
+    seismic::Argument<u64>,
+    seismic::Argument<u32>,
+    &'d Dim,
+    &'d Dim,
+);
 
 impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, 'a, G, W> {
     /// The routed layer of `scope` of `form` with its `bank`'s graph, when
@@ -848,7 +957,8 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         bank: LayerBank<'p, 'a, G>,
     ) -> Result<Option<Self>, GraphError> {
         match (form, numbers, bank) {
-            (BankForm::Home, None, LayerBank::Home) | (BankForm::Held, None, LayerBank::Held) => Ok(None),
+            (BankForm::Home, None, LayerBank::Home)
+            | (BankForm::Held, None, LayerBank::Held) => Ok(None),
             (BankForm::Streamed(topology), Some(numbers), LayerBank::Streamed(BankGraph { mut entries, ports, parks, unified })) => {
                 // The plan alone says which layers have a CPU site
                 // (`ExpertBankPlan::sited`): a layer encodes the load's site
@@ -926,6 +1036,23 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         self.entries.can_split_hits()
     }
 
+    pub(crate) fn has_up_part(&self) -> bool {
+        matches!(self.entries.expansion, Some(BankExpansionPartEntry::Plain(_)))
+    }
+
+    /// Emit a `front_done` timeline signal immediately before `land_gate` on
+    /// boundary-parked backends (`!parks_in_kernels`, Vulkan), coalescing onto
+    /// `DecodeFront`'s existing submission after its trailing
+    /// `SHADER_WRITE -> HOST_READ` barrier so `DecodeReactor` never reads
+    /// unflushed GPU L2 lines in `ready_slot`, `front_sources_host`, or `file`.
+    /// Returns `None` on in-kernel-parked backends (CUDA), adding zero nodes.
+    pub(crate) fn signal_decode_front_done(
+        &self,
+        graph: &mut G,
+    ) -> Option<NativeTimelinePort<seismic::timeline::Reached>> {
+        (!self.topology.parks_in_kernels).then(|| graph.timeline(seismic::timeline::Signal))
+    }
+
     /// Record the unified decode ports and top-level `WAIT_VALUE_32` gate node
     /// into the block graph's `UnifiedDecodePorts` slot.
     #[allow(clippy::too_many_arguments)]
@@ -936,6 +1063,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         back_sources: NativePort,
         file_sources: NativePort,
         ready_slot: NativePort,
+        front_done: Option<NativeTimelinePort<seismic::timeline::Reached>>,
         land_gate: NativeTimelinePort<seismic::timeline::Gate>,
         host_done: Option<NativeTimelinePort<seismic::timeline::Reached>>,
         file_gate: Option<NativeTimelinePort<seismic::timeline::Gate>>,
@@ -949,6 +1077,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
                 back_sources,
                 file_sources,
                 ready_slot,
+                front_done,
                 land_gate,
                 host_done,
                 file_gate,
@@ -1134,12 +1263,10 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         into: Option<WorkflowTensor>,
         unless_resolved: Option<&NativePort>,
     ) -> Result<WorkflowTensor, GraphError> {
-        let entry = G::pick(
-            self.entries
-                .gate_up
-                .expect("a gated streamed layer's bank holds its gate/up passes (`bank_gate_up`)"),
-            rows,
-        );
+        let Some(BankExpansionPartEntry::Gated(gate_up)) = self.entries.expansion else {
+            panic!("a gated streamed layer's bank holds its gate/up passes (`bank_expansion`)");
+        };
+        let entry = G::pick(gate_up, rows);
         let numbers = self.numbers;
         let dimensions =
             [dimensions, &[("FLIGHT", numbers.flight.clone()), ("P", numbers.choices.clone())]].concat();
@@ -1167,6 +1294,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
             gate_scale,
             up_scale,
             glu_limit,
+            rht,
         } = args;
         let part_args = routed_gate_up_part::WorkflowArgs {
             normalized,
@@ -1180,6 +1308,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
             gate_scale,
             up_scale,
             glu_limit,
+            rht,
             routing: routing.into(),
             step: step.into(),
             late: late.into(),
@@ -1216,6 +1345,69 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         into: Option<WorkflowTensor>,
     ) -> Result<WorkflowTensor, GraphError> {
         self.gate_up_part_mode_under(graph, args, dimensions, rows, step, routing, late, into, None)
+    }
+
+    /// Run `routed_up_part` for a single decode pass (`late == 2` VRAM hits
+    /// reading `front_sources`, `late == 3` sourced misses reading masked
+    /// `back_sources`) into `product` (allocating a new local if `into` is `None`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn up_part_mode<'x>(
+        &mut self,
+        graph: &mut G,
+        args: routed_up::WorkflowArgs<'x>,
+        dimensions: &[(&str, Dim)],
+        rows: &Dim,
+        step: &WorkflowTensor,
+        routing: &WorkflowTensor,
+        late: i32,
+        into: Option<WorkflowTensor>,
+    ) -> Result<WorkflowTensor, GraphError> {
+        let Some(BankExpansionPartEntry::Plain(up)) = self.entries.expansion else {
+            panic!("a plain streamed layer's bank holds its up passes (`bank_expansion`)");
+        };
+        let entry = G::pick(up, rows);
+        let numbers = self.numbers;
+        let dimensions =
+            [dimensions, &[("FLIGHT", numbers.flight.clone()), ("P", numbers.choices.clone())]].concat();
+        let mut product_local;
+        let mut product_existing;
+        let product_ref: &mut WorkflowTensor = match into {
+            Some(existing) => {
+                product_existing = existing;
+                &mut product_existing
+            }
+            None => {
+                product_local = graph.local_for(entry, "product", &dimensions)?;
+                product_local.tensor_mut()
+            }
+        };
+        let routed_up::WorkflowArgs {
+            normalized,
+            routes,
+            sources,
+            expert_up,
+            tier_up,
+            up_scale,
+            activation,
+        } = args;
+        graph.enqueue(
+            entry,
+            &dimensions,
+            routed_up_part::WorkflowArgs {
+                normalized,
+                routes,
+                sources,
+                expert_up,
+                tier_up,
+                up_scale,
+                activation,
+                routing: routing.into(),
+                step: step.into(),
+                late: late.into(),
+                product: product_ref.into(),
+            },
+        )?;
+        Ok(product_ref.clone())
     }
 
     fn reads_inner(
@@ -1701,7 +1893,10 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         choices: &StepChoices<'_>,
         constants: &mut Vec<GraphConstant>,
     ) -> Result<WorkflowTensor, GraphError> {
-        let entry = G::pick(self.entries.gate_up.expect("a gated streamed layer's bank holds its gate/up passes (`bank_gate_up`)"), choices.rows);
+        let Some(BankExpansionPartEntry::Gated(gate_up)) = self.entries.expansion else {
+            panic!("a gated streamed layer's bank holds its gate/up passes (`bank_expansion`)");
+        };
+        let entry = G::pick(gate_up, choices.rows);
         let numbers = self.numbers;
         let dimensions =
             [dimensions, &[("FLIGHT", numbers.flight.clone()), ("P", numbers.choices.clone())]].concat();
@@ -1719,6 +1914,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
                 gate_scale,
                 up_scale,
                 glu_limit,
+                rht,
             } = args();
             let args = routed_gate_up_part::WorkflowArgs {
                 normalized,
@@ -1732,6 +1928,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
                 gate_scale,
                 up_scale,
                 glu_limit,
+                rht,
                 routing: step.routing.tensor().into(),
                 step: step.ports.step.tensor().into(),
                 late: i32::from(late).into(),
@@ -1776,27 +1973,46 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         down_dimensions: &[(&str, Dim)],
         expert_down: &WorkflowTensor,
         tier_down: &WorkflowTensorView,
+        down_scale: &WorkflowTensor,
         sources: &WorkflowTensorView,
         records: RecordTensors<&mut NativePort>,
         choices: &StepChoices<'_>,
+        always_project: bool,
+        rht: Option<StreamedRht<'a, '_, G>>,
         constants: &mut Vec<GraphConstant>,
-    ) -> Result<(WorkflowTensor, WorkflowTensor), GraphError> {
-        let gate_up_entry = G::pick(
-            self.entries
-                .gate_up
-                .expect("a gated streamed layer's bank holds its gate/up passes (`bank_gate_up`)"),
-            choices.rows,
-        );
+    ) -> Result<(WorkflowTensorView, WorkflowTensor), GraphError> {
+        let Some(BankExpansionPartEntry::Gated(gate_up)) = self.entries.expansion else {
+            panic!("a gated streamed layer's bank holds its gate/up passes (`bank_expansion`)");
+        };
+        let gate_up_entry = G::pick(gate_up, choices.rows);
         let Some(BankCombineEntry::General { project, .. }) = self.entries.combine else {
             return Err("gate_up_and_down_project requires general combine entries".into());
         };
         let project_entry = G::pick(project, choices.rows);
         let numbers = self.numbers;
-        let routing_dims = [("FLIGHT", numbers.flight.clone()), ("P", numbers.choices.clone())];
+        let routing_dims = [("FLIGHT", numbers.flight), ("P", numbers.choices)];
         let gate_up_dims = [dimensions, &routing_dims].concat();
         let down_dims = [down_dimensions, &routing_dims].concat();
         let mut product = graph.local_for(gate_up_entry, "product", &gate_up_dims)?;
         let mut published = graph.local_for(project_entry, "published", &down_dims)?;
+        let mut rht_state = match rht {
+            Some((rht_entry, seed, layer, selected, intermediate)) => {
+                let total_rows = choices.rows * *selected;
+                let rht_dims = [("R", total_rows), ("W", *intermediate)];
+                let product_rht = graph.local_for(rht_entry, "result", &rht_dims)?;
+                Some((
+                    rht_entry,
+                    seed,
+                    layer,
+                    rht_dims,
+                    total_rows,
+                    *selected,
+                    *intermediate,
+                    product_rht,
+                ))
+            }
+            None => None,
+        };
         let combine_policy = if step.ports.site.is_some() {
             magnitude_kernels::constants::POLICY_WHOLE
         } else {
@@ -1815,6 +2031,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
                 gate_scale,
                 up_scale,
                 glu_limit,
+                rht,
             } = args();
             let args = routed_gate_up_part::WorkflowArgs {
                 normalized,
@@ -1828,6 +2045,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
                 gate_scale,
                 up_scale,
                 glu_limit,
+                rht,
                 routing: step.routing.tensor().into(),
                 step: step.ports.step.tensor().into(),
                 late: i32::from(late).into(),
@@ -1850,49 +2068,412 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         let down_pass = |graph: &mut G,
                          step: &RoutedStep,
                          mode: i32,
-                         policy_word: u64,
-                         product: &NativePort,
+                         policy_word: Option<u64>,
+                         down_input: seismic::WorkflowTensorRef<'_>,
                          published: &mut NativePort| {
-            graph
-                .enqueue_under(
-                    project_entry,
-                    &down_dims,
-                    routed_down_project::WorkflowArgs {
-                        product: product.tensor().into(),
-                        routes: choices.routes.into(),
-                        sources: sources.into(),
-                        expert_down: expert_down.into(),
-                        tier_down: tier_down.into(),
-                        routing: step.routing.tensor().into(),
-                        step: step.ports.step.tensor().into(),
-                        mode: mode.into(),
-                        published: published.tensor_mut().into(),
-                    },
-                    &step.ports.policy,
-                    policy_word,
-                    seismic::LaunchEncoding::WhileClear,
-                )
-                .map(drop)
+            let args = routed_down_project::WorkflowArgs {
+                product: down_input,
+                routes: choices.routes.into(),
+                sources: sources.into(),
+                expert_down: expert_down.into(),
+                tier_down: tier_down.into(),
+                down_scale: down_scale.into(),
+                routing: step.routing.tensor().into(),
+                step: step.ports.step.tensor().into(),
+                mode: mode.into(),
+                published: published.tensor_mut().into(),
+            };
+            match policy_word {
+                Some(policy_word) => graph
+                    .enqueue_under(
+                        project_entry,
+                        &down_dims,
+                        args,
+                        &step.ports.policy,
+                        policy_word,
+                        seismic::LaunchEncoding::WhileClear,
+                    )
+                    .map(drop),
+                None => graph.enqueue(project_entry, &down_dims, args).map(drop),
+            }
         };
         gate_up_pass(graph, step, false, &mut product)?;
-        down_pass(graph, step, 0, combine_policy, &product, &mut published)?;
+        let down_input: WorkflowTensorView = if let Some((
+            rht_entry,
+            seed,
+            layer,
+            ref rht_dims,
+            total_rows,
+            selected,
+            intermediate,
+            ref mut product_rht,
+        )) = rht_state
+        {
+            let flat_in = product.tensor().reshape(&[total_rows, intermediate]);
+            graph.enqueue(
+                rht_entry,
+                rht_dims,
+                block_fwht_256::WorkflowArgs {
+                    input: (&flat_in).into(),
+                    seed,
+                    layer,
+                    role: (magnitude_kernels::constants::RHT_ROLE_DOWN as u32).into(),
+                    block_offset: 0u32.into(),
+                    result: product_rht.tensor_mut().into(),
+                },
+            )?;
+            product_rht
+                .tensor()
+                .reshape(&[*choices.rows, selected, intermediate])
+        } else {
+            product.tensor().slice_leading(0, *choices.rows)
+        };
+        down_pass(
+            graph,
+            step,
+            0,
+            (!always_project).then_some(combine_policy),
+            (&down_input).into(),
+            &mut published,
+        )?;
         self.settle(graph, step, records, choices, constants)?;
         gate_up_pass(graph, step, true, &mut product)?;
+        let down_input_late: WorkflowTensorView = if let Some((
+            rht_entry,
+            seed,
+            layer,
+            ref rht_dims,
+            total_rows,
+            selected,
+            intermediate,
+            ref mut product_rht,
+        )) = rht_state
+        {
+            let flat_in = product.tensor().reshape(&[total_rows, intermediate]);
+            graph.enqueue_under(
+                rht_entry,
+                rht_dims,
+                block_fwht_256::WorkflowArgs {
+                    input: (&flat_in).into(),
+                    seed,
+                    layer,
+                    role: (magnitude_kernels::constants::RHT_ROLE_DOWN as u32).into(),
+                    block_offset: 0u32.into(),
+                    result: product_rht.tensor_mut().into(),
+                },
+                &step.ports.policy,
+                magnitude_kernels::constants::POLICY_RESOLVED,
+                seismic::LaunchEncoding::WhileClear,
+            )?;
+            product_rht
+                .tensor()
+                .reshape(&[*choices.rows, selected, intermediate])
+        } else {
+            product.tensor().slice_leading(0, *choices.rows)
+        };
         down_pass(
             graph,
             step,
             3,
-            magnitude_kernels::constants::POLICY_RESOLVED,
-            &product,
+            Some(magnitude_kernels::constants::POLICY_RESOLVED),
+            (&down_input_late).into(),
             &mut published,
         )?;
-        Ok((product.tensor().clone(), published.tensor().clone()))
+        Ok((down_input_late, published.tensor().clone()))
+    }
+
+    /// A plain-expansion layer's decode up around its landing
+    /// ([`Self::settle`]), in two passes of `routed_up_part` over one product,
+    /// mirroring [`Self::gate_up`].
+    pub(crate) fn up<'x>(
+        &mut self,
+        graph: &mut G,
+        step: &mut RoutedStep,
+        ResidentUp { args, dimensions }: ResidentUp<'_, impl Fn() -> routed_up::WorkflowArgs<'x>>,
+        records: RecordTensors<&mut NativePort>,
+        choices: &StepChoices<'_>,
+        constants: &mut Vec<GraphConstant>,
+    ) -> Result<WorkflowTensor, GraphError> {
+        let Some(BankExpansionPartEntry::Plain(up)) = self.entries.expansion else {
+            panic!("a plain streamed layer's bank holds its up passes (`bank_expansion`)");
+        };
+        let entry = G::pick(up, choices.rows);
+        let numbers = self.numbers;
+        let dimensions =
+            [dimensions, &[("FLIGHT", numbers.flight.clone()), ("P", numbers.choices.clone())]].concat();
+        let mut product = graph.local_for(entry, "product", &dimensions)?;
+        let pass = |graph: &mut G, step: &RoutedStep, late: bool, product: &mut NativePort| {
+            let routed_up::WorkflowArgs {
+                normalized,
+                routes,
+                sources,
+                expert_up,
+                tier_up,
+                up_scale,
+                activation,
+            } = args();
+            let args = routed_up_part::WorkflowArgs {
+                normalized,
+                routes,
+                sources,
+                expert_up,
+                tier_up,
+                up_scale,
+                activation,
+                routing: step.routing.tensor().into(),
+                step: step.ports.step.tensor().into(),
+                late: i32::from(late).into(),
+                product: product.tensor_mut().into(),
+            };
+            match late {
+                false => graph.enqueue(entry, &dimensions, args).map(drop),
+                true => graph
+                    .enqueue_under(
+                        entry,
+                        &dimensions,
+                        args,
+                        &step.ports.policy,
+                        magnitude_kernels::constants::POLICY_RESOLVED,
+                        seismic::LaunchEncoding::WhileClear,
+                    )
+                    .map(drop),
+            }
+        };
+        pass(graph, step, false, &mut product)?;
+        self.settle(graph, step, records, choices, constants)?;
+        pass(graph, step, true, &mut product)?;
+        Ok(product.tensor().clone())
+    }
+
+    /// A plain-expansion general layer's decode `up` AND `down_project` around
+    /// its landing ([`Self::settle`]), mirroring [`Self::gate_up_and_down_project`].
+    ///
+    /// When `rht` is `Some((entry, seed, layer))`, `product` remains canonical
+    /// (unrotated) across both early-hit and late-miss passes and each pass
+    /// writes `block_fwht_256(product)` into a separate `product_rht` buffer so
+    /// retained early hits are never double-transformed.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn up_and_down_project<'x>(
+        &mut self,
+        graph: &mut G,
+        step: &mut RoutedStep,
+        ResidentUp { args, dimensions }: ResidentUp<'_, impl Fn() -> routed_up::WorkflowArgs<'x>>,
+        down_dimensions: &[(&str, Dim)],
+        expert_down: &WorkflowTensor,
+        tier_down: &WorkflowTensorView,
+        down_scale: &WorkflowTensor,
+        sources: &WorkflowTensorView,
+        records: RecordTensors<&mut NativePort>,
+        choices: &StepChoices<'_>,
+        always_project: bool,
+        rht: Option<(
+            G::Binding<'a, block_fwht_256::Entry>,
+            seismic::Argument<u64>,
+            seismic::Argument<u32>,
+            &Dim,
+            &Dim,
+        )>,
+        constants: &mut Vec<GraphConstant>,
+    ) -> Result<(WorkflowTensorView, WorkflowTensor), GraphError> {
+        let Some(BankExpansionPartEntry::Plain(up)) = self.entries.expansion else {
+            panic!("a plain streamed layer's bank holds its up passes (`bank_expansion`)");
+        };
+        let up_entry = G::pick(up, choices.rows);
+        let Some(BankCombineEntry::General { project, .. }) = self.entries.combine else {
+            return Err("up_and_down_project requires general combine entries".into());
+        };
+        let project_entry = G::pick(project, choices.rows);
+        let numbers = self.numbers;
+        let routing_dims = [("FLIGHT", numbers.flight.clone()), ("P", numbers.choices.clone())];
+        let up_dims = [dimensions, &routing_dims].concat();
+        let down_dims = [down_dimensions, &routing_dims].concat();
+        let mut product = graph.local_for(up_entry, "product", &up_dims)?;
+        let mut published = graph.local_for(project_entry, "published", &down_dims)?;
+        let mut rht_state = match rht {
+            Some((rht_entry, seed, layer, selected, intermediate)) => {
+                let total_rows = choices.rows * selected;
+                let rht_dims = [("R", total_rows.clone()), ("W", intermediate.clone())];
+                let product_rht = graph.local_for(rht_entry, "result", &rht_dims)?;
+                Some((
+                    rht_entry,
+                    seed,
+                    layer,
+                    rht_dims,
+                    total_rows,
+                    selected.clone(),
+                    intermediate.clone(),
+                    product_rht,
+                ))
+            }
+            None => None,
+        };
+        let combine_policy = if step.ports.site.is_some() {
+            magnitude_kernels::constants::POLICY_WHOLE
+        } else {
+            magnitude_kernels::constants::POLICY_RESOLVED
+        };
+        let up_pass = |graph: &mut G, step: &RoutedStep, late: bool, product: &mut NativePort| {
+            let routed_up::WorkflowArgs {
+                normalized,
+                routes,
+                sources,
+                expert_up,
+                tier_up,
+                up_scale,
+                activation,
+            } = args();
+            let args = routed_up_part::WorkflowArgs {
+                normalized,
+                routes,
+                sources,
+                expert_up,
+                tier_up,
+                up_scale,
+                activation,
+                routing: step.routing.tensor().into(),
+                step: step.ports.step.tensor().into(),
+                late: i32::from(late).into(),
+                product: product.tensor_mut().into(),
+            };
+            match late {
+                false => graph.enqueue(up_entry, &up_dims, args).map(drop),
+                true => graph
+                    .enqueue_under(
+                        up_entry,
+                        &up_dims,
+                        args,
+                        &step.ports.policy,
+                        magnitude_kernels::constants::POLICY_RESOLVED,
+                        seismic::LaunchEncoding::WhileClear,
+                    )
+                    .map(drop),
+            }
+        };
+        let down_pass = |graph: &mut G,
+                         step: &RoutedStep,
+                         mode: i32,
+                         policy_word: Option<u64>,
+                         down_input: WorkflowTensorRef<'_>,
+                         published: &mut NativePort| {
+            let args = routed_down_project::WorkflowArgs {
+                product: down_input,
+                routes: choices.routes.into(),
+                sources: sources.into(),
+                expert_down: expert_down.into(),
+                tier_down: tier_down.into(),
+                down_scale: down_scale.into(),
+                routing: step.routing.tensor().into(),
+                step: step.ports.step.tensor().into(),
+                mode: mode.into(),
+                published: published.tensor_mut().into(),
+            };
+            match policy_word {
+                Some(policy_word) => graph
+                    .enqueue_under(
+                        project_entry,
+                        &down_dims,
+                        args,
+                        &step.ports.policy,
+                        policy_word,
+                        seismic::LaunchEncoding::WhileClear,
+                    )
+                    .map(drop),
+                None => graph.enqueue(project_entry, &down_dims, args).map(drop),
+            }
+        };
+        up_pass(graph, step, false, &mut product)?;
+        let down_input: WorkflowTensorView = if let Some((
+            rht_entry,
+            seed,
+            layer,
+            ref rht_dims,
+            ref total_rows,
+            ref selected,
+            ref intermediate,
+            ref mut product_rht,
+        )) = rht_state
+        {
+            let flat_in = product.tensor().reshape(&[total_rows.clone(), intermediate.clone()]);
+            graph.enqueue(
+                rht_entry,
+                rht_dims,
+                block_fwht_256::WorkflowArgs {
+                    input: (&flat_in).into(),
+                    seed,
+                    layer,
+                    role: (magnitude_kernels::constants::RHT_ROLE_DOWN as u32).into(),
+                    block_offset: 0u32.into(),
+                    result: product_rht.tensor_mut().into(),
+                },
+            )?;
+            product_rht
+                .tensor()
+                .reshape(&[choices.rows.clone(), selected.clone(), intermediate.clone()])
+        } else {
+            product.tensor().slice_leading(0, choices.rows.clone())
+        };
+        down_pass(
+            graph,
+            step,
+            0,
+            (!always_project).then_some(combine_policy),
+            (&down_input).into(),
+            &mut published,
+        )?;
+        self.settle(graph, step, records, choices, constants)?;
+        up_pass(graph, step, true, &mut product)?;
+        let down_input_late: WorkflowTensorView = if let Some((
+            rht_entry,
+            seed,
+            layer,
+            ref rht_dims,
+            ref total_rows,
+            ref selected,
+            ref intermediate,
+            ref mut product_rht,
+        )) = rht_state
+        {
+            let flat_in = product.tensor().reshape(&[total_rows.clone(), intermediate.clone()]);
+            graph.enqueue_under(
+                rht_entry,
+                rht_dims,
+                block_fwht_256::WorkflowArgs {
+                    input: (&flat_in).into(),
+                    seed,
+                    layer,
+                    role: (magnitude_kernels::constants::RHT_ROLE_DOWN as u32).into(),
+                    block_offset: 0u32.into(),
+                    result: product_rht.tensor_mut().into(),
+                },
+                &step.ports.policy,
+                magnitude_kernels::constants::POLICY_RESOLVED,
+                seismic::LaunchEncoding::WhileClear,
+            )?;
+            product_rht
+                .tensor()
+                .reshape(&[choices.rows.clone(), selected.clone(), intermediate.clone()])
+        } else {
+            product.tensor().slice_leading(0, choices.rows.clone())
+        };
+        down_pass(
+            graph,
+            step,
+            3,
+            Some(magnitude_kernels::constants::POLICY_RESOLVED),
+            (&down_input_late).into(),
+            &mut published,
+        )?;
+        Ok((down_input_late, published.tensor().clone()))
     }
 
     /// The layer's combine with the CPU's answer and the dimensions of its
     /// site table (`FLIGHT`, `SW`), where the layer has a site: its
     /// projections, then its sum, which waits for the answer when a choice
     /// of the step is the CPU's.
+    pub(crate) fn direct_tier(&self) -> bool {
+        self.topology.direct_tier
+    }
+
     pub(crate) fn site_combine(&self) -> Option<(BankCombineEntry<'a, G>, [(&'static str, Dim); 2])> {
         self.entries.site?;
         let combine = self.entries.combine?;
@@ -2453,11 +3034,11 @@ pub(crate) fn streams(load: &ModelLoadPlan, scope: WeightScope) -> bool {
     load.expert_bank().is_some_and(|bank| bank.feed_forward(scope).is_some())
 }
 
-/// Whether the streamed feed-forward of `scope` has a resident form
-/// (`RunStage::Resident`): its bank was planned whole
-/// (`ExpertBankPlan::resident`), so it starts whole.
+/// Whether the streamed feed-forward of `scope` has a sealed resident form
+/// (`RunStage::Resident`): its bank may hold every expert at home
+/// (`ExpertBankPlan::may_hold_homes`).
 pub(crate) fn resident_form(load: &ModelLoadPlan, scope: WeightScope) -> bool {
-    streams(load, scope) && load.expert_bank().is_some_and(|bank| bank.resident)
+    streams(load, scope) && load.expert_bank().is_some_and(ExpertBankPlan::may_hold_homes)
 }
 
 impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, 'a, G, W> {
@@ -2532,6 +3113,7 @@ mod tests {
                 )
                 .unwrap();
         }
+        let front_done = graph.timeline(seismic::timeline::Signal);
         let land_gate = graph.timeline(seismic::timeline::Wait);
         let host_done = graph.timeline(seismic::timeline::Signal);
         let file_gate = graph.timeline(seismic::timeline::Wait);
@@ -2542,6 +3124,7 @@ mod tests {
             back_sources,
             file_sources,
             ready_slot,
+            front_done: Some(front_done),
             land_gate,
             host_done: Some(host_done),
             file_gate: Some(file_gate),
@@ -2560,6 +3143,7 @@ mod tests {
             back_sources: Tensor::zeros(&charges, Element::f32(), &[1, 4]).unwrap(),
             file_sources: Tensor::zeros(&charges, Element::f32(), &[1, 4]).unwrap(),
             ready_slot: Tensor::zeros(&charges, Element::f32(), &[1, 4]).unwrap(),
+            front_done: Some(Timeline::new(&device).unwrap()),
             land_gate: Timeline::new(&device).unwrap(),
             host_done: Timeline::new(&device).unwrap(),
             file_gate: Timeline::new(&device).unwrap(),

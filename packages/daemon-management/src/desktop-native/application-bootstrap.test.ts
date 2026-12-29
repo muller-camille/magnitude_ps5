@@ -55,6 +55,39 @@ describe("application bootstrap selection", () => {
     expect(select(installed, false, { MAGNITUDE_DEV_DATA_DIR: "/isolated", MAGNITUDE_DEV_PORT: "12345" }))
       .toEqual({ dataDirectory: "/isolated", isolated: true, port: 12345, endpoint: "http://127.0.0.1:12345" })
     expect(select(installed, false, { MAGNITUDE_DEV_PORT: "12345" }).port).toBe(10100)
+    expect(select(installed, false, { MAGNITUDE_PORT: "10250" }))
+      .toEqual({ dataDirectory: "/home/user/.magnitude", isolated: false, port: 10250, endpoint: "http://127.0.0.1:10250" })
+  })
+
+  it("reads network.port from config.json and lets MAGNITUDE_PORT override it", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-profile-port-"))
+    try {
+      const dataDirectory = join(root, ".magnitude")
+      await mkdir(dataDirectory, { recursive: true })
+      await writeFile(join(dataDirectory, "config.json"), JSON.stringify({ network: { port: 10200 } }))
+
+      const fromConfig = resolveApplicationProfile({
+        runtime: installed, home: root, platform: "linux", acceptance: false, environment: {},
+      })
+      expect(fromConfig).toEqual({
+        dataDirectory, isolated: false, port: 10200, endpoint: "http://127.0.0.1:10200",
+      })
+      const command = applicationServiceCommand({
+        output: "DiagnosticTail", runtime: installed, profile: fromConfig,
+        platform: "linux", architecture: "x64", environment: {},
+      })
+      expect(command.arguments).toEqual(["serve", "--data-dir", dataDirectory, "--port", "10200"])
+
+      const fromEnv = resolveApplicationProfile({
+        runtime: installed, home: root, platform: "linux", acceptance: false,
+        environment: { MAGNITUDE_PORT: "10300" },
+      })
+      expect(fromEnv).toEqual({
+        dataDirectory, isolated: false, port: 10300, endpoint: "http://127.0.0.1:10300",
+      })
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
   })
 
   it.each([
@@ -77,9 +110,45 @@ describe("application bootstrap selection", () => {
     const options = { output: "DiagnosticTail" as const, runtime: development, profile, platform: "darwin", architecture: "arm64" }
     const command = applicationServiceCommand({ ...options, environment: { MAGNITUDE_BUN_PATH: "/tools/bun" } })
     expect(command.executable).toBe("/tools/bun")
-    expect(command.arguments[0]).toBe("/work/Magnitude Source/packages/acn/src/binary.ts")
+    expect(command.arguments.slice(0, 2)).toEqual(["--use-system-ca", "/work/Magnitude Source/packages/acn/src/binary.ts"])
     expect(command.environment.MAGNITUDE_ICN_PATH).toBe("/work/Magnitude Source/inference/target/development/installation.json")
     expect(command.environment.MAGNITUDE_NATIVE_HOST).toBe("/work/Magnitude Source/packages/daemon-management/dist/native/darwin-arm64/desktop-host.node")
     expect(applicationServiceCommand({ ...options, environment: { MAGNITUDE_ICN_PATH: "/external/engine" } }).environment.MAGNITUDE_ICN_PATH).toBe("/external/engine")
+  })
+
+  it("preserves loopback addresses in NO_PROXY whenever a proxy variable is configured", () => {
+    const profile = resolveApplicationProfile({ runtime: installed, home: "/home/user", platform: "darwin", acceptance: false, environment: {} })
+    const command = applicationServiceCommand({
+      output: "DiagnosticTail",
+      runtime: installed,
+      profile,
+      platform: "darwin",
+      architecture: "arm64",
+      environment: { HTTPS_PROXY: "http://proxy.corp:8080", NO_PROXY: ".internal" },
+    })
+    expect(command.environment.HTTPS_PROXY).toBe("http://proxy.corp:8080")
+    expect(command.environment.NO_PROXY).toBe(".internal,127.0.0.1,localhost,::1")
+  })
+
+  it("emits no case-duplicate environment keys on Windows with proxy variables and case-colliding overrides", () => {
+    const winInstalled: ApplicationRuntime = { _tag: "Installed", resourcesDirectory: "C:\\Magnitude\\resources", layout: "Desktop" }
+    const profile = resolveApplicationProfile({ runtime: winInstalled, home: "C:\\Users\\Alice", platform: "win32", acceptance: false, environment: {} })
+    const command = applicationServiceCommand({
+      output: "DiagnosticTail",
+      runtime: winInstalled,
+      profile,
+      platform: "win32",
+      architecture: "x64",
+      environment: {
+        HTTP_PROXY: "http://127.0.0.1:7890",
+        http_proxy: "http://127.0.0.1:7890",
+        no_proxy: ".corp",
+        magnitude_native_host: "C:\\stale\\desktop-host.node",
+      },
+    })
+    const keysUpper = Object.keys(command.environment).map(k => k.toUpperCase())
+    expect(new Set(keysUpper).size).toBe(keysUpper.length)
+    expect(command.environment.NO_PROXY).toBe(".corp,127.0.0.1,localhost,::1")
+    expect(command.environment.MAGNITUDE_NATIVE_HOST).toBe("C:\\Magnitude\\resources\\desktop-host.node")
   })
 })

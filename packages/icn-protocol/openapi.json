@@ -77,8 +77,8 @@
               }
             }
           },
-          "503": {
-            "description": "Memory or request capacity is temporarily unavailable",
+          "529": {
+            "description": "Server is temporarily overloaded",
             "content": {
               "application/json": {
                 "schema": {
@@ -163,6 +163,86 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/candidates/contexts": {
+      "post": {
+        "tags": [
+          "candidates"
+        ],
+        "operationId": "listContextCandidates",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ContextCandidatesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Context rungs for the target, assessed from its native limit down to 4K",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContextCandidatesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Target not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The operation conflicts with the model's current state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The repository's metadata or a file's header is invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Context rung assessment failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -824,6 +904,182 @@
           },
           "500": {
             "description": "Hardware discovery failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/hardware/devices": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "getHardwareDevices",
+        "responses": {
+          "200": {
+            "description": "Active GPU selection on the inference host",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HardwareDeviceSelection"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "GPU device control unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "setHardwareDevices",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetHardwareDevicesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated active GPU selection without restarting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HardwareDeviceSelection"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid GPU selection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Cannot switch GPU selection right now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to switch GPU selection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/hardware/memory-limits": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "getHardwareMemoryLimits",
+        "responses": {
+          "200": {
+            "description": "Active RAM and VRAM memory limits on the inference host",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HardwareMemoryLimits"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Memory limits control unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "setHardwareMemoryLimits",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HardwareMemoryLimits"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated RAM and VRAM memory limits without restarting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HardwareMemoryLimits"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid memory limits",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Cannot update memory limits right now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to update memory limits",
             "content": {
               "application/json": {
                 "schema": {
@@ -1636,6 +1892,84 @@
           },
           "500": {
             "description": "Properties unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/residency/idle-timeout": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "getModelIdleTimeout",
+        "responses": {
+          "200": {
+            "description": "Active idle-unload timeout for resident models",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelIdleTimeout"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Idle-unload timeout control unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "setModelIdleTimeout",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModelIdleTimeout"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated idle-unload timeout for resident models without restarting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelIdleTimeout"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid idle-unload timeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to update idle-unload timeout",
             "content": {
               "application/json": {
                 "schema": {
@@ -3238,8 +3572,18 @@
           },
           "seed": {
             "type": "integer",
-            "format": "int32",
-            "minimum": 0
+            "format": "int64"
+          },
+          "logit_bias": {
+            "type": "object",
+            "description": "Token ids the model never selects, mapped to `-100`. No other bias\nvalue is supported.",
+            "additionalProperties": {
+              "type": "number",
+              "format": "float"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           },
           "n": {
             "type": "integer",
@@ -3263,8 +3607,14 @@
           "store": {
             "type": "boolean"
           },
+          "reasoning": {
+            "$ref": "#/components/schemas/ChatReasoningRequest"
+          },
           "reasoning_effort": {
             "$ref": "#/components/schemas/ReasoningEffortRequest"
+          },
+          "enable_thinking": {
+            "type": "boolean"
           },
           "thinking_budget_tokens": {
             "type": "integer",
@@ -3387,6 +3737,24 @@
           {
             "type": "object",
             "required": [
+              "refusal",
+              "type"
+            ],
+            "properties": {
+              "refusal": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "refusal"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
               "image_url",
               "type"
             ],
@@ -3427,7 +3795,7 @@
             ],
             "properties": {
               "content": {
-                "type": "string"
+                "$ref": "#/components/schemas/ChatContentRequest"
               },
               "role": {
                 "type": "string",
@@ -3445,7 +3813,7 @@
             ],
             "properties": {
               "content": {
-                "type": "string"
+                "$ref": "#/components/schemas/ChatContentRequest"
               },
               "role": {
                 "type": "string",
@@ -3480,9 +3848,13 @@
             ],
             "properties": {
               "content": {
-                "type": [
-                  "string",
-                  "null"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ChatContentRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "reasoning_content": {
@@ -3506,7 +3878,6 @@
             "type": "object",
             "required": [
               "tool_call_id",
-              "content",
               "role"
             ],
             "properties": {
@@ -3514,7 +3885,14 @@
                 "type": "string"
               },
               "content": {
-                "$ref": "#/components/schemas/ChatContentRequest"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ChatContentRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "name": {
                 "type": "string"
@@ -3528,6 +3906,23 @@
             }
           }
         ]
+      },
+      "ChatReasoningRequest": {
+        "type": "object",
+        "properties": {
+          "effort": {
+            "$ref": "#/components/schemas/ReasoningEffortRequest"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "max_tokens": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "ChatToolCallRequest": {
         "type": "object",
@@ -3947,11 +4342,218 @@
           }
         ]
       },
+      "ContextAttachment": {
+        "type": "object",
+        "required": [
+          "modelId",
+          "context"
+        ],
+        "properties": {
+          "modelId": {
+            "$ref": "#/components/schemas/ModelId"
+          },
+          "context": {
+            "$ref": "#/components/schemas/ContextChoice"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ContextCandidatesRequest": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "candidate",
+              "_tag"
+            ],
+            "properties": {
+              "candidate": {
+                "$ref": "#/components/schemas/ModelCandidate"
+              },
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Candidate"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "modelId",
+              "_tag"
+            ],
+            "properties": {
+              "modelId": {
+                "$ref": "#/components/schemas/ModelId"
+              },
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Model"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "ContextCandidatesResponse": {
+        "type": "object",
+        "required": [
+          "nativeLimit",
+          "rungs"
+        ],
+        "properties": {
+          "nativeLimit": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "autoRung": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "autoShortfallBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "rungs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContextRungPreview"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "ContextChoice": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "_tag"
+            ],
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Auto"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "tokens",
+              "_tag"
+            ],
+            "properties": {
+              "tokens": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Fixed"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "A model's configured serving context: automatic (largest fitting rung at or above 32K) or a\nfixed rung on the model's context ladder."
+      },
+      "ContextDrafterEffect": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "method",
+              "_tag"
+            ],
+            "properties": {
+              "method": {
+                "$ref": "#/components/schemas/SpeculativeMethod"
+              },
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Unlocks"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "method",
+              "_tag"
+            ],
+            "properties": {
+              "method": {
+                "$ref": "#/components/schemas/SpeculativeMethod"
+              },
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Withholds"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "ContextRungPreview": {
+        "type": "object",
+        "required": [
+          "tokens",
+          "isNative",
+          "fits",
+          "memoryBytes"
+        ],
+        "properties": {
+          "tokens": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "isNative": {
+            "type": "boolean"
+          },
+          "fits": {
+            "type": "boolean"
+          },
+          "shortfallBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "memoryBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "placement": {
+            "$ref": "#/components/schemas/ModelPlacement"
+          },
+          "residency": {
+            "$ref": "#/components/schemas/ModelResidency"
+          },
+          "drafterEffect": {
+            "$ref": "#/components/schemas/ContextDrafterEffect"
+          }
+        },
+        "additionalProperties": false
+      },
       "CountTokensRequest": {
         "type": "object",
         "description": "`count_tokens` takes only what renders the prompt; generation controls\nsuch as `max_tokens` belong to Messages alone.",
         "required": [
-          "model",
           "messages"
         ],
         "properties": {
@@ -4005,6 +4607,42 @@
           }
         }
       },
+      "CustomTool": {
+        "type": "object",
+        "required": [
+          "name",
+          "input_schema"
+        ],
+        "properties": {
+          "type": {
+            "$ref": "#/components/schemas/CustomToolType"
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "cache_control": {}
+        },
+        "additionalProperties": false
+      },
+      "CustomToolType": {
+        "type": "string",
+        "enum": [
+          "custom"
+        ]
+      },
       "DefaultGenerationSettings": {
         "type": "object",
         "required": [
@@ -4018,6 +4656,14 @@
           }
         },
         "additionalProperties": false
+      },
+      "DeviceSelectionMode": {
+        "type": "string",
+        "description": "How the inference service chooses which GPUs to serve models on.",
+        "enum": [
+          "automatic",
+          "custom"
+        ]
       },
       "DownloadFailure": {
         "oneOf": [
@@ -4098,6 +4744,20 @@
               "_tag": {
                 "type": "string",
                 "enum": [
+                  "ProxyAuthenticationRequired"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "_tag"
+            ],
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
                   "LocalStorageFailure"
                 ]
               }
@@ -4131,6 +4791,25 @@
                 "type": "string",
                 "enum": [
                   "HuggingFaceAccessRequired"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The model source refused access for a non-gated reason (such as a regional\nrestriction), carrying the source's refusal message.",
+            "required": [
+              "message",
+              "_tag"
+            ],
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "SourceAccessRefused"
                 ]
               }
             }
@@ -4184,7 +4863,7 @@
       },
       "DrafterCandidate": {
         "type": "object",
-        "description": "One drafter a model may use. `automatic` says whether automatic choice may take it: the engine\nbinds it, the user didn't enter it, with it the model still fits when it fits without one, and\nwhen measured decode speeds are available it meaningfully speeds up decoding on this machine.\n`withheld_reason` names why an eligible bound candidate was not marked `automatic`.\nThe first automatic candidate, in order, is the preselected drafter.",
+        "description": "One drafter a model may use. `automatic` says whether automatic choice may take it: the engine\nbinds it, the user didn't enter it, and with it the model still fits when it fits without one.\n`withheld_reason` names why an eligible bound candidate was not marked `automatic`.\nThe first automatic candidate, in order, is the preselected drafter.",
         "required": [
           "category",
           "reference",
@@ -4527,8 +5206,7 @@
         "type": "string",
         "description": "Why a model's automatic drafter was withheld on this machine.",
         "enum": [
-          "DoesNotFit",
-          "NotFasterOnThisMachine"
+          "DoesNotFit"
         ]
       },
       "EnsureModelInstanceRequest": {
@@ -4934,8 +5612,7 @@
       "FunctionDefinitionRequest": {
         "type": "object",
         "required": [
-          "name",
-          "parameters"
+          "name"
         ],
         "properties": {
           "name": {
@@ -5158,6 +5835,26 @@
         },
         "additionalProperties": false
       },
+      "HardwareDeviceSelection": {
+        "type": "object",
+        "description": "Current active device selection on the inference host.",
+        "required": [
+          "mode",
+          "deviceIds"
+        ],
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/DeviceSelectionMode"
+          },
+          "deviceIds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HardwareDeviceId"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
       "HardwareDiagnosticSource": {
         "oneOf": [
           {
@@ -5362,6 +6059,15 @@
         },
         "additionalProperties": false
       },
+      "HardwareInterconnect": {
+        "type": "string",
+        "description": "Physical GPU-to-GPU interconnect fabric.",
+        "enum": [
+          "nv_link",
+          "pcie_p2p",
+          "pcie"
+        ]
+      },
       "HardwareMachineIdentity": {
         "type": "object",
         "description": "The machine's maker and model, as its firmware names them; a snapshot has none where its\nfirmware does not name both.",
@@ -5387,6 +6093,31 @@
               "string",
               "null"
             ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "HardwareMemoryLimits": {
+        "type": "object",
+        "description": "Configured RAM and VRAM limits across the inference host's memory stores.",
+        "properties": {
+          "host": {
+            "$ref": "#/components/schemas/HardwareStoreMemoryLimit",
+            "description": "System RAM (or unified memory on Apple Silicon / APUs)."
+          },
+          "vram": {
+            "$ref": "#/components/schemas/HardwareStoreMemoryLimit",
+            "description": "Default limit for discrete GPUs unless overridden in `devices`."
+          },
+          "devices": {
+            "type": "object",
+            "description": "Per-physical-GPU overrides keyed by backend-independent physical ID\n(`uuid:...` / `registry:...`). Replaces `vram` for that GPU.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/HardwareStoreMemoryLimit"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           }
         },
         "additionalProperties": false
@@ -5550,7 +6281,22 @@
           },
           "selected_executor": {
             "$ref": "#/components/schemas/HardwareDeviceId",
-            "description": "The serving device: the executor the service selected once over its topology, which it\nassesses every model on and loads every model on. The service does not run without one."
+            "description": "The primary serving device (rank 0 for multi-GPU selection)."
+          },
+          "selected_executors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HardwareDeviceId"
+            },
+            "description": "All active serving devices in rank order (`[selected_executor]` for single-device,\nall participating GPUs for multi-GPU selection)."
+          },
+          "device_selection_mode": {
+            "$ref": "#/components/schemas/DeviceSelectionMode",
+            "description": "Whether the service automatically pools compatible GPUs or uses a custom subset."
+          },
+          "interconnect": {
+            "$ref": "#/components/schemas/HardwareInterconnect",
+            "description": "Strongest GPU-to-GPU interconnect across the active GPUs when multiple GPUs are selected."
           },
           "host_ram": {
             "$ref": "#/components/schemas/HardwareHostRam",
@@ -5609,7 +6355,40 @@
           "allocation_capacity_bytes": {
             "type": "integer",
             "format": "int64",
-            "description": "The capacity within process limits.",
+            "description": "The capacity within OS/cgroup process limits and configured memory limits.",
+            "minimum": 0
+          },
+          "os_limited": {
+            "type": "boolean",
+            "description": "True when an OS, cgroup, or job limit caps this store below physical\n`total_capacity_bytes` (independent of user-configured limits)."
+          },
+          "os_capacity_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "OS/cgroup-capped store capacity when `os_limited` is true (before\napplying user-configured memory limits).",
+            "minimum": 0
+          },
+          "configured_limit": {
+            "$ref": "#/components/schemas/HardwareStoreMemoryLimit",
+            "description": "Active user-configured limit governing this store, when any."
+          }
+        },
+        "additionalProperties": false
+      },
+      "HardwareStoreMemoryLimit": {
+        "type": "object",
+        "description": "Configured memory limit for one store (host RAM / unified memory, or a GPU's VRAM).",
+        "properties": {
+          "maxBytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Hard ceiling on bytes Magnitude itself may hold in this store.",
+            "minimum": 0
+          },
+          "reserveBytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Minimum bytes kept free in this store for OS / other workloads.",
             "minimum": 0
           }
         },
@@ -5632,6 +6411,9 @@
           },
           "executor": {
             "$ref": "#/components/schemas/HardwareDeviceId"
+          },
+          "interconnect": {
+            "$ref": "#/components/schemas/HardwareInterconnect"
           }
         },
         "additionalProperties": false
@@ -5674,11 +6456,7 @@
         "type": "object",
         "required": [
           "status",
-          "ready",
-          "version",
-          "apiVersion",
-          "instanceId",
-          "nativeBuild"
+          "ready"
         ],
         "properties": {
           "status": {
@@ -5943,7 +6721,7 @@
       },
       "HuggingFaceRepositoryCheckRequest": {
         "type": "object",
-        "description": "A listed repository to check: what the search listed it as. `architecture` is the Hub's,\nwhich decides only when the repository's model file can't be read; `restricted` is whether the\nlisting is gated or private, so its reads are kept for the credential that made them.",
+        "description": "A listed repository to check: what the search listed it as. `architecture` is the Hub's,\nwhich decides only when the repository's model file can't be read; `restricted` is whether the\nlisting is gated or private, so its reads are kept for the credential that made them;\n`background` marks idle prewarming checks that must yield to interactive and catalog work.",
         "required": [
           "repository",
           "commit",
@@ -5960,6 +6738,9 @@
             "type": "string"
           },
           "restricted": {
+            "type": "boolean"
+          },
+          "background": {
             "type": "boolean"
           }
         },
@@ -6714,6 +7495,9 @@
           "profile": {
             "$ref": "#/components/schemas/ServingProfile"
           },
+          "contextChoice": {
+            "$ref": "#/components/schemas/ContextChoice"
+          },
           "state": {
             "$ref": "#/components/schemas/LocalModelState"
           },
@@ -6918,6 +7702,18 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/DrafterAttachment"
+            }
+          },
+          "contexts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContextAttachment"
+            }
+          },
+          "sampling": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SamplingAttachment"
             }
           }
         },
@@ -7153,6 +7949,9 @@
                 "format": "int64",
                 "minimum": 0
               },
+              "domain": {
+                "$ref": "#/components/schemas/MemoryShortageDomain"
+              },
               "_tag": {
                 "type": "string",
                 "enum": [
@@ -7163,6 +7962,15 @@
           }
         ],
         "description": "Why a model that fits the machine could not be given its memory."
+      },
+      "MemoryShortageDomain": {
+        "type": "string",
+        "description": "Which memory domain could not admit a model load.",
+        "enum": [
+          "gpu_memory",
+          "system_memory",
+          "storage"
+        ]
       },
       "Message": {
         "type": "object",
@@ -7227,7 +8035,6 @@
       "MessagesRequest": {
         "type": "object",
         "required": [
-          "model",
           "messages",
           "max_tokens"
         ],
@@ -7285,8 +8092,7 @@
               "integer",
               "null"
             ],
-            "format": "int32",
-            "minimum": 0
+            "format": "int64"
           },
           "tools": {
             "type": "array",
@@ -7439,6 +8245,9 @@
               "drafter": {
                 "$ref": "#/components/schemas/DrafterVerdict"
               },
+              "tightFitContext": {
+                "$ref": "#/components/schemas/TightFitContext"
+              },
               "_tag": {
                 "type": "string",
                 "enum": [
@@ -7583,6 +8392,9 @@
               "drafterWithheld": {
                 "type": "boolean"
               },
+              "contextChoice": {
+                "$ref": "#/components/schemas/ContextChoice"
+              },
               "drafterWithheldReason": {
                 "$ref": "#/components/schemas/DrafterWithheldReason"
               },
@@ -7681,6 +8493,9 @@
           },
           "drafter": {
             "$ref": "#/components/schemas/CandidateDrafter"
+          },
+          "context": {
+            "$ref": "#/components/schemas/ContextChoice"
           }
         },
         "additionalProperties": false
@@ -8205,6 +9020,25 @@
         "type": "string",
         "description": "A model's identity. Two `local:` IDs are the same model exactly when their hashes match: the\nlabel is for reading only, so equality, order and hashing ignore it."
       },
+      "ModelIdleTimeout": {
+        "type": "object",
+        "description": "Active idle-unload timeout for resident models on the inference host.\n`None` disables automatic idle unloading.",
+        "required": [
+          "minutes"
+        ],
+        "properties": {
+          "minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "maximum": 65535,
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false
+      },
       "ModelInstallationOwnership": {
         "type": "string",
         "enum": [
@@ -8370,7 +9204,18 @@
               },
               "device": {
                 "$ref": "#/components/schemas/ModelLoadDevice",
-                "description": "The device the worker opened and serves on."
+                "description": "The primary device the worker opened and serves on (rank 0 for multi-GPU)."
+              },
+              "devices": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ModelLoadDevice"
+                },
+                "description": "All active devices the worker opened and serves on, in rank order."
+              },
+              "mesh": {
+                "$ref": "#/components/schemas/ModelMeshPlacement",
+                "description": "Multi-GPU placement summary when assessed or loaded on a multi-GPU host."
               },
               "_tag": {
                 "type": "string",
@@ -8649,6 +9494,12 @@
           },
           "device": {
             "$ref": "#/components/schemas/ModelLoadDevice"
+          },
+          "devices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModelLoadDevice"
+            }
           }
         },
         "additionalProperties": false
@@ -8665,6 +9516,49 @@
           "loading_weights",
           "finalizing"
         ]
+      },
+      "ModelMeshPlacement": {
+        "type": "object",
+        "description": "Where a fitting model's weights are held as it runs, as its files store them, so the four sum\nto its weights: `device_bytes` in the serving device's memory (GPU memory, or unified memory on\nApple silicon); `host_bytes` in host RAM beside a discrete device; `disk_bytes` the routed\nexperts neither holds, streamed from the model file as steps miss them; `lookup_disk_bytes` the\nrows of tables read by row (an embedding) that host RAM has no room to cache beside the model,\nwhich each token looks up a few rows of on disk. What it holds beside its weights is its memory\nbreakdown's.\nMulti-GPU placement details for an assessed or loaded model.",
+        "required": [
+          "gpuCount"
+        ],
+        "properties": {
+          "gpuCount": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "devices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HardwareDeviceId"
+            }
+          },
+          "splitPercents": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          "gpuSplitBytes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          "interconnect": {
+            "$ref": "#/components/schemas/HardwareInterconnect"
+          },
+          "singleGpuReason": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       },
       "ModelMetadata": {
         "type": "object",
@@ -8976,7 +9870,6 @@
       },
       "ModelPlacement": {
         "type": "object",
-        "description": "Where a fitting model's weights are held as it runs, as its files store them, so the four sum\nto its weights: `device_bytes` in the serving device's memory (GPU memory, or unified memory on\nApple silicon); `host_bytes` in host RAM beside a discrete device; `disk_bytes` the routed\nexperts neither holds, streamed from the model file as steps miss them; `lookup_disk_bytes` the\nrows of tables read by row (an embedding) that host RAM has no room to cache beside the model,\nwhich each token looks up a few rows of on disk. What it holds beside its weights is its memory\nbreakdown's.",
         "required": [
           "deviceBytes",
           "hostBytes",
@@ -9003,6 +9896,9 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "mesh": {
+            "$ref": "#/components/schemas/ModelMeshPlacement"
           }
         },
         "additionalProperties": false
@@ -9666,6 +10562,67 @@
           }
         ]
       },
+      "ResponseCompactionInput": {
+        "type": "object",
+        "required": [
+          "type",
+          "encrypted_content"
+        ],
+        "properties": {
+          "type": {
+            "$ref": "#/components/schemas/ResponseCompactionInputType"
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "encrypted_content": {
+            "type": "string"
+          }
+        }
+      },
+      "ResponseCompactionInputType": {
+        "type": "string",
+        "enum": [
+          "compaction"
+        ]
+      },
+      "ResponseCompactionTrigger": {
+        "type": "object",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "$ref": "#/components/schemas/ResponseCompactionTriggerType"
+          }
+        }
+      },
+      "ResponseCompactionTriggerType": {
+        "type": "string",
+        "enum": [
+          "compaction_trigger"
+        ]
+      },
+      "ResponseConfigurationUpdate": {
+        "type": "object",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "$ref": "#/components/schemas/ResponseConfigurationUpdateType"
+          }
+        }
+      },
+      "ResponseConfigurationUpdateType": {
+        "type": "string",
+        "enum": [
+          "configuration_update"
+        ]
+      },
       "ResponseContentBlock": {
         "oneOf": [
           {
@@ -9805,7 +10762,6 @@
       "ResponseCreateRequest": {
         "type": "object",
         "required": [
-          "model",
           "input",
           "tool_choice"
         ],
@@ -9849,8 +10805,7 @@
               "integer",
               "null"
             ],
-            "format": "int32",
-            "minimum": 0
+            "format": "int64"
           },
           "tools": {
             "type": [
@@ -10125,8 +11080,7 @@
         "type": "object",
         "required": [
           "type",
-          "name",
-          "parameters"
+          "name"
         ],
         "properties": {
           "type": {
@@ -10141,13 +11095,7 @@
               "null"
             ]
           },
-          "parameters": {
-            "type": "object",
-            "additionalProperties": {},
-            "propertyNames": {
-              "type": "string"
-            }
-          },
+          "parameters": {},
           "strict": {
             "type": [
               "boolean",
@@ -10189,6 +11137,15 @@
           },
           {
             "$ref": "#/components/schemas/ResponseFunctionCallOutput"
+          },
+          {
+            "$ref": "#/components/schemas/ResponseCompactionInput"
+          },
+          {
+            "$ref": "#/components/schemas/ResponseCompactionTrigger"
+          },
+          {
+            "$ref": "#/components/schemas/ResponseConfigurationUpdate"
           }
         ]
       },
@@ -10514,6 +11471,28 @@
                 ]
               }
             }
+          },
+          {
+            "type": "object",
+            "required": [
+              "id",
+              "encrypted_content",
+              "type"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "encrypted_content": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "compaction"
+                ]
+              }
+            }
           }
         ]
       },
@@ -10701,9 +11680,6 @@
       },
       "ResponseText": {
         "type": "object",
-        "required": [
-          "format"
-        ],
         "properties": {
           "format": {
             "$ref": "#/components/schemas/ResponseTextFormat"
@@ -10867,6 +11843,58 @@
           "assistant"
         ]
       },
+      "SamplingAttachment": {
+        "type": "object",
+        "required": [
+          "modelId",
+          "sampling"
+        ],
+        "properties": {
+          "modelId": {
+            "$ref": "#/components/schemas/ModelId"
+          },
+          "sampling": {
+            "$ref": "#/components/schemas/SamplingParameters"
+          }
+        },
+        "additionalProperties": false
+      },
+      "SamplingParameters": {
+        "type": "object",
+        "description": "Per-model default sampling parameters applied by local inference APIs when a request omits them.",
+        "properties": {
+          "temperature": {
+            "type": "number",
+            "format": "float"
+          },
+          "topP": {
+            "type": "number",
+            "format": "float"
+          },
+          "topK": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "minP": {
+            "type": "number",
+            "format": "float"
+          },
+          "repetitionPenalty": {
+            "type": "number",
+            "format": "float"
+          },
+          "presencePenalty": {
+            "type": "number",
+            "format": "float"
+          },
+          "frequencyPenalty": {
+            "type": "number",
+            "format": "float"
+          }
+        },
+        "additionalProperties": false
+      },
       "ServableModelBundle": {
         "oneOf": [
           {
@@ -10925,6 +11953,25 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "SetHardwareDevicesRequest": {
+        "type": "object",
+        "description": "Request to update the inference host's active GPU selection without restarting.",
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/DeviceSelectionMode"
+          },
+          "deviceIds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HardwareDeviceId"
+            }
           }
         },
         "additionalProperties": false
@@ -11423,6 +12470,25 @@
           }
         ]
       },
+      "TightFitContext": {
+        "type": "object",
+        "description": "The highest context rung below 32K at which an otherwise `DoesNotFit` model still fits.",
+        "required": [
+          "tokens"
+        ],
+        "properties": {
+          "tokens": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "estimatedTokensPerSecond": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "additionalProperties": false
+      },
       "Timings": {
         "type": "object",
         "required": [
@@ -11507,31 +12573,14 @@
         "additionalProperties": false
       },
       "Tool": {
-        "type": "object",
-        "required": [
-          "name",
-          "input_schema"
-        ],
-        "properties": {
-          "name": {
-            "type": "string"
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/CustomTool"
           },
-          "description": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "input_schema": {
-            "type": "object",
-            "additionalProperties": {},
-            "propertyNames": {
-              "type": "string"
-            }
-          },
-          "cache_control": {}
-        },
-        "additionalProperties": false
+          {
+            "type": "object"
+          }
+        ]
       },
       "ToolChoiceModeRequest": {
         "type": "string",

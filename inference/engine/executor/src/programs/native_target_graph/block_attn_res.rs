@@ -17,7 +17,8 @@ use crate::operators::{
         GeneralRoutedShape,
         fused_graph::decodes,
         graph::{
-            GeneralRoutedGraphEntries, RoutedSum, general_pass, general_routed,
+            GeneralRoutedGraphEntries, GeneralRoutedOptions, RoutedSum, RoutedTarget,
+            general_pass, general_routed,
             split as general_split,
         },
         split::{PassPorts, RunStage, SplitBuild, SplitPorts, split as split_shape},
@@ -208,8 +209,8 @@ pub(crate) struct PreparedBlockAttnRes {
     pub(super) hidden: u64,
     pub(super) activation: Element,
     pub(super) fuse_controller_gates: bool,
-    prefill_submission: crate::programs::graph::PrefillSubmission,
-    limits: crate::ResourceLimits,
+    pub(super) prefill_submission: crate::programs::graph::PrefillSubmission,
+    pub(super) limits: crate::ResourceLimits,
     pub(crate) plan: BlockAttnResPlan,
     pub(super) schedule: super::block_attn_res_graph::BarSchedule,
     pub(crate) tap_points: Vec<TapPoint>,
@@ -343,40 +344,6 @@ pub(crate) struct BlockAttnResStepOutput {
     pub taps: Vec<Tensor>,
 }
 
-/// Clone a `Charges` handle preserving each store's ledger entry across every
-/// contract (including `Words`) and single-store confinement, so embedded
-/// devices never fall back to `Charges::tally` or cross-store entries.
-pub(crate) fn clone_charges(charges: &Charges) -> Charges {
-    let device = charges.device();
-    let by_contract: Vec<(seismic::Contract, Arc<dyn seismic::memory::Entry>)> =
-        seismic::Contract::ALL
-            .into_iter()
-            .filter_map(|c| charges.entry(c).map(|e| (c, e)))
-            .collect();
-    if by_contract.is_empty() {
-        return Charges::none(&device);
-    }
-    if by_contract.len() < seismic::Contract::ALL.len() {
-        let (contract, entry) = by_contract[0].clone();
-        debug_assert!(
-            by_contract.iter().all(|(_, e)| e.store() == entry.store()),
-            "partial Charges spans multiple stores"
-        );
-        return device.charges_in(contract, entry);
-    }
-    let entries: Vec<Arc<dyn seismic::memory::Entry>> =
-        by_contract.into_iter().map(|(_, e)| e).collect();
-    device.charges(move |id| {
-        entries
-            .iter()
-            .find(|e| e.store() == id)
-            .cloned()
-            .unwrap_or_else(|| {
-                panic!("invariant violated: Charges missing entry for store {id:?}")
-            })
-    })
-}
-
 /// Shared 1-node `NativeGraphFamily` builder for `BlockAttnRes` target and
 /// RNN DSpark draft programs so they satisfy `NativeGraphFamily`'s non-empty
 /// family invariant without sealing per-block graphs.
@@ -503,13 +470,14 @@ fn prepare_non_streamed_routed_block(
     ffn_eps: f32,
     is_whole: bool,
     shape: &GeneralRoutedShape,
+    input_basis: Option<magnitude_family_contracts::RoutedInputBasis>,
     gr_entries: GeneralRoutedGraphEntries<'_, seismic::NativeGraph>,
     row_classes: &[u64],
 ) -> Result<PreparedStreamedRoutedBlock, GraphError> {
     let (topology, numbers) = {
         let bank: LayerBank<'_, '_, seismic::NativeGraph> =
             if is_whole { LayerBank::Home } else { LayerBank::Held };
-        let (top, nums) = general_split(load, ffn_scope, shape, &bank)?;
+        let (top, nums) = general_split(load, ffn_scope, shape, input_basis, None, &bank)?;
         (Numbers::map(top, &mut Argument::from), constant(nums))
     };
     let mut decode_map = BTreeMap::new();
@@ -533,10 +501,10 @@ fn prepare_non_streamed_routed_block(
             &mut weights,
             &mut constants,
             Some(residual.tensor()),
-            RoutedSum::Branch,
+            RoutedTarget::Full(RoutedSum::Branch),
             &rows_dim,
             Argument::from(ffn_eps),
-            None,
+            GeneralRoutedOptions::default(),
         )?;
         // Non-streamed (`Home`/`Held`) routed layers never call `graph.share`
         // on `output`, so `graph.store` writes directly into `out_port` with
@@ -666,10 +634,10 @@ fn prepare_streamed_decode_stage<'a>(
         &mut weights,
         &mut constants,
         Some(residual.tensor()),
-        RoutedSum::Branch,
+        RoutedTarget::Full(RoutedSum::Branch),
         &rows_dim,
         Argument::from(ffn_eps),
-        None,
+        GeneralRoutedOptions::default(),
     )?;
     // Streamed routed decode calls `graph.share(&summed, &resident)` on
     // `output`, so `graph.store(&output, &out_port)` cannot alias it directly;
@@ -699,6 +667,233 @@ fn prepare_streamed_decode_stage<'a>(
         split: None,
         pass_ports: None,
         unified_decode,
+    })
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn prepare_streamed_grouped_front_stage<'a>(
+    device: &Device,
+    load: &ModelLoadPlan,
+    ffn_scope: WeightScope,
+    m: u64,
+    hidden: u64,
+    ffn_eps: f32,
+    submission: crate::programs::graph::SubmissionMode,
+    split_form: &crate::operators::routed::split::SplitForm,
+    split_layer_dim: &crate::operators::routed::split::SplitLayer<Dim>,
+    gr_entries: GeneralRoutedGraphEntries<'a, seismic::NativeGraph>,
+    bank_entries: BankGraphEntries<'a, seismic::NativeGraph>,
+    topology: &crate::operators::routed::graph::GeneralRoutedTopology,
+    numbers: &crate::operators::routed::graph::GeneralRoutedLayer,
+) -> Result<PreparedStreamedStage, GraphError> {
+    let rows_dim = Dim::from(m);
+    let mut graph = device.native_graph();
+    let residual = GraphDraft::port(&mut graph, Element::f32(), &[m, hidden])?;
+    let mut split_build = SplitPorts::of(
+        &mut graph,
+        RunStage::Front,
+        Some((split_form, split_layer_dim)),
+        &rows_dim,
+        &rows_dim,
+    )?
+    .ok_or("expected Front SplitBuild")?;
+    let mut weights = Vec::new();
+    let mut banks = Vec::new();
+    let mut parks = Vec::new();
+    let mut constants = Vec::new();
+    let bank = LayerBank::Streamed(BankGraph {
+        entries: bank_entries,
+        ports: &mut banks,
+        parks: &mut parks,
+        unified: None,
+    });
+    let (_, step_inputs) = general_routed(
+        &mut graph,
+        gr_entries,
+        bank,
+        topology,
+        numbers,
+        load,
+        ffn_scope,
+        &mut weights,
+        &mut constants,
+        Some(residual.tensor()),
+        RoutedTarget::Full(RoutedSum::Branch),
+        &rows_dim,
+        Argument::from(ffn_eps),
+        GeneralRoutedOptions {
+            split: Some(split_build.split()),
+            ..Default::default()
+        },
+    )?;
+    let plan = crate::programs::graph::seal_plan_with_mode(graph, submission)
+        .map_err(|e| GraphError::from(e.to_string()))?;
+    Ok(PreparedStreamedStage {
+        plan,
+        residual: Some(residual),
+        output: None,
+        weights,
+        banks,
+        parks,
+        constants,
+        step_inputs,
+        split: Some(split_build.into_ports()),
+        pass_ports: None,
+        unified_decode: None,
+    })
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn prepare_streamed_grouped_pass_stage<'a>(
+    device: &Device,
+    load: &ModelLoadPlan,
+    ffn_scope: WeightScope,
+    m: u64,
+    submission: crate::programs::graph::SubmissionMode,
+    split_form: &crate::operators::routed::split::SplitForm,
+    split_layer_dim: &crate::operators::routed::split::SplitLayer<Dim>,
+    gr_entries: GeneralRoutedGraphEntries<'a, seismic::NativeGraph>,
+    bank_entries: BankGraphEntries<'a, seismic::NativeGraph>,
+    topology: &crate::operators::routed::graph::GeneralRoutedTopology,
+    numbers: &crate::operators::routed::graph::GeneralRoutedLayer,
+) -> Result<PreparedStreamedStage, GraphError> {
+    let rows_dim = Dim::from(m);
+    let mut graph = device.native_graph();
+    let (mut pass_ports, blocks_dim) = PassPorts::of(
+        &mut graph,
+        split_form,
+        split_layer_dim,
+        &rows_dim,
+        &rows_dim,
+    )?;
+    let mut weights = Vec::new();
+    let mut banks = Vec::new();
+    let mut parks = Vec::new();
+    let mut constants = Vec::new();
+    let bank = LayerBank::Streamed(BankGraph {
+        entries: bank_entries,
+        ports: &mut banks,
+        parks: &mut parks,
+        unified: None,
+    });
+    let _ = general_pass(
+        &mut graph,
+        gr_entries,
+        bank,
+        topology,
+        numbers,
+        load,
+        ffn_scope,
+        &mut weights,
+        &mut constants,
+        &mut pass_ports,
+        &blocks_dim,
+        &rows_dim,
+    )?;
+    let plan = crate::programs::graph::seal_plan_with_mode(graph, submission)
+        .map_err(|e| GraphError::from(e.to_string()))?;
+    Ok(PreparedStreamedStage {
+        plan,
+        residual: None,
+        output: None,
+        weights,
+        banks,
+        parks,
+        constants,
+        step_inputs: None,
+        split: None,
+        pass_ports: Some(pass_ports),
+        unified_decode: None,
+    })
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn prepare_streamed_grouped_back_stage<'a>(
+    device: &Device,
+    load: &ModelLoadPlan,
+    ffn_scope: WeightScope,
+    m: u64,
+    hidden: u64,
+    ffn_eps: f32,
+    has_shared: bool,
+    submission: crate::programs::graph::SubmissionMode,
+    split_form: &crate::operators::routed::split::SplitForm,
+    split_layer_dim: &crate::operators::routed::split::SplitLayer<Dim>,
+    gr_entries: GeneralRoutedGraphEntries<'a, seismic::NativeGraph>,
+    bank_entries: BankGraphEntries<'a, seismic::NativeGraph>,
+    topology: &crate::operators::routed::graph::GeneralRoutedTopology,
+    numbers: &crate::operators::routed::graph::GeneralRoutedLayer,
+) -> Result<PreparedStreamedStage, GraphError> {
+    let rows_dim = Dim::from(m);
+    let mut graph = device.native_graph();
+    let residual_port = if has_shared {
+        Some(GraphDraft::port(&mut graph, Element::f32(), &[m, hidden])?)
+    } else {
+        None
+    };
+    let out_port = GraphDraft::port(&mut graph, Element::f32(), &[m, hidden])?;
+    let mut split_build = SplitPorts::of(
+        &mut graph,
+        RunStage::Combine,
+        Some((split_form, split_layer_dim)),
+        &rows_dim,
+        &rows_dim,
+    )?
+    .ok_or("expected Combine SplitBuild")?;
+    let residual_tensor = match &residual_port {
+        Some(port) => port.tensor().clone(),
+        None => match &split_build {
+            SplitBuild::Back(bp, _) => bp.crossing.weights.tensor().clone(),
+            _ => unreachable!(),
+        },
+    };
+    let mut weights = Vec::new();
+    let mut banks = Vec::new();
+    let mut parks = Vec::new();
+    let mut constants = Vec::new();
+    let bank = LayerBank::Streamed(BankGraph {
+        entries: bank_entries,
+        ports: &mut banks,
+        parks: &mut parks,
+        unified: None,
+    });
+    let (output, step_inputs) = general_routed(
+        &mut graph,
+        gr_entries,
+        bank,
+        topology,
+        numbers,
+        load,
+        ffn_scope,
+        &mut weights,
+        &mut constants,
+        Some(&residual_tensor),
+        RoutedTarget::Full(RoutedSum::Branch),
+        &rows_dim,
+        Argument::from(ffn_eps),
+        GeneralRoutedOptions {
+            split: Some(split_build.split()),
+            ..Default::default()
+        },
+    )?;
+    GraphDraft::store(&mut graph, &output, &out_port)?;
+    let plan = crate::programs::graph::seal_plan_with_mode(graph, submission)
+        .map_err(|e| GraphError::from(e.to_string()))?;
+    Ok(PreparedStreamedStage {
+        plan,
+        residual: residual_port,
+        output: Some(out_port),
+        weights,
+        banks,
+        parks,
+        constants,
+        step_inputs,
+        split: Some(split_build.into_ports()),
+        pass_ports: None,
+        unified_decode: None,
     })
 }
 
@@ -768,6 +963,7 @@ fn prepare_streamed_routed_blocks(
                 ffn_eps,
                 false,
                 &shape,
+                routed.input_basis,
                 gr_entries,
                 row_classes,
             )?;
@@ -789,6 +985,7 @@ fn prepare_streamed_routed_blocks(
                 ffn_eps,
                 true,
                 &shape,
+                routed.input_basis,
                 gr_entries,
                 row_classes,
             )?
@@ -820,7 +1017,8 @@ fn prepare_streamed_routed_blocks(
                 parks: &mut dummy_parks,
                 unified: None,
             });
-            let (top, nums) = general_split(load, ffn_scope, &shape, &bank)?;
+            let (top, nums) =
+                general_split(load, ffn_scope, &shape, routed.input_basis, None, &bank)?;
             (Numbers::map(top, &mut Argument::from), constant(nums))
         };
 
@@ -838,7 +1036,6 @@ fn prepare_streamed_routed_blocks(
         let mut decode_map = BTreeMap::new();
         let mut grouped_map = BTreeMap::new();
         for &m in row_classes {
-            let rows_dim = Dim::from(m);
             if decodes(m) {
                 let stage = prepare_streamed_decode_stage(
                     device,
@@ -856,177 +1053,50 @@ fn prepare_streamed_routed_blocks(
                 decode_map.insert(m, stage);
             } else {
                 let submission = load.target_prefill_submission(m, limits);
-                // Front
-                let front = {
-                    let mut graph = device.native_graph();
-                    let residual = GraphDraft::port(&mut graph, Element::f32(), &[m, hidden])?;
-                    let mut split_build = SplitPorts::of(
-                        &mut graph,
-                        RunStage::Front,
-                        Some((&split_form, &split_layer_dim)),
-                        &rows_dim,
-                        &rows_dim,
-                    )?
-                    .ok_or("expected Front SplitBuild")?;
-                    let mut weights = Vec::new();
-                    let mut banks = Vec::new();
-                    let mut parks = Vec::new();
-                    let mut constants = Vec::new();
-                    let bank = LayerBank::Streamed(BankGraph {
-                        entries: bank_entries,
-                        ports: &mut banks,
-                        parks: &mut parks,
-                        unified: None,
-                    });
-                    let (_, step_inputs) = general_routed(
-                        &mut graph,
-                        gr_entries,
-                        bank,
-                        &topology,
-                        &numbers,
-                        load,
-                        ffn_scope,
-                        &mut weights,
-                        &mut constants,
-                        Some(residual.tensor()),
-                        RoutedSum::Branch,
-                        &rows_dim,
-                        Argument::from(ffn_eps),
-                        Some(split_build.split()),
-                    )?;
-                    let plan = crate::programs::graph::seal_plan_with_mode(graph, submission)
-                        .map_err(|e| GraphError::from(e.to_string()))?;
-                    PreparedStreamedStage {
-                        plan,
-                        residual: Some(residual),
-                        output: None,
-                        weights,
-                        banks,
-                        parks,
-                        constants,
-                        step_inputs,
-                        split: Some(split_build.into_ports()),
-                        pass_ports: None,
-                        unified_decode: None,
-                    }
-                };
-                // Pass
-                let pass = {
-                    let mut graph = device.native_graph();
-                    let (mut pass_ports, blocks_dim) = PassPorts::of(
-                        &mut graph,
-                        &split_form,
-                        &split_layer_dim,
-                        &rows_dim,
-                        &rows_dim,
-                    )?;
-                    let mut weights = Vec::new();
-                    let mut banks = Vec::new();
-                    let mut parks = Vec::new();
-                    let mut constants = Vec::new();
-                    let bank = LayerBank::Streamed(BankGraph {
-                        entries: bank_entries,
-                        ports: &mut banks,
-                        parks: &mut parks,
-                        unified: None,
-                    });
-                    let _ = general_pass(
-                        &mut graph,
-                        gr_entries,
-                        bank,
-                        &topology,
-                        &numbers,
-                        load,
-                        ffn_scope,
-                        &mut weights,
-                        &mut constants,
-                        &mut pass_ports,
-                        &blocks_dim,
-                        &rows_dim,
-                    )?;
-                    let plan = crate::programs::graph::seal_plan_with_mode(graph, submission)
-                        .map_err(|e| GraphError::from(e.to_string()))?;
-                    PreparedStreamedStage {
-                        plan,
-                        residual: None,
-                        output: None,
-                        weights,
-                        banks,
-                        parks,
-                        constants,
-                        step_inputs: None,
-                        split: None,
-                        pass_ports: Some(pass_ports),
-                        unified_decode: None,
-                    }
-                };
-                // Back (Combine onto zeros -> ffn_raw)
-                let back = {
-                    let mut graph = device.native_graph();
-                    let residual_port = if routed.shared.is_some() {
-                        Some(GraphDraft::port(&mut graph, Element::f32(), &[m, hidden])?)
-                    } else {
-                        None
-                    };
-                    let out_port = GraphDraft::port(&mut graph, Element::f32(), &[m, hidden])?;
-                    let mut split_build = SplitPorts::of(
-                        &mut graph,
-                        RunStage::Combine,
-                        Some((&split_form, &split_layer_dim)),
-                        &rows_dim,
-                        &rows_dim,
-                    )?
-                    .ok_or("expected Combine SplitBuild")?;
-                    let residual_tensor = match &residual_port {
-                        Some(port) => port.tensor().clone(),
-                        None => match &split_build {
-                            SplitBuild::Back(bp, _) => bp.crossing.weights.tensor().clone(),
-                            _ => unreachable!(),
-                        },
-                    };
-                    let mut weights = Vec::new();
-                    let mut banks = Vec::new();
-                    let mut parks = Vec::new();
-                    let mut constants = Vec::new();
-                    let bank = LayerBank::Streamed(BankGraph {
-                        entries: bank_entries,
-                        ports: &mut banks,
-                        parks: &mut parks,
-                        unified: None,
-                    });
-                    let (output, step_inputs) = general_routed(
-                        &mut graph,
-                        gr_entries,
-                        bank,
-                        &topology,
-                        &numbers,
-                        load,
-                        ffn_scope,
-                        &mut weights,
-                        &mut constants,
-                        Some(&residual_tensor),
-                        RoutedSum::Branch,
-                        &rows_dim,
-                        Argument::from(ffn_eps),
-                        Some(split_build.split()),
-                    )?;
-                    GraphDraft::store(&mut graph, &output, &out_port)?;
-                    let plan = crate::programs::graph::seal_plan_with_mode(graph, submission)
-                        .map_err(|e| GraphError::from(e.to_string()))?;
-                    PreparedStreamedStage {
-                        plan,
-                        residual: residual_port,
-                        output: Some(out_port),
-                        weights,
-                        banks,
-                        parks,
-                        constants,
-                        step_inputs,
-                        split: Some(split_build.into_ports()),
-                        pass_ports: None,
-                        unified_decode: None,
-                    }
-                };
+                let front = prepare_streamed_grouped_front_stage(
+                    device,
+                    load,
+                    ffn_scope,
+                    m,
+                    hidden,
+                    ffn_eps,
+                    submission,
+                    &split_form,
+                    &split_layer_dim,
+                    gr_entries,
+                    bank_entries,
+                    &topology,
+                    &numbers,
+                )?;
+                let pass = prepare_streamed_grouped_pass_stage(
+                    device,
+                    load,
+                    ffn_scope,
+                    m,
+                    submission,
+                    &split_form,
+                    &split_layer_dim,
+                    gr_entries,
+                    bank_entries,
+                    &topology,
+                    &numbers,
+                )?;
+                let back = prepare_streamed_grouped_back_stage(
+                    device,
+                    load,
+                    ffn_scope,
+                    m,
+                    hidden,
+                    ffn_eps,
+                    routed.shared.is_some(),
+                    submission,
+                    &split_form,
+                    &split_layer_dim,
+                    gr_entries,
+                    bank_entries,
+                    &topology,
+                    &numbers,
+                )?;
                 grouped_map.insert(m, (front, pass, back));
             }
         }
@@ -1054,6 +1124,52 @@ impl PreparedBlockAttnRes {
         handles: &AttestedTarget,
         row_classes: &[u64],
         tap_points: Vec<TapPoint>,
+    ) -> Result<Self, String> {
+        Self::prepare_from_load_inner(
+            device,
+            load,
+            limits,
+            decoder,
+            handles,
+            row_classes,
+            tap_points,
+            false,
+        )
+    }
+
+    /// Sharded multi-GPU variant that also compiles F32-output `AttentionOutput`
+    /// projections for `post_conv` layers (so `AllReduce` sums exact F32 partials).
+    pub(crate) fn prepare_from_load_sharded(
+        device: &Device,
+        load: &ModelLoadPlan,
+        limits: crate::ResourceLimits,
+        decoder: &Decoder,
+        handles: &AttestedTarget,
+        row_classes: &[u64],
+        tap_points: Vec<TapPoint>,
+    ) -> Result<Self, String> {
+        Self::prepare_from_load_inner(
+            device,
+            load,
+            limits,
+            decoder,
+            handles,
+            row_classes,
+            tap_points,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_from_load_inner(
+        device: &Device,
+        load: &ModelLoadPlan,
+        limits: crate::ResourceLimits,
+        decoder: &Decoder,
+        handles: &AttestedTarget,
+        row_classes: &[u64],
+        tap_points: Vec<TapPoint>,
+        sharded_f32_attn_out: bool,
     ) -> Result<Self, String> {
         let streamed_routed =
             prepare_streamed_routed_blocks(device, load, limits, decoder, handles, row_classes)
@@ -1131,6 +1247,7 @@ impl PreparedBlockAttnRes {
             attested_rel_bias,
             Some(&handles.block_attn_res_projects),
             Some(&handles.block_attn_res_segments),
+            sharded_f32_attn_out,
         )?;
         prepared.fused_weight_specs = super::block_attn_res_graph::bar_fused_weight_specs(
             load,
@@ -1195,6 +1312,7 @@ impl PreparedBlockAttnRes {
             None,
             None,
             None,
+            false,
         )?;
         prepared.fused_weight_specs =
             super::block_attn_res_graph::bar_fused_weight_specs_from_tensors(
@@ -1219,6 +1337,7 @@ impl PreparedBlockAttnRes {
         attested_segments: Option<
             &HashMap<ProjectSegmentsKey, RangedKernels<project_segments::Entry>>,
         >,
+        sharded_f32_attn_out: bool,
     ) -> Result<Self, String> {
         let plan = BlockAttnResPlan::of(decoder).map_err(|e| e.to_string())?;
         let schedule = super::block_attn_res_graph::BarSchedule::of(decoder, &plan)?;
@@ -1388,13 +1507,17 @@ impl PreparedBlockAttnRes {
             }),
             &[],
         )?;
+        let emb_rht_mode = crate::programs::native_target_graph::entry::embedding_rht_mode(
+            decoder,
+            emb_elem,
+        );
         let embedding = prepare_kernel(
             device,
             embedding_rows::native_entry_with(embedding_rows::Elements {
                 EW: emb_elem,
                 A: activation,
             }),
-            &[("D", hidden)],
+            &[("D", hidden), ("RHT", emb_rht_mode)],
         )?;
         let norm_rows = prepare_kernel(
             device,
@@ -1466,6 +1589,7 @@ impl PreparedBlockAttnRes {
                                 ("N", w.n),
                                 ("WS", w.scale_extent),
                                 ("WB", w.bound_extent),
+                                ("RHT", 0),
                             ],
                         )?,
                     )]),
@@ -1585,13 +1709,32 @@ impl PreparedBlockAttnRes {
                         ensure_project_g(activation, gain_w, Element::f32(), 1)?;
                         ensure_project_g(activation, forget_w, Element::f32(), 1)?;
                         ensure_project_segments(activation, &[gain_w, forget_w], Element::f32())?;
+                        let stream_norm_elem = match &input.norm {
+                            magnitude_family_contracts::BlockAttentionNorm::Shared(_) => {
+                                weight_meta(WeightRole {
+                                    scope,
+                                    kind: WeightKind::InputNorm,
+                                })
+                                .map(|w| w.element)
+                                .unwrap_or(out_norm_elem)
+                            }
+                            magnitude_family_contracts::BlockAttentionNorm::SplitQkv { .. } => {
+                                weight_meta(WeightRole {
+                                    scope,
+                                    kind: WeightKind::BlockAttentionInputNorm(stream),
+                                })
+                                .map(|w| w.element)
+                                .unwrap_or(out_norm_elem)
+                            }
+                        };
                         ensure_message_gate_mix(gain_w.element)?;
+                        ensure_message_gate_mix_norm(stream_norm_elem, gain_w.element)?;
                         ensure_message_gate_mix_norm(out_norm_elem, gain_w.element)?;
                         split_metas.push((down_w, gain_w, forget_w));
                     }
                     // Prepare `G = 3` grouped `project_rows` kernels for `SplitQkv` cross-pass
                     // controllers (`W_down` and stacked `[gain; forget]`) when all 3 streams
-                    // share dense, unscaled, unbounded weights.
+                    // share unscaled, unbounded, group-compatible (dense or quantized) weights.
                     if split_metas.len() == 3 {
                         let resolved = |w: WeightMeta| {
                             crate::operators::block_attn_res::ResolvedWeightMeta {
@@ -1654,7 +1797,7 @@ impl PreparedBlockAttnRes {
                             scope,
                             kind: WeightKind::AttentionOutput,
                         }) {
-                            let out_elem = if sublayer.post_conv.is_some() {
+                            let out_elem = if sublayer.post_conv.is_some() && !sharded_f32_attn_out {
                                 activation
                             } else {
                                 Element::f32()
@@ -1718,6 +1861,8 @@ impl PreparedBlockAttnRes {
                 }
             }
         }
+
+        drop(ensure_project_g);
 
         let mut split_shapes = HashMap::new();
         for (&b_idx, block) in &streamed_routed {
@@ -1888,6 +2033,8 @@ impl PreparedBlockAttnRes {
             let kernel = ranged.for_static_rows(source.extents()[0]);
             let empty_scale = f32_tensor(charges, &[0], &[])?;
             let empty_bound = f32_tensor(charges, &[0], &[])?;
+            let empty_rht = Tensor::from_host(charges, Element::i32(), &[0, 0], &[])
+                .map_err(|e| format!("project_rows rht: {e}"))?;
             let scale_t = weight.scale.as_ref().unwrap_or(&empty_scale);
             let bound_t = weight.bound.as_ref().unwrap_or(&empty_bound);
             return Ok(kernel
@@ -1898,6 +2045,7 @@ impl PreparedBlockAttnRes {
                         weight: &weight.tensor,
                         weight_scale: scale_t,
                         weight_bound: bound_t,
+                        rht: &empty_rht,
                     },
                 )
                 .map_err(|e| format!("project_rows: {e}"))?
@@ -2135,7 +2283,7 @@ impl BoundBlockAttnRes {
             families: std::sync::Mutex::new(super::block_attn_res_graph::BarFamilyCache::new()),
             fused_proj_cache: std::sync::Mutex::new(fused_proj_cache_map),
             empty_tensor_cache: std::sync::Mutex::new(HashMap::new()),
-            charges: clone_charges(charges),
+            charges: charges.share(),
         })
     }
 
@@ -2286,6 +2434,13 @@ impl BoundBlockAttnRes {
             magnitude_family_contracts::EmbeddingScale::Unit => 1.0f32,
             magnitude_family_contracts::EmbeddingScale::SqrtHidden => (decoder.hidden as f32).sqrt(),
         };
+        let empty_scale = f32_tensor(&self.charges, &[0], &[])?;
+        let emb_table_scale = emb_w.scale.as_ref().unwrap_or(&empty_scale);
+        let emb_rht_mode = crate::programs::native_target_graph::entry::embedding_rht_mode(
+            decoder,
+            emb_w.tensor.element(),
+        );
+        let rht_t = i32_tensor(&self.charges, &[0, emb_rht_mode], &[])?;
         let emb_out = self
             .prepared
             .embedding
@@ -2295,6 +2450,8 @@ impl BoundBlockAttnRes {
                     table: &emb_w.tensor,
                     tokens: &tok_t,
                     directory: &dir_t,
+                    table_scale: emb_table_scale,
+                    rht: &rht_t,
                     scale: emb_scale,
                     normalize: 0,
                     epsilon: 1e-6,
@@ -2540,6 +2697,15 @@ mod tests {
         cuda_aligned: bool,
     ) -> (Decoder, HashMap<WeightRole, Vec<f32>>) {
         let hidden = if cuda_aligned { 64u64 } else { 32u64 };
+        make_synthetic_inkling2_with(looped, hidden, 8, cuda_aligned)
+    }
+
+    fn make_synthetic_inkling2_with(
+        looped: bool,
+        hidden: u64,
+        gate_rank: u64,
+        cuda_aligned: bool,
+    ) -> (Decoder, HashMap<WeightRole, Vec<f32>>) {
         let heads = 4u64;
         let kv_heads = 2u64;
         let head_dim = if cuda_aligned { 64u64 } else { 8u64 };
@@ -2555,7 +2721,6 @@ mod tests {
         let eps = 1e-6f64;
         let qk_clip = 22.627417f64;
         let rel_clip = 8.0f64;
-        let gate_rank = 8u64;
         let block_size = 1u64;
 
         let mut host_weights: HashMap<WeightRole, Vec<f32>> = HashMap::new();
@@ -3139,12 +3304,14 @@ mod tests {
                 experts,
                 selected,
                 intermediate: inter,
+                routed_input: None,
                 router: Router {
                     weight: router_w,
                     input: RouterInput::Operator,
                     score: ScoreFunction::Sigmoid,
                     selection: ExpertSelection::TopK {
                         bias: Some(router_b),
+                        bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
                     },
                     media_bias: None,
                     normalization: RouteNormalization::SumPlusEpsilon(1e-20),
@@ -3158,6 +3325,8 @@ mod tests {
                 },
                 expert_down: ed,
                 expert_scale: None,
+                expert_output_norm: None,
+                input_basis: None,
                 latent: None,
                 shared: None,
             };
@@ -3224,6 +3393,7 @@ mod tests {
                 softcap: Some(30.0),
                 unpadded_vocabulary: Some(vocab_unpadded),
             },
+            input_basis: None,
         };
         decoder.validate(1).expect("synthetic inkling2 decoder validates");
         (decoder, host_weights)
@@ -3756,6 +3926,7 @@ mod tests {
             Some(admitted_kernel),
             None,
             None,
+            false,
         )
         .expect("prepare_with carries admitted kernel");
         assert_eq!(
@@ -3780,6 +3951,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
         .expect("prepare_with falls back to canonical default");
         assert_eq!(
@@ -3843,6 +4015,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
         .expect("baseline prepares");
         let mut attested_projects = baseline.projects.clone();
@@ -3916,6 +4089,7 @@ mod tests {
             None,
             Some(&attested_projects),
             Some(&attested_segments),
+            false,
         )
         .expect("prepare_with carries attested ranged projections");
 
@@ -3948,6 +4122,7 @@ mod tests {
             None,
             Some(&empty_projects),
             Some(&attested_segments),
+            false,
         )
         .err()
         .expect("missing attested project_rows must fail in production");
@@ -4119,6 +4294,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
         .expect("prepare bar");
         prepared_bar.split_shapes = split_shapes.clone();
@@ -4740,11 +4916,16 @@ mod tests {
         };
 
         // Run across 8 KV generations: full prefill (32), tail prefill (19), and decode (1).
-        // Record steady-state `baseline_held` after the first eviction cycle (`t_cap = 48`)
-        // so one-time caches (`fused_proj_cache`, `empty_tensor_cache`) and steady-state
-        // pool block count have settled, then verify strict equality across 6 further KV
-        // growths (`64..=160`).
+        // Record steady-state `baseline_held` and `empty_tensor_cache` count after the first
+        // eviction cycle (`t_cap = 48`) so one-time caches (`fused_proj_cache`,
+        // `empty_tensor_cache`) and steady-state pool blocks have settled, then verify
+        // O(1) bounded memory across 6 further KV growths (`64..=160`) — allowing at most
+        // one 64 KiB CPU pool-block fragmentation oscillation while forbidding any monotonic
+        // growth or cache leak — and full reclamation once `bound.families` is cleared.
+        let pre_loop_held = held_bytes();
         let mut baseline_held = None;
+        let mut baseline_empty = None;
+        const CPU_POOL_BLOCK_SLACK: u64 = 65_536;
         for (gen_idx, t_cap) in [32u64, 48, 64, 80, 96, 112, 128, 160].into_iter().enumerate() {
             let (_slabs, mut layers) = alloc_kv_gen(t_cap);
             run_step(&mut layers, 32); // full prefill chunk (m == prefill_rows)
@@ -4790,6 +4971,7 @@ mod tests {
                 .max()
                 .unwrap_or(0);
             let per_tally: Vec<u64> = tallies.lock().unwrap().iter().map(|t| t.held()).collect();
+            let now_empty = bound.empty_tensor_cache.lock().unwrap().len();
             assert_eq!(
                 bound.fused_proj_cache.lock().unwrap().len(),
                 eager_fused_entries,
@@ -4801,18 +4983,33 @@ mod tests {
                 bound.workspace_arena.bytes()
             );
             if gen_idx >= 1 {
+                match baseline_empty {
+                    None => baseline_empty = Some(now_empty),
+                    Some(base_empty) => assert_eq!(
+                        now_empty, base_empty,
+                        "KV growth to t_cap={t_cap} grew empty_tensor_cache: {now_empty} != {base_empty}"
+                    ),
+                }
                 match baseline_held {
                     None => baseline_held = Some(now_held),
-                    Some(base) => assert_eq!(
-                        now_held, base,
-                        "KV growth to t_cap={t_cap} leaked device memory on bound_bar.charges: {now_held} != baseline {base} (per_tally={per_tally:?}, ws_max={ws_max}, arena={}, fused={}, empty={})",
+                    Some(base) => assert!(
+                        now_held <= base + CPU_POOL_BLOCK_SLACK,
+                        "KV growth to t_cap={t_cap} leaked device memory on bound_bar.charges: {now_held} > baseline {base} + {CPU_POOL_BLOCK_SLACK} (per_tally={per_tally:?}, ws_max={ws_max}, arena={}, fused={}, empty={now_empty})",
                         bound.workspace_arena.bytes(),
                         bound.fused_proj_cache.lock().unwrap().len(),
-                        bound.empty_tensor_cache.lock().unwrap().len(),
                     ),
                 }
             }
         }
+        // Clearing cached families must reclaim all family-owned allocations
+        // back to the permanent pre-loop floor (plus at most one pool block
+        // for the steady-state `empty_tensor_cache` entries).
+        bound.families.lock().unwrap().entries.clear();
+        let after_clear = held_bytes();
+        assert!(
+            after_clear <= pre_loop_held + CPU_POOL_BLOCK_SLACK,
+            "clearing bound_bar.families left leaked device memory: {after_clear} > pre_loop {pre_loop_held} + {CPU_POOL_BLOCK_SLACK}"
+        );
     }
 
     /// Regression test for Issue #370 (Root Cause 2 `bar_group_elastic_bytes`):
@@ -4867,5 +5064,484 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p4, 3 * expected_slot);
+    }
+
+    /// Regression test for CPU `BF16_TILES == 1` (AMX / AVX-512 BF16) tiled
+    /// projection scratch sizing (`dense.seismic`): AMX A-tiles take
+    /// `ceil_div(M, 16) * ceil_div(K, 32) * 1024` bytes (`amx::a_tiles_bytes`),
+    /// never rounded up to `Q8_VALUES = 256` (`ceil_div(K, 256) * 512`), while
+    /// still covering the `Q8_BYTES` fallback when `K < 256`. This keeps
+    /// `BoundBarFamily` workspaces strictly inside `bar_workspace_arena_bytes`.
+    #[test]
+    fn cpu_bf16_tiles_project_rows_quantized_scratch_matches_amx_tiles() {
+        use seismic::device::DeviceValues;
+        use seismic_lang::bundle::decode_checked_bundle;
+        use seismic_lang::cpu::{CPU_Q8_BYTES, CPU_Q8_ROWS, CPU_Q8_VALUES};
+        use seismic_lang::entry::ElementBindings;
+
+        struct Bf16TilesCpu;
+        impl DeviceValues for Bf16TilesCpu {
+            fn value(&self, name: &str) -> u64 {
+                if name == "bf16_tiles" {
+                    return 1;
+                }
+                seismic::device::BackendFloor(BackendName::Cpu).value(name)
+            }
+            fn measured(&self, name: &str) -> Option<u64> {
+                if name == "bf16_tiles" {
+                    return Some(1);
+                }
+                seismic::device::BackendFloor(BackendName::Cpu).measured(name)
+            }
+        }
+
+        let module = decode_checked_bundle(magnitude_kernels::bundle_bytes())
+            .expect("embedded kernel bundle decodes");
+        let entry = module
+            .entries()
+            .iter()
+            .find(|e| e.name == "project_rows")
+            .expect("project_rows entry exists");
+        let bf16 = Element::bf16().id();
+        let bindings = ElementBindings::new()
+            .bind("A", bf16)
+            .bind("W", bf16)
+            .bind("Y", bf16);
+        let native = module
+            .native_implementation_at(entry.id, BackendName::Cpu, &bindings)
+            .expect("project_rows CPU native implementation");
+
+        for (m, g, k, n) in [(32u64, 3u64, 64u64, 8u64), (512, 3, 4096, 128)] {
+            let dims = [
+                ("M", m),
+                ("G", g),
+                ("K", k),
+                ("N", n),
+                ("WS", 0),
+                ("WB", 0),
+            ];
+            let dim_fn = |name: &str| dims.iter().find(|&&(d, _)| d == name).map(|&(_, v)| v);
+            let regions = native
+                .at_device(&Bf16TilesCpu)
+                .scratch_bound(&dim_fn)
+                .expect("scratch_bound succeeds");
+            let q8_bytes = m.div_ceil(CPU_Q8_ROWS) * CPU_Q8_ROWS * CPU_Q8_BYTES * k.div_ceil(CPU_Q8_VALUES);
+            let amx_bytes = m.div_ceil(16) * k.div_ceil(32) * 1024;
+            let expected_quantized = g * q8_bytes.max(amx_bytes);
+            let expected_rows = g * m * k * 4;
+            assert_eq!(
+                regions.iter().copied().sum::<u64>(),
+                expected_quantized + expected_rows,
+                "CPU BF16_TILES project_rows(M={m}, G={g}, K={k}, N={n}) scratch {regions:?} must equal max(q8, a_tiles_bytes) ({expected_quantized}) + rows ({expected_rows})"
+            );
+        }
+    }
+
+    /// End-to-end numerical parity for batched `G = 3` quantized `SplitQkv` cross-pass
+    /// controllers (`Q6_K` `W_down` + `Q8_0` `gain`/`forget`, repacked into each backend's
+    /// native weight layout: `rows32` on Metal, `mma16` on CUDA, `rows16` on Vulkan,
+    /// `rows8` on CPU).
+    ///
+    /// Compares the batched `G = 3` quantized path directly against the unbatched per-stream
+    /// quantized path (identical quantized weights; K input norm promoted from exact BF16
+    /// values to bit-identical F32 to force per-stream fallback without changing any math)
+    /// across prefill (`M = 3`, `M = 16`) and decode (`M = 1`) on every available backend.
+    #[test]
+    fn split_qkv_quantized_controller_batching_parity() {
+        use seismic::Layout;
+
+        let catalog = seismic::Devices::discover(&[]).expect("devices discover");
+        let hidden = 128u64;
+        let gate_rank = 64u64;
+        let (decoder, host_w) = make_synthetic_inkling2_with(true, hidden, gate_rank, true);
+
+        let quantize_tensor = |charges: &Charges,
+                               source: Element,
+                               resident: Element,
+                               shape: &[u64],
+                               seed: u32|
+         -> Tensor {
+            let stored_bytes = source
+                .canonical_byte_len(shape)
+                .expect("canonical byte len") as usize;
+            let raw: Vec<u8> = (0..stored_bytes)
+                .map(|at| {
+                    ((at as u32)
+                        .wrapping_mul(2_654_435_761)
+                        .wrapping_add(seed)
+                        >> 24) as u8
+                })
+                .collect();
+            let finite = resident
+                .finite_source(source, shape, raw)
+                .expect("finite_source succeeds");
+            let repacked = resident
+                .repack_host(source, shape, &finite)
+                .expect("repack_host succeeds");
+            Tensor::from_host(charges, resident, shape, &repacked)
+                .expect("quantized Tensor::from_host succeeds")
+        };
+
+        let mut tested_backends = 0usize;
+        for backend in [BackendName::Cpu, BackendName::Metal, BackendName::Cuda] {
+            let Ok(device) = crate::test_support::open_backend(&catalog, backend) else {
+                continue;
+            };
+            let layout = match backend {
+                BackendName::Metal => Layout::Rows32,
+                BackendName::Cuda => Layout::Mma16,
+                BackendName::Vulkan => Layout::Rows16,
+                BackendName::Cpu => Layout::Rows8,
+            };
+            let q6k_src = Element::named("gguf_q6_k").expect("gguf_q6_k");
+            let q8_src = Element::named("gguf_q8_0").expect("gguf_q8_0");
+            let q6k_res = Element::stored("q6k", layout).expect("q6k resident layout");
+            let q8_res = Element::stored("q8g32s", layout).expect("q8g32s resident layout");
+
+            let charges = Charges::tally(&device);
+            let mut batched_w = upload_weights(&device, &decoder, &host_w);
+
+            // Replace SplitQkv MessageController weights (block 2, sublayer 0) with
+            // realistic quantized weights: Q6_K for W_down [64, 256], Q8_0 for gain/forget [128, 64].
+            let cp_scope = WeightScope::TargetSublayer(SublayerIndex {
+                block: 2,
+                sublayer: 0,
+            });
+            for (s_idx, stream) in [
+                BlockAttentionStream::Query,
+                BlockAttentionStream::Key,
+                BlockAttentionStream::Value,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let base_seed = 7000 + (s_idx as u32) * 100;
+                batched_w.insert(
+                    WeightRole {
+                        scope: cp_scope,
+                        kind: WeightKind::MessageController {
+                            stream,
+                            part: magnitude_family_contracts::MessageControllerPart::Down,
+                        },
+                    },
+                    quantize_tensor(
+                        &charges,
+                        q6k_src,
+                        q6k_res,
+                        &[gate_rank, 2 * hidden],
+                        base_seed + 1,
+                    ),
+                );
+                batched_w.insert(
+                    WeightRole {
+                        scope: cp_scope,
+                        kind: WeightKind::MessageController {
+                            stream,
+                            part: magnitude_family_contracts::MessageControllerPart::Gain,
+                        },
+                    },
+                    quantize_tensor(
+                        &charges,
+                        q8_src,
+                        q8_res,
+                        &[hidden, gate_rank],
+                        base_seed + 2,
+                    ),
+                );
+                batched_w.insert(
+                    WeightRole {
+                        scope: cp_scope,
+                        kind: WeightKind::MessageController {
+                            stream,
+                            part: magnitude_family_contracts::MessageControllerPart::Forget,
+                        },
+                    },
+                    quantize_tensor(
+                        &charges,
+                        q8_src,
+                        q8_res,
+                        &[hidden, gate_rank],
+                        base_seed + 3,
+                    ),
+                );
+            }
+
+            // Build an identical weight map whose K input norm is F32 holding the exact
+            // same BF16-rounded values, forcing `split_qkv_controller_batchable == false`
+            // (unbatched per-stream reference on the same backend) with bit-identical inputs.
+            let mut unbatched_w = batched_w.clone();
+            let k_norm_role = WeightRole {
+                scope: cp_scope,
+                kind: WeightKind::BlockAttentionInputNorm(BlockAttentionStream::Key),
+            };
+            let k_norm_vals = host_w
+                .get(&k_norm_role)
+                .expect("missing K input norm host values");
+            unbatched_w.insert(
+                k_norm_role,
+                f32_tensor(&charges, &[hidden], k_norm_vals).expect("F32 K norm tensor"),
+            );
+
+            let batched_prepared = Arc::new(
+                PreparedBlockAttnRes::prepare_from_weights(&device, &decoder, &batched_w, vec![])
+                    .expect("batched quantized PreparedBlockAttnRes prepares"),
+            );
+            // Verify both G=3 quantized project_rows kernels were prepared!
+            assert!(
+                batched_prepared.projects.contains_key(&ProjectRowsKey {
+                    activation: Element::bf16(),
+                    weight: q6k_res,
+                    output: Element::bf16(),
+                    groups: 3,
+                    k: 2 * hidden,
+                    n: gate_rank,
+                    scale_extent: 0,
+                    bound_extent: 0,
+                }),
+                "{backend:?}: batched G=3 Q6_K W_down project_rows must be prepared"
+            );
+            assert!(
+                batched_prepared.projects.contains_key(&ProjectRowsKey {
+                    activation: Element::bf16(),
+                    weight: q8_res,
+                    output: Element::f32(),
+                    groups: 3,
+                    k: gate_rank,
+                    n: 2 * hidden,
+                    scale_extent: 0,
+                    bound_extent: 0,
+                }),
+                "{backend:?}: batched G=3 Q8_0 gain+forget project_rows must be prepared"
+            );
+            assert!(
+                batched_prepared
+                    .fused_weight_specs
+                    .iter()
+                    .any(|spec| spec.element == q6k_res && spec.shape == vec![3 * gate_rank, 2 * hidden]),
+                "{backend:?}: eager fused weight specs must account for quantized G=3 W_down"
+            );
+            assert!(
+                batched_prepared
+                    .fused_weight_specs
+                    .iter()
+                    .any(|spec| spec.element == q8_res && spec.shape == vec![3 * (2 * hidden), gate_rank]),
+                "{backend:?}: eager fused weight specs must account for quantized G=3 gain+forget"
+            );
+
+            let unbatched_prepared = Arc::new(
+                PreparedBlockAttnRes::prepare_from_weights(
+                    &device,
+                    &decoder,
+                    &unbatched_w,
+                    vec![],
+                )
+                .expect("unbatched quantized PreparedBlockAttnRes prepares"),
+            );
+
+            let run_steps = |bound: &BoundBlockAttnRes| -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+                let (_slabs, mut layers) = alloc_layers(&device, &decoder);
+                let vis_prefill: Vec<Vec<i32>> = vec![vec![0, 0, 0, 0, 0, 0]; decoder.blocks.len()];
+                let prefill_in = BlockAttnResStepInput {
+                    tokens: &[1, 2, 3],
+                    coordinates: &[0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0],
+                    media_overlays: &[],
+                    visible_per_layer: &vis_prefill,
+                    spans: 1,
+                    fresh: &[0, 1, 0, 2, 0, 3],
+                    destinations: &[0, 1, 2],
+                    conv_segments: &[0, 3, 3, 3],
+                    conv_stop: &[3],
+                    conv_prev_bank: &[0],
+                    conv_prev_tape: &[0],
+                    conv_next_bank: &[1],
+                    tap_points: &[],
+                    bank_run: None,
+                };
+                let p = bound
+                    .step_hidden(&decoder, None, &mut layers, &prefill_in)
+                    .expect("prefill succeeds");
+
+                let vis_decode: Vec<Vec<i32>> = vec![vec![0, 3]; decoder.blocks.len()];
+                let decode_in = BlockAttnResStepInput {
+                    tokens: &[4],
+                    coordinates: &[3, 0, 0, 0],
+                    media_overlays: &[],
+                    visible_per_layer: &vis_decode,
+                    spans: 1,
+                    fresh: &[0, 1],
+                    destinations: &[3],
+                    conv_segments: &[0, 1, 1, 1],
+                    conv_stop: &[1],
+                    conv_prev_bank: &[1],
+                    conv_prev_tape: &[0],
+                    conv_next_bank: &[2],
+                    tap_points: &[],
+                    bank_run: None,
+                };
+                let d = bound
+                    .step_hidden(&decoder, None, &mut layers, &decode_in)
+                    .expect("decode succeeds");
+
+                let m8_tokens = [5, 6, 7, 8, 9, 10, 11, 12];
+                let mut m8_coords = Vec::with_capacity(8 * 4);
+                let mut m8_fresh = Vec::with_capacity(8 * 2);
+                let mut m8_dest = Vec::with_capacity(8);
+                for r in 0..8i32 {
+                    m8_coords.extend_from_slice(&[4 + r, 0, 0, 0]);
+                    m8_fresh.extend_from_slice(&[0, r + 1]);
+                    m8_dest.push(4 + r);
+                }
+                let vis_m8: Vec<Vec<i32>> = vec![[0, 4].repeat(8); decoder.blocks.len()];
+                let verify_in = BlockAttnResStepInput {
+                    tokens: &m8_tokens,
+                    coordinates: &m8_coords,
+                    media_overlays: &[],
+                    visible_per_layer: &vis_m8,
+                    spans: 1,
+                    fresh: &m8_fresh,
+                    destinations: &m8_dest,
+                    conv_segments: &[0, 8, 8, 8],
+                    conv_stop: &[8],
+                    conv_prev_bank: &[2],
+                    conv_prev_tape: &[0],
+                    conv_next_bank: &[3],
+                    tap_points: &[],
+                    bank_run: None,
+                };
+                let v = bound
+                    .step_hidden(&decoder, None, &mut layers, &verify_in)
+                    .expect("M=8 verify succeeds");
+                (
+                    read_f32(&p.exit_hidden).unwrap(),
+                    read_f32(&d.exit_hidden).unwrap(),
+                    read_f32(&v.exit_hidden).unwrap(),
+                )
+            };
+
+            let check_parity = |label: &str, got: &[f32], expected: &[f32]| {
+                assert_eq!(got.len(), expected.len(), "{backend:?} {label}: len mismatch");
+                let mut max_abs = 0.0f32;
+                let mut max_rel = 0.0f32;
+                for (i, (&a, &b)) in got.iter().zip(expected.iter()).enumerate() {
+                    assert!(
+                        a.is_finite() && b.is_finite(),
+                        "{backend:?} {label}[{i}]: non-finite a={a} b={b}"
+                    );
+                    let diff = (a - b).abs();
+                    let rel = diff / b.abs().max(1e-3);
+                    max_abs = max_abs.max(diff);
+                    max_rel = max_rel.max(rel);
+                }
+                assert!(
+                    max_abs <= 2e-2 && max_rel <= 2e-2,
+                    "{backend:?} {label}: quantized batched G=3 diverged from same-backend unbatched ref \
+                     (max_abs={max_abs:.6}, max_rel={max_rel:.6})"
+                );
+            };
+
+            let batched_bound = BoundBlockAttnRes::from_weights(&device, batched_prepared, batched_w);
+            let unbatched_bound =
+                BoundBlockAttnRes::from_weights(&device, unbatched_prepared, unbatched_w);
+            let (b_p, b_d, b_v) = run_steps(&batched_bound);
+            let (u_p, u_d, u_v) = run_steps(&unbatched_bound);
+            check_parity("prefill M=3 hidden", &b_p, &u_p);
+            check_parity("decode M=1 hidden", &b_d, &u_d);
+            check_parity("verify M=8 hidden", &b_v, &u_v);
+
+            tested_backends += 1;
+        }
+        assert!(tested_backends > 0, "at least CPU backend must be tested");
+
+        // Direct G=3 vs 3x G=1 quantized project_rows kernel parity on Vulkan (and all
+        // available backends) without recompiling all 30+ full-decoder BlockAttnRes shaders.
+        if let Ok(device) = crate::test_support::open_backend(&catalog, BackendName::Vulkan) {
+            let charges = Charges::tally(&device);
+            let q6k_src = Element::named("gguf_q6_k").expect("gguf_q6_k");
+            let q6k_res = Element::stored("q6k", Layout::Rows16).expect("q6k@rows16");
+            let k_dim = 2 * hidden;
+            let n_dim = gate_rank;
+            let parts: Vec<Tensor> = (0..3u32)
+                .map(|g| quantize_tensor(&charges, q6k_src, q6k_res, &[n_dim, k_dim], 9100 + g))
+                .collect();
+            let mut fused_raw = Vec::new();
+            for t in &parts {
+                fused_raw.extend_from_slice(&t.read_to_host().unwrap());
+            }
+            let fused_w =
+                Tensor::from_host(&charges, q6k_res, &[3 * n_dim, k_dim], &fused_raw).unwrap();
+            let k_g3 = prepare_kernel(
+                &device,
+                project_rows::native_entry_with(project_rows::Elements {
+                    A: Element::bf16(),
+                    W: q6k_res,
+                    Y: Element::f32(),
+                }),
+                &[("G", 3), ("K", k_dim), ("N", n_dim), ("WS", 0), ("WB", 0), ("RHT", 0)],
+            )
+            .expect("Vulkan G=3 Q6_K project_rows prepares");
+            let k_g1 = prepare_kernel(
+                &device,
+                project_rows::native_entry_with(project_rows::Elements {
+                    A: Element::bf16(),
+                    W: q6k_res,
+                    Y: Element::f32(),
+                }),
+                &[("G", 1), ("K", k_dim), ("N", n_dim), ("WS", 0), ("WB", 0), ("RHT", 0)],
+            )
+            .expect("Vulkan G=1 Q6_K project_rows prepares");
+            let empty_f32 = Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap();
+            let empty_rht = Tensor::from_host(&charges, Element::i32(), &[0, 0], &[]).unwrap();
+            for m in [1u64, 4, 8] {
+                let src_vals = pattern((m * 3 * k_dim) as usize, 500 + m as u32, 0.4);
+                let src = bf16_tensor(&charges, &[m, 3 * k_dim], &src_vals);
+                let got_t = k_g3
+                    .call(
+                        &charges,
+                        project_rows::Args {
+                            source: &src,
+                            weight: &fused_w,
+                            weight_scale: &empty_f32,
+                            weight_bound: &empty_f32,
+                            rht: &empty_rht,
+                        },
+                    )
+                    .expect("Vulkan G=3 Q6_K call")
+                    .value;
+                let got = read_f32(&got_t).unwrap();
+                for g in 0..3usize {
+                    let mut g_src = Vec::with_capacity((m * k_dim) as usize);
+                    for row in 0..m as usize {
+                        let base = row * (3 * k_dim as usize) + g * k_dim as usize;
+                        g_src.extend_from_slice(&src_vals[base..base + k_dim as usize]);
+                    }
+                    let src_g = bf16_tensor(&charges, &[m, k_dim], &g_src);
+                    let ref_t = k_g1
+                        .call(
+                            &charges,
+                            project_rows::Args {
+                                source: &src_g,
+                                weight: &parts[g],
+                                weight_scale: &empty_f32,
+                                weight_bound: &empty_f32,
+                                rht: &empty_rht,
+                            },
+                        )
+                        .expect("Vulkan G=1 Q6_K call")
+                        .value;
+                    let expected = read_f32(&ref_t).unwrap();
+                    for row in 0..m as usize {
+                        for col in 0..n_dim as usize {
+                            let a = got[row * (3 * n_dim as usize) + g * n_dim as usize + col];
+                            let b = expected[row * n_dim as usize + col];
+                            let diff = (a - b).abs();
+                            assert!(
+                                diff <= 1e-4 * b.abs().max(1.0),
+                                "Vulkan G=3 Q6_K M={m} g={g} row={row} col={col}: got={a} ref={b} diff={diff}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

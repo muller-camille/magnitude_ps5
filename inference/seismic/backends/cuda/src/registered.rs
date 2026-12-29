@@ -27,9 +27,13 @@ use std::ffi::{c_int, c_uint, c_void};
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
-/// `CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP`: pinned for
-/// every context, mapped for the device.
-const HOST_REGISTER: c_uint = 1 | 2;
+/// `CU_MEMHOSTREGISTER_DEVICEMAP`: pinned and device-mapped for the owning
+/// context alone. Each `RegisteredBlock` belongs exclusively to one `Device`
+/// and `Context` (cross-GPU peer allocations use `peer::PortableMappedHost`),
+/// so omitting `CU_MEMHOSTREGISTER_PORTABLE` avoids duplicating WDDM non-local
+/// VidMm mappings and cross-context unregistration stalls across every peer GPU
+/// in a multi-GPU process (Issue #714).
+const HOST_REGISTER: c_uint = 2;
 
 /// `CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM`.
 const HOST_POINTER: c_int = 91;
@@ -89,6 +93,7 @@ impl RegisteredBlock {
                 let _changing = context.changing_memory();
                 unsafe { driver.check((driver.host_register)(base, whole_usize, HOST_REGISTER), "host register") }.map_err(failed)?;
             }
+            context.record_registered_host_bytes(whole);
             // Owned from here: if the device-pointer query fails, `Registered::drop`
             // unregisters before dropping `block`, or leaks `block` on unregistration failure.
             let mut registered = Registered {
@@ -165,7 +170,11 @@ impl Drop for Registered {
     /// Unregistered before its block unmaps; on unregistration failure,
     /// `self.block` is intentionally leaked without panicking.
     fn drop(&mut self) {
+        let bytes = self.block.bytes() as u64;
         let unregistered = try_unregister(&self.context, self.block.base().as_ptr().cast());
+        if unregistered {
+            self.context.release_registered_host_bytes(bytes);
+        }
         unsafe {
             drop_block_if_unregistered(&mut self.block, unregistered);
         }
@@ -219,5 +228,13 @@ mod tests {
         let mut succeeded = ManuallyDrop::new(DropCounter(drops.clone()));
         unsafe { drop_block_if_unregistered(&mut succeeded, true) };
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn host_register_flags_are_context_local_devicemap_only() {
+        const CU_MEMHOSTREGISTER_PORTABLE: std::ffi::c_uint = 1;
+        const CU_MEMHOSTREGISTER_DEVICEMAP: std::ffi::c_uint = 2;
+        assert_eq!(super::HOST_REGISTER, CU_MEMHOSTREGISTER_DEVICEMAP);
+        assert_eq!(super::HOST_REGISTER & CU_MEMHOSTREGISTER_PORTABLE, 0);
     }
 }

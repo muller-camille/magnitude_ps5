@@ -5,11 +5,11 @@ other quantizations, finetunes, merges, and abliterated or uncensored versions. 
 two places:
 
 - **Hugging Face, through Magnitude.** `models pull owner/repo[:QUANT]` downloads into Magnitude's
-  own store. `models rm` deletes that copy.
+  own store. `models hide` hides it from selection without deleting its files; `models rm` deletes that copy.
 - **Found on this computer.** The Hugging Face cache, LM Studio, the llama.cpp cache, Ollama, and
   folders you add are scanned for GGUFs. These files belong to their apps; `models hide` hides a
-  found model without touching its files, and so does `models rm` for a found model. Models added
-  from Hugging Face can't be hidden; `models rm` removes them.
+  found model without touching its files, and so does `models rm` for a found model. Any hidden model
+  stays on disk, can still be used when referenced explicitly by ID, and is restored with `models unhide`.
 
 Model IDs are `hf:<owner>/<repo>/<file>` for a model added from Hugging Face or found in the Hugging
 Face cache, and `local:<name>-<quant>:<hash>` otherwise, such as
@@ -81,13 +81,34 @@ recommended drafter isn't on this computer shows "Faster with a drafter · Add";
 app's included, is used where it is and never downloaded. When a recommended model's drafter gets a new revision,
 `models list` shows Update for every model using it; `models pull <model-id>` downloads it.
 
+## Context window
+
+By default, every model uses `auto`: the largest fitting context rung of at least 32K on this
+computer (`32K, 48K, 64K, 96K, 128K, 192K, 256K, 384K, 512K, 768K, 1M`, plus the model's exact
+native limit).
+
+You can inspect all assessed rungs (including smaller rungs down to 4K for tight quants or faster
+MoE residency) or pin a specific rung per model:
+
+```text
+magnitude models context <model-id>
+magnitude models context <model-id> 48k
+magnitude models context <model-id> auto
+magnitude models pull <owner/repo:QUANT> --context 24k
+```
+
+`models pull --context <size>` assesses fit at that context size and saves it with the model so
+tight quants that fit below 32K can be downloaded without `--force`. Changing context on an idle
+loaded model unloads it immediately and loads at the new size on the next request; an active
+generation is never interrupted.
+
 ## What's on this computer
 
 `models list` lists recommended models on this computer and every custom model with its quant, size,
 estimated speed, served context (marked when below the model's own), source (Magnitude, HF cache,
 LM Studio, llama.cpp, Ollama, or folder) and status, then counts the models that can't run in
-Magnitude and hidden models, and ends with the assessment progress. `--all` lists both: models that
-can't run with a plain reason, such as "No kernels for the deepseek4 architecture" or "Uses IQ1_M
+Magnitude and hidden models, and ends with the assessment progress. `--hidden` includes hidden models
+marked `Hidden`, and `--all` lists both: models that can't run with a plain reason, such as "No kernels for the deepseek4 architecture" or "Uses IQ1_M
 weights, which Magnitude doesn't support yet", and hidden models marked `Hidden`. `models show <model-id>`
 of a model that can't run shows where it is and why. `models unhide` shows a hidden model again.
 

@@ -75,37 +75,30 @@ impl PartialOrd for Foreign {
 impl Ord for Foreign {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         use std::cmp::Ordering;
-        self.key
-            .cmp(&other.key)
-            // A hash is an ordering accelerator, never identity.
-            .then_with(|| match (&self.identity, &other.identity) {
-                // Arena-owned expression handles have a unique debug form
-                // (sort, owner, ordinal), which closes the otherwise-unsound
-                // collision case. One node has one debug form, so equal nodes
-                // need not render it.
-                (ForeignIdentity::Node, ForeignIdentity::Node) => {
-                    if self.node == other.node {
-                        Ordering::Equal
-                    } else {
-                        format!("{:?}", self.node).cmp(&format!("{:?}", other.node))
-                    }
+        // Order purely by deterministic structural identity — never by `key`,
+        // whose hash depends on `ArenaId` (non-deterministic across parallel
+        // checker workers) and would otherwise vary `Poly::terms` iteration
+        // order and re-interned arena nodes across builds.
+        match (&self.identity, &other.identity) {
+            (ForeignIdentity::Node, ForeignIdentity::Node) => {
+                self.node.order_key().cmp(&other.node.order_key())
+            }
+            (ForeignIdentity::Node, ForeignIdentity::Extremum { .. }) => Ordering::Less,
+            (ForeignIdentity::Extremum { .. }, ForeignIdentity::Node) => Ordering::Greater,
+            (
+                ForeignIdentity::Extremum { max, operands },
+                ForeignIdentity::Extremum {
+                    max: other_max,
+                    operands: other_operands,
+                },
+            ) => max.cmp(other_max).then_with(|| {
+                if Rc::ptr_eq(operands, other_operands) {
+                    Ordering::Equal
+                } else {
+                    operands.cmp(other_operands)
                 }
-                (ForeignIdentity::Node, ForeignIdentity::Extremum { .. }) => Ordering::Less,
-                (ForeignIdentity::Extremum { .. }, ForeignIdentity::Node) => Ordering::Greater,
-                (
-                    ForeignIdentity::Extremum { max, operands },
-                    ForeignIdentity::Extremum {
-                        max: other_max,
-                        operands: other_operands,
-                    },
-                ) => max.cmp(other_max).then_with(|| {
-                    if Rc::ptr_eq(operands, other_operands) {
-                        Ordering::Equal
-                    } else {
-                        operands.cmp(other_operands)
-                    }
-                }),
-            })
+            }),
+        }
     }
 }
 impl std::hash::Hash for Foreign {
@@ -681,6 +674,28 @@ pub(crate) fn single_atom_of(s: &Poly) -> Option<Atom> {
 // Bridges between arena nodes and the normal form
 // ---------------------------------------------------------------------------
 
+thread_local! {
+    static NORMAL: std::cell::RefCell<(Option<super::ArenaId>, HashMap<AnyExpr, Poly>)> =
+        std::cell::RefCell::new((None, HashMap::new()));
+}
+
+/// Drops this thread's [`normalize`] cache if it belongs to `arena`, releasing
+/// both cached `Poly` trees and backing hash-table capacity.
+pub(crate) fn clear_thread_cache_for(arena: super::ArenaId) {
+    let _ = NORMAL.try_with(|normal| {
+        if let Ok(mut guard) = normal.try_borrow_mut() {
+            if guard.0 == Some(arena) {
+                *guard = (None, HashMap::new());
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn thread_cache_len() -> usize {
+    NORMAL.with(|normal| normal.borrow().1.len())
+}
+
 /// Normalizes an arena node. Total over every node the arena can hold: sorts
 /// other than `Int` are read through their integer meaning (`Nat` nodes are
 /// nonnegative integers; `Bool` nodes are `1`/`0`), and operations the
@@ -690,21 +705,28 @@ pub(crate) fn single_atom_of(s: &Poly) -> Option<Atom> {
 /// an implicit zero bound.
 pub(crate) fn normalize(arena: &ExprArena, node: AnyExpr) -> Poly {
     // A handle names one immutable node of one arena identity, so its normal
-    // form never changes. Bounded: past the limit the table restarts.
+    // form never changes. Scoped to one arena on this thread and bounded:
+    // switching arenas or crossing the limit replaces the map so dead-arena
+    // entries and backing buckets are never retained across compilations.
     const LIMIT: usize = 1 << 18;
-    thread_local! {
-        static NORMAL: std::cell::RefCell<HashMap<AnyExpr, Poly>> = Default::default();
-    }
-    if let Some(known) = NORMAL.with(|normal| normal.borrow().get(&node).cloned()) {
+    let id = arena.identity();
+    if let Some(known) = NORMAL.with(|normal| {
+        let normal = normal.borrow();
+        if normal.0 == Some(id) {
+            normal.1.get(&node).cloned()
+        } else {
+            None
+        }
+    }) {
         return known;
     }
     let value = normalize_shared(arena, node, &mut HashMap::new());
     NORMAL.with(|normal| {
         let mut normal = normal.borrow_mut();
-        if normal.len() >= LIMIT {
-            normal.clear();
+        if normal.0 != Some(id) || normal.1.len() >= LIMIT {
+            *normal = (Some(id), HashMap::new());
         }
-        normal.insert(node, value.clone());
+        normal.1.insert(node, value.clone());
     });
     value
 }
@@ -1070,5 +1092,27 @@ mod tests {
         let scaled_sum = min.mul(&px).add(&min.mul(&py));
         let neg_sum = neg_one.mul(&px).add(&neg_one.mul(&py));
         assert!(scaled_sum.divide_exactly(&neg_sum).is_none());
+    }
+
+    #[test]
+    fn arena_drop_releases_thread_local_poly_and_prover_caches() {
+        for _ in 0..8 {
+            let mut arena = ExprArena::new();
+            let (_, x) = arena.template_dimension(0);
+            let (_, y) = arena.template_dimension(1);
+            let sum = arena.int_add(x, y);
+            let _ = super::normalize(&arena, AnyExpr::Int(sum));
+            assert!(super::thread_cache_len() > 0);
+        }
+        assert_eq!(
+            super::thread_cache_len(),
+            0,
+            "dropping ExprArena must release thread-local NORMAL cache"
+        );
+        assert_eq!(
+            crate::check::prove::thread_cache_counts(),
+            (0, 0),
+            "dropping ExprArena must release thread-local EXACT/WORLDS caches"
+        );
     }
 }

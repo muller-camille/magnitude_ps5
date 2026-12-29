@@ -197,7 +197,7 @@ pub fn run(
     // (no bank, or one of every expert) searches its peak stream once,
     // which its decode cells measure their overlap efficiency under
     // ([`overlap`]).
-    let streams = engine.domain.expert_bank_plan().is_some_and(|bank| !bank.whole());
+    let streams = engine.domain.expert_bank_plan().is_some_and(|bank| !bank.resident);
     let storage = engine
         .domain
         .expert_bank_lines()
@@ -207,8 +207,9 @@ pub fn run(
     let peak = (!streams && !time.untimed).then(|| crate::machine::PeakStream::search(&artifacts.target));
     // A streamed bank's device ceilings, which its bars price moving its
     // experts by, before any step.
-    let ceilings = match engine.domain.expert_bank_plan().filter(|_| streams) {
-        Some(plan) => Some(Ceilings::beside(&engine.domain, plan, options.cache_dir.as_deref())?),
+    let ceilings = match engine.domain.expert_bank_plan() {
+        Some(plan) if streams => Some(Ceilings::beside(&engine.domain, plan, options.cache_dir.as_deref())?),
+        Some(plan) => Some(Ceilings::unmeasured(plan, PLANNED_WHOLE)),
         None => None,
     };
     let devices = vec![engine.device().info().name().to_owned()];
@@ -271,7 +272,7 @@ pub fn run(
                     let read_rate = match &storage {
                         Some(Ok(storage)) => Ok(crate::bar::ReadRate { peak: storage.peak_bytes_per_second, sustained: storage.sustained_bytes_per_second, burst: storage.burst_bytes }),
                         Some(Err(reason)) => Err(format!("the storage device's lines: {reason}")),
-                        None => Err("the load streams nothing from storage".to_owned()),
+                        None => Err(format!("the storage device's lines: {PLANNED_WHOLE}")),
                     };
                     let resident_seconds = resident_cell(time, "prefill", *context, concurrency)
                         .map(|(_, cell)| cell["detail"]["median_ms"].as_f64())
@@ -279,7 +280,7 @@ pub fn run(
                             Unjudged::Unavailable(reason) | Unjudged::Failed(reason) => reason,
                         })
                         .and_then(|ms| ms.map(|ms| ms / MS).ok_or_else(|| "the resident prefill records no median".to_owned()));
-                    let ceilings = ceilings.as_ref().expect("a load that runs prompt groups streams, and its ceilings are measured");
+                    let ceilings = ceilings.as_ref().expect("a load that runs prompt groups has an expert bank");
                     speed[prefill]["detail"]["group"] = prompt_groups(&sample, read_rate, resident_seconds, ceilings);
                 }
                 speed.push(with_cell(cell, "decode", *context, concurrency, &histories));
@@ -447,7 +448,13 @@ struct Ceilings {
     pub(crate) link: Option<Result<f64, String>>,
 }
 
+const PLANNED_WHOLE: &str = "unmeasured, the expert bank was planned whole";
+
 impl Ceilings {
+    fn unmeasured(plan: &magnitude_executor::ExpertBankPlan, reason: &str) -> Self {
+        Self { convert: Err(reason.to_owned()), link: plan.tiered().then(|| Err(reason.to_owned())) }
+    }
+
     /// [`Self::measure`] beside the load in `domain`, on its device and
     /// charged to its ledgers' measurement holding
     /// (`ExecutorDomain::claim_measurement`), its own traffic held and
@@ -2430,7 +2437,7 @@ fn estimated(
     let host = window_host_slots(cell)?;
     // The bank the plan streams its experts through, whose slots are priced
     // at each count: none where the plan holds them whole.
-    let bank = execution.draft().load().expert_bank().filter(|bank| !bank.whole()).ok_or_else(|| unavailable("the plan holds its experts whole"))?;
+    let bank = execution.draft().load().expert_bank().filter(|bank| !bank.resident).ok_or_else(|| unavailable("the plan holds its experts whole"))?;
     let mut by_slots = Vec::new();
     for slots in 1..=costs.experts {
         let held = magnitude_cost_model::HeldSlots::tiered(slots, host);

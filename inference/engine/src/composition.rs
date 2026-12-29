@@ -175,7 +175,10 @@ impl ReadyEngine {
                 worker: ready.template_fingerprint.clone(),
             });
         }
-        if ready.modalities != host.modalities() {
+        let sharded_vision_narrowed = ready.active_devices.len() > 1
+            && host.modalities().image
+            && !ready.modalities.image;
+        if ready.modalities != host.modalities() && !sharded_vision_narrowed {
             return Err(ReadinessMismatch::Modalities {
                 host: host.modalities(),
                 worker: ready.modalities,
@@ -414,7 +417,9 @@ pub fn start_in_process(
                     })),
                 }
             }
-            Ok(LoadAttempt::Unprepared) => unloaded(Ok(LoadAttempt::Unprepared)),
+            Ok(LoadAttempt::Unprepared { planned_prefill_rows }) => {
+                unloaded(Ok(LoadAttempt::Unprepared { planned_prefill_rows }))
+            }
             Err(error) => unloaded(Err(error)),
         }
     };

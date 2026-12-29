@@ -50,8 +50,23 @@ describe("serving the browser app", () => {
     expect(response.status).toBe(200)
     expect(response.headers["content-type"]).toContain("text/html")
     expect(response.headers["content-security-policy"]).toBe(WEB_APP_CSP)
+    expect(WEB_APP_CSP).toContain("'wasm-unsafe-eval'")
+    expect(WEB_APP_CSP).toContain("worker-src 'self' blob:")
     expect(response.headers["cache-control"]).toBe("no-cache")
   })))
+  it("serves wasm and mjs worker assets with browser-safe MIME types", () => {
+    const root = build()
+    writeFileSync(join(root, "assets", "engine.wasm"), new Uint8Array([0x00, 0x61, 0x73, 0x6d]))
+    writeFileSync(join(root, "assets", "pdf.worker.min.mjs"), "export {}")
+    return withServer({ _tag: "Directory", root }, origin => Effect.gen(function* () {
+      const wasm = yield* HttpClient.get(`${origin}/assets/engine.wasm`)
+      expect(wasm.status).toBe(200)
+      expect(wasm.headers["content-type"]).toBe("application/wasm")
+      const worker = yield* HttpClient.get(`${origin}/assets/pdf.worker.min.mjs`)
+      expect(worker.status).toBe(200)
+      expect(worker.headers["content-type"]).toContain("text/javascript")
+    }))
+  })
   it("caches hashed assets for good", () => withServer({ _tag: "Directory", root: build() }, origin => Effect.gen(function* () {
     const response = yield* HttpClient.get(`${origin}/assets/index-abc.js`)
     expect(response.status).toBe(200)
@@ -66,6 +81,10 @@ describe("serving the browser app", () => {
   it("never answers the service's own paths with the app", () => withServer({ _tag: "Directory", root: build() }, origin => Effect.gen(function* () {
     expect((yield* HttpClient.get(`${origin}/inference/api/v1/models`)).status).toBe(404)
     expect((yield* HttpClient.get(`${origin}/health/extra`)).status).toBe(404)
+    expect((yield* HttpClient.get(`${origin}/api`)).status).toBe(404)
+    const apiHealth = yield* HttpClient.get(`${origin}/api/health`)
+    expect(apiHealth.status).toBe(404)
+    expect(yield* apiHealth.text).not.toContain("id=root")
   })))
   it("explains a checkout without a build", () => withServer({ _tag: "Missing" }, origin => Effect.gen(function* () {
     const response = yield* HttpClient.get(`${origin}/`)

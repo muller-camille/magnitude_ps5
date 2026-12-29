@@ -8,6 +8,7 @@
 use magnitude_templates::{Event, PreparedRequest, Request, SpecialTokens, Template, TerminalCause};
 use serde_json::{json, Value};
 
+const ERGO: &str = include_str!("assets/Ergo.jinja");
 const QWEN3: &str = include_str!("assets/Qwen-Qwen3-0.6B.jinja");
 const QWEN35: &str = include_str!("assets/Qwen3.5-4B.jinja");
 const QWEN36: &str = include_str!("assets/Qwen3.6-35B-A3B.jinja");
@@ -21,6 +22,7 @@ const LFM25_8B_TBRILLIANCE: &str = include_str!("assets/LFM2.5-8B-A1B-Q3.8-TBril
 const MINICPM5: &str = include_str!("assets/MiniCPM5-2B.jinja");
 const LAGUNA: &str = include_str!("assets/Laguna-S-2.1.jinja");
 const MUSE_GLIMMER: &str = include_str!("assets/Muse-Glimmer-30B.jinja");
+const MUSE_GLIMMER_1_5: &str = include_str!("assets/Muse-Glimmer-1.5-30B.jinja");
 const KIMI_K2: &str = include_str!("assets/Kimi-K2-Thinking.jinja");
 const DEEPSEEK: &str = include_str!("assets/DeepSeek-V3.2.jinja");
 const DEEPSEEK41: &str = include_str!("../../../conversion/src/magnitude_conversion/deepseek41.jinja");
@@ -179,6 +181,44 @@ fn check(cases: Vec<Case>) {
             );
         }
     }
+}
+
+/// Amazon Ergo: reasoning ends at `<ctrl2>`, content ends at `<ctrl3>`,
+/// `<ctrl100>`, or `<eos>`, and tool calls are `<ctrl3>JSON<ctrl4>`. Text
+/// spelling resembling `<ctrl...>` tokens is read once and never retracted.
+#[test]
+fn ergo_format_reads_resembling_markers_once() {
+    check(vec![
+        Case {
+            source: ERGO,
+            special: ("<bos>", "<ctrl100>"),
+            turn: Turn::Chat,
+            output: "Markers like <ctrl20> and <ctrl5> are not <ctrl2 closing.<ctrl2>Answer mentions <ctrl10>, <ctrl30>, and <eos_> safely.<ctrl100>".into(),
+            expected: transcript(
+                "Markers like <ctrl20> and <ctrl5> are not <ctrl2 closing.",
+                "Answer mentions <ctrl10>, <ctrl30>, and <eos_> safely.",
+                vec![],
+            ),
+        },
+        Case {
+            source: ERGO,
+            special: ("<bos>", "<ctrl100>"),
+            turn: Turn::Tools,
+            output: "Check <ctrl20> then call.<ctrl2>Using <ctrl30> note.<ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\",\"note\":\"a <ctrl40> b\"}}<ctrl4><ctrl100>".into(),
+            expected: transcript(
+                "Check <ctrl20> then call.",
+                "Using <ctrl30> note.",
+                vec![("get_weather", json!({"city": "Paris", "note": "a <ctrl40> b"}))],
+            ),
+        },
+        Case {
+            source: ERGO,
+            special: ("<bos>", "<ctrl100>"),
+            turn: Turn::AfterCall,
+            output: "Got Sunny.<ctrl2>It is sunny in Paris.<ctrl100>".into(),
+            expected: transcript("Got Sunny.", "It is sunny in Paris.", vec![]),
+        },
+    ]);
 }
 
 /// Kimi K2 reasoning ends at `</think>` or at a call opener, which then opens
@@ -517,6 +557,7 @@ fn grammar_admitted_output_reads_monotonically() {
         ("MiniCPM5", MINICPM5, ("<s>", "</s>")),
         ("Laguna", LAGUNA, ("〈|EOS|〉", "〈|EOS|〉")),
         ("Muse Glimmer", MUSE_GLIMMER, ("<|begin_of_text|>", "<|end_of_text|>")),
+        ("Muse Glimmer 1.5", MUSE_GLIMMER_1_5, ("<|begin_of_text|>", "<|end_of_text|>")),
         ("Kimi K2", KIMI_K2, ("[BOS]", "[EOS]")),
         ("DeepSeek V3.2", DEEPSEEK, ("<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>")),
         ("DeepSeek V4.1", DEEPSEEK41, ("<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>")),
@@ -968,5 +1009,99 @@ mod gbnf {
             }
             output
         }
+    }
+}
+
+#[test]
+fn ecma_class_shorthand_hyphens_match_schema_semantics() {
+    use magnitude_templates::{Relaxation, RelaxationReason, RelaxationSubject};
+
+    let template = Template::new(LLAMA32, &special("<|begin_of_text|>", "<|eot_id|>")).unwrap();
+    let accepts = |grammar: &gbnf::Grammar, prefix: &str, value: &str| -> bool {
+        let mut state = grammar.start();
+        for c in prefix.chars() {
+            let Some(next) = grammar.advance(&state, c) else {
+                return false;
+            };
+            state = next;
+        }
+        let encoded = serde_json::to_string(value).unwrap();
+        for c in encoded.chars() {
+            let Some(next) = grammar.advance(&state, c) else {
+                return false;
+            };
+            state = next;
+        }
+        state.admits_end()
+    };
+
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        (
+            r"^[\w-\.]+@([\w-]+\.)+[\w-]{2,4}$",
+            &["alice.bob-1@sub-domain.example.com"],
+            &["alice!bob@example.com", "not-an-email"],
+        ),
+        (r"^[\w-\.]+$", &["foo-bar.baz_1"], &["foo!bar", "a b"]),
+        (r"^[a-\w]+$", &["a-z_9"], &["!", " "]),
+        (r"^[\d-a]+$", &["0-9a"], &["b", "z"]),
+        (r"^[a-\d]+$", &["a-5"], &["b", "."]),
+        (r"^[0-\d]+$", &["0-5"], &["a", "."]),
+        (r"^[a-z-\d]+$", &["a", "m", "z", "-", "5"], &[".", "!"]),
+        (r"^[\d-\s]+$", &["5- \t"], &["a", "!"]),
+        // Annex B `ClassAtom - ClassAtom` consumes both atoms on a class-escape union:
+        // `[\d-a-f]` admits digits, `-`, `a`, `f` (NOT `c`).
+        (r"^[\d-a-f]+$", &["0", "-", "a", "f"], &["c", "e", "z"]),
+        // `[\w--f]` parses `\w--` as union + literal `f` (NOT range `'-'..='f'`, so `.` is refused).
+        (r"^[\w--f]+$", &["a", "-", "f", "0"], &[".", "/", "!"]),
+        // `[a-\d--0]` parses `a-\d` as union, then `--0` as range `'-'..='0'` (includes `.`, `/`).
+        (r"^[a-\d--0]+$", &["a", "-", "5", ".", "/", "0"], &["!", "b"]),
+        // `[a-c--\d]` parses `a-c` as range, then `--\d` as union (does NOT include `.`).
+        (r"^[a-c--\d]+$", &["a", "b", "c", "-", "5"], &[".", "d"]),
+    ];
+
+    for (pattern, accepted, rejected) in cases {
+        let mut req = Request::new(vec![json!({"role": "user", "content": "emit value"})], 946684800);
+        req.json_schema = Some(json!({"type": "string", "pattern": pattern}));
+        let prepared = template
+            .prepare(&req)
+            .unwrap_or_else(|e| panic!("pattern {pattern} failed prepare: {e}"));
+        let description = prepared.description();
+        assert!(
+            description.relaxations.is_empty(),
+            "pattern {pattern} should compile cleanly without relaxations, got {:?}",
+            description.relaxations
+        );
+        let grammar = gbnf::Grammar::parse(&description.grammar);
+        for value in *accepted {
+            assert!(
+                accepts(&grammar, &description.grammar_initial_prefix, value),
+                "grammar for {pattern} must accept {value:?}\ngrammar:\n{}",
+                description.grammar
+            );
+        }
+        for value in *rejected {
+            assert!(
+                !accepts(&grammar, &description.grammar_initial_prefix, value),
+                "grammar for {pattern} must reject {value:?}\ngrammar:\n{}",
+                description.grammar
+            );
+        }
+    }
+
+    // `\p{...}` next to `-` is not treated as a valid class shorthand; grammar building relaxes it.
+    for invalid in [r"^[\p{L}-a]+$", r"^[a-\p{L}]+$"] {
+        let mut req = Request::new(vec![json!({"role": "user", "content": "emit value"})], 946684800);
+        req.json_schema = Some(json!({"type": "string", "pattern": invalid}));
+        let prepared = template.prepare(&req).unwrap();
+        assert_eq!(
+            prepared.description().relaxations,
+            vec![Relaxation {
+                subject: RelaxationSubject::Output,
+                path: "#".into(),
+                keyword: "pattern".into(),
+                reason: RelaxationReason::Unenforced,
+            }],
+            "pattern {invalid} must not be lowered as a shorthand escape"
+        );
     }
 }

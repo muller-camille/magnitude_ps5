@@ -14,10 +14,10 @@
 
 use super::{HeadOutput, HeadSelected, HeadSelections};
 use crate::programs::native_target_graph::block_attn_res::{
-    BoundWeight, clone_charges, prepare_kernel,
+    BoundWeight, prepare_kernel,
 };
 use crate::{
-    DeviceError, HeadLaunchCore, InvariantError, ResidentHead, ResidentOutput, SubmitError,
+    HeadLaunchCore, InvariantError, ResidentHead, ResidentOutput, SubmitError,
 };
 use magnitude_family_contracts::{
     DraftDefinition, DraftFusion, DraftMask, DraftMethod, HeadNorm, MarkovHead, Operator, Rotary,
@@ -152,10 +152,6 @@ fn invalid(message: impl Into<String>) -> SubmitError {
     })
 }
 
-fn device_err(error: impl std::fmt::Display) -> SubmitError {
-    SubmitError::Device(DeviceError::Execution(error.to_string()))
-}
-
 fn bf16_tensor(charges: &Charges, shape: &[u64], values: &[f32]) -> Result<Tensor, SubmitError> {
     let bytes: Vec<u8> = values
         .iter()
@@ -220,7 +216,7 @@ fn i32_tensor(charges: &Charges, shape: &[u64], values: &[i32]) -> Result<Tensor
 }
 
 fn read_f32(t: &Tensor) -> Result<Vec<f32>, SubmitError> {
-    let bytes = t.read_to_host().map_err(device_err)?;
+    let bytes = t.read_to_host().map_err(SubmitError::from)?;
     if t.element() == Element::f32() {
         Ok(bytes
             .chunks_exact(4)
@@ -356,7 +352,7 @@ fn quantize_lm_head_q4_0(
     let Some(src_q4_elem) = Element::named("gguf_q4_0") else {
         return Ok(None);
     };
-    let raw = lm_head.tensor.read_to_host().map_err(device_err)?;
+    let raw = lm_head.tensor.read_to_host().map_err(SubmitError::from)?;
     let is_bf16 = elem == Element::bf16();
     let blocks_per_row = k / 32;
     let total_blocks = n * blocks_per_row;
@@ -616,6 +612,7 @@ pub(crate) struct PreparedRnnDraft {
     pub(crate) draft: DraftDefinition,
     pub(crate) active_vocab: u64,
     pub(crate) hidden: u64,
+    pub(crate) embedding_rht_mode: u64,
     pub(crate) layer_history: Vec<(u64, u32)>,
     pub(crate) budget: RnnDraftBudget,
     device: Device,
@@ -627,6 +624,7 @@ impl PreparedRnnDraft {
         draft: DraftDefinition,
         active_vocab: u64,
         hidden: u64,
+        embedding_rht_mode: u64,
         layer_history: Vec<(u64, u32)>,
         budget: RnnDraftBudget,
     ) -> Self {
@@ -634,6 +632,7 @@ impl PreparedRnnDraft {
             draft,
             active_vocab,
             hidden,
+            embedding_rht_mode,
             layer_history,
             budget,
             device: device.clone(),
@@ -661,13 +660,25 @@ impl PreparedRnnDraft {
         // Target LM head sliced to active (unpadded) vocabulary.
         let mut lm_head = match &resident.output {
             ResidentOutput::Packed(w) => {
+                if w.tensor().element().is_trellis() {
+                    return Err(invalid(
+                        "Inkling 2 DSpark does not support rotated trellis target LM head",
+                    ));
+                }
                 let sliced = w
                     .tensor()
                     .slice_leading(0, self.active_vocab)
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
+                let sliced_scale = match w.scale() {
+                    Some(s) if s.extents().first().copied().unwrap_or(0) > 1 => Some(
+                        s.slice_leading(0, self.active_vocab)
+                            .map_err(SubmitError::from)?,
+                    ),
+                    other => other.cloned(),
+                };
                 BoundWeight {
                     tensor: sliced,
-                    scale: w.scale().cloned(),
+                    scale: sliced_scale,
                     bound: w.bound().cloned(),
                 }
             }
@@ -694,7 +705,7 @@ impl PreparedRnnDraft {
                         W: q4_lm.element(),
                         Y: Element::f32(),
                     }),
-                    &[("G", 1), ("K", k), ("N", n), ("WS", 0), ("WB", 0)],
+                    &[("G", 1), ("K", k), ("N", n), ("WS", 0), ("WB", 0), ("RHT", 0)],
                 )
                 .is_ok()
             {
@@ -735,6 +746,7 @@ impl PreparedRnnDraft {
                     ("N", n),
                     ("WS", w.scale_extent()),
                     ("WB", w.bound_extent()),
+                    ("RHT", 0),
                 ],
             ) {
                 projects.insert(key, kernel);
@@ -762,12 +774,18 @@ impl PreparedRnnDraft {
 
         // Prepare GPU `embedding_rows` kernel for target embedding table.
         let emb_table = resident.embedding.tensor().clone();
+        let emb_table_scale = resident.embedding.scale().cloned();
+        let emb_rht_mode = self.embedding_rht_mode;
         let emb_entry = embedding_rows::native_entry_with(embedding_rows::Elements {
             EW: emb_table.element(),
             A: Element::bf16(),
         });
-        let emb_kernel = prepare_kernel(&self.device, emb_entry, &[("D", self.hidden)])
-            .map_err(device_err)?;
+        let emb_kernel = prepare_kernel(
+            &self.device,
+            emb_entry,
+            &[("D", self.hidden), ("RHT", emb_rht_mode)],
+        )
+        .map_err(SubmitError::execution)?;
 
         // Pre-read small 1-D / tiny host weights once at bind time (norms, mask,
         // fuse weights, and small Markov RNN weights).
@@ -902,7 +920,7 @@ impl PreparedRnnDraft {
                         EW: markov_emb_gpu.element(),
                         A: Element::bf16(),
                     }),
-                    &[("D", ru)],
+                    &[("D", ru), ("RHT", 0)],
                 )
                 .ok();
 
@@ -1033,6 +1051,8 @@ impl PreparedRnnDraft {
                     ("S", self.active_vocab.min(v)),
                     ("I", 0),
                     ("WS", lm_head.scale_extent()),
+                    ("RHT", 0),
+                    ("COARSE", 0),
                 ],
             )
             .ok(),
@@ -1044,12 +1064,15 @@ impl PreparedRnnDraft {
             NativeExecutionArena::new(charges, self.budget.workspace_arena_bytes)
                 .map_err(SubmitError::from_tensor)?;
 
+        let emb_rht_tag = i32_tensor(charges, &[0, emb_rht_mode], &[])?;
         let num_layers = self.draft.blocks.len();
         Ok(BoundRnnDraft {
             prepared: self.clone(),
             weights,
             lm_head,
             emb_table,
+            emb_table_scale,
+            emb_rht_tag,
             emb_kernel,
             readout_project,
             top_k_kernel,
@@ -1074,7 +1097,7 @@ impl PreparedRnnDraft {
                 layers: (0..num_layers).map(|_| HashMap::new()).collect(),
                 f_rnn: FRnnStore::new(),
             }),
-            charges: clone_charges(charges),
+            charges: charges.share(),
         })
     }
 }
@@ -1153,6 +1176,8 @@ pub(crate) struct BoundRnnDraft {
     weights: HashMap<WeightRole, BoundWeight>,
     lm_head: BoundWeight,
     emb_table: Tensor,
+    emb_table_scale: Option<Tensor>,
+    emb_rht_tag: Tensor,
     emb_kernel: NativeKernel<embedding_rows::Entry>,
     readout_project: Option<NativeKernel<readout_project_rows::Entry>>,
     top_k_kernel: Option<NativeKernel<draft_top_k::Entry>>,
@@ -1271,6 +1296,8 @@ impl BoundRnnDraft {
         let nu = n as usize;
         let scale_t = w.scale.as_ref().unwrap_or(&self.empty_f32);
         let bound_t = w.bound.as_ref().unwrap_or(&self.empty_f32);
+        let no_rht = Tensor::from_host(&self.charges, Element::i32(), &[0, 0], &[])
+            .map_err(SubmitError::from)?;
         let mut all_out = Vec::with_capacity(rows * nu);
         let mut start = 0usize;
         while start < rows {
@@ -1288,9 +1315,10 @@ impl BoundRnnDraft {
                         weight: &w.tensor,
                         weight_scale: scale_t,
                         weight_bound: bound_t,
+                        rht: &no_rht,
                     },
                 )
-                .map_err(|e| device_err(format!("rnn project_gpu(rows={chunk}, k={k}, n={n}): {e}")))?
+                .map_err(SubmitError::from_call)?
                 .value;
             all_out.extend_from_slice(&read_f32(&out)?);
             start += chunk;
@@ -1344,27 +1372,27 @@ impl BoundRnnDraft {
             let mut graph = device.native_graph();
             let source = graph
                 .port(Element::bf16(), &[m, k])
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             let weight = graph
                 .port(self.lm_head.element(), &[v, k])
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             let scale_t = self.lm_head.scale.as_ref().unwrap_or(&self.empty_f32);
             let scale_p = graph
                 .port(scale_t.element(), scale_t.extents())
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             let id_rows_t = i32_tensor(&self.charges, &[m], &(0..m as i32).collect::<Vec<_>>())?;
             let id_rows_p = graph
                 .port(Element::i32(), &[m])
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             let mut candidates = graph
                 .port(Element::i32(), &[m, 2])
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             let mut unary = graph
                 .port(Element::f32(), &[m, 1])
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             let mut confidence = graph
                 .port(Element::f32(), &[m])
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
 
             let mut owned = vec![id_rows_t.clone()];
             let mut static_binds: Vec<(NativePort, Tensor)> = vec![
@@ -1372,14 +1400,22 @@ impl BoundRnnDraft {
                 (scale_p.clone(), scale_t.clone()),
                 (id_rows_p.clone(), id_rows_t),
             ];
+            let empty_rht_t =
+                Tensor::from_host(&self.charges, Element::i32(), &[0, 0], &[])
+                    .map_err(SubmitError::from)?;
+            let empty_rht_p = graph
+                .port(Element::i32(), &[0, 0])
+                .map_err(SubmitError::from)?;
+            static_binds.push((empty_rht_p.clone(), empty_rht_t.clone()));
+            owned.push(empty_rht_t);
             let logits = if let Some(rp_k) = &self.readout_project {
                 let active_s = self.prepared.active_vocab.min(v);
                 let empty_tok_t =
                     Tensor::from_host(&self.charges, Element::i32(), &[m, 0, active_s], &[])
-                        .map_err(device_err)?;
+                        .map_err(SubmitError::from)?;
                 let empty_tok_p = graph
                     .port(Element::i32(), &[m, 0, active_s])
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
                 static_binds.push((empty_tok_p.clone(), empty_tok_t.clone()));
                 owned.push(empty_tok_t);
                 graph
@@ -1391,15 +1427,17 @@ impl BoundRnnDraft {
                             token_rows: empty_tok_p.tensor().into(),
                             weight_scale: scale_p.tensor().into(),
                             softcap: softcap.into(),
+                            rht: empty_rht_p.tensor().into(),
+                            coarse: empty_rht_p.tensor().into(),
                         },
                     )
-                    .map_err(device_err)?
+                    .map_err(SubmitError::from)?
                     .value
             } else {
                 let bound_t = self.lm_head.bound.as_ref().unwrap_or(&self.empty_f32);
                 let bound_p = graph
                     .port(bound_t.element(), bound_t.extents())
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
                 static_binds.push((bound_p.clone(), bound_t.clone()));
                 graph
                     .enqueue(
@@ -1409,9 +1447,10 @@ impl BoundRnnDraft {
                             weight: weight.tensor().into(),
                             weight_scale: scale_p.tensor().into(),
                             weight_bound: bound_p.tensor().into(),
+                            rht: empty_rht_p.tensor().into(),
                         },
                     )
-                    .map_err(device_err)?
+                    .map_err(SubmitError::from)?
                     .value
             };
             graph
@@ -1423,7 +1462,7 @@ impl BoundRnnDraft {
                         unary: unary.tensor_mut().into(),
                     },
                 )
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             graph
                 .enqueue(
                     conf_k,
@@ -1434,9 +1473,9 @@ impl BoundRnnDraft {
                         confidence: confidence.tensor_mut().into(),
                     },
                 )
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
 
-            let plan = graph.seal().map_err(device_err)?;
+            let plan = graph.seal().map_err(SubmitError::from)?;
             let bind_refs: Vec<(&NativePort, &Tensor)> =
                 static_binds.iter().map(|(p, t)| (p, t)).collect();
             let bound = plan
@@ -1487,33 +1526,33 @@ impl BoundRnnDraft {
             .map(|v| ((v.to_bits().wrapping_add(0x7fff + ((v.to_bits() >> 16) & 1))) >> 16) as u16)
             .flat_map(|b| b.to_le_bytes())
             .collect();
-        g.src_buf.write_from_host(&src_bytes).map_err(device_err)?;
+        g.src_buf.write_from_host(&src_bytes).map_err(SubmitError::from)?;
         let mut bindings = g.bound.bindings();
         bindings
             .set(&self.charges, &g.source, &g.src_buf)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         bindings
             .set(&self.charges, &g.candidates, &g.cand_buf)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         bindings
             .set(&self.charges, &g.unary, &g.unary_buf)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         bindings
             .set(&self.charges, &g.confidence, &g.conf_buf)
-            .map_err(device_err)?;
-        let mut active = g.slot.activate(&g.plan).map_err(device_err)?;
+            .map_err(SubmitError::from)?;
+        let mut active = g.slot.activate(&g.plan).map_err(SubmitError::from)?;
         let ready = active
-            .attach(bindings, g.plan.new_outputs(&self.charges).map_err(device_err)?)
-            .map_err(device_err)?;
+            .attach(bindings, g.plan.new_outputs(&self.charges).map_err(SubmitError::from)?)
+            .map_err(SubmitError::from)?;
         let mut seq = self.charges.device().native_sequence(NativeQueue::Compute);
-        let _ = ready.queue(&mut seq).map_err(device_err)?;
+        let _ = ready.queue(&mut seq).map_err(SubmitError::from)?;
         seq.submit()
-            .map_err(device_err)?
+            .map_err(SubmitError::from)?
             .wait()
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
 
-        let cand_bytes = g.cand_buf.read_to_host().map_err(device_err)?;
-        let conf_bytes = g.conf_buf.read_to_host().map_err(device_err)?;
+        let cand_bytes = g.cand_buf.read_to_host().map_err(SubmitError::from)?;
+        let conf_bytes = g.conf_buf.read_to_host().map_err(SubmitError::from)?;
         let mut out = Vec::with_capacity(slots);
         for s in 0..slots {
             let tok = i32::from_le_bytes(cand_bytes[s * 8..s * 8 + 4].try_into().unwrap())
@@ -1552,43 +1591,43 @@ impl BoundRnnDraft {
         if !cache.contains_key(&key) {
             let device = self.charges.device();
             let mut graph = device.native_graph();
-            let frnn_port = graph.port(Element::bf16(), &[m, h]).map_err(device_err)?;
+            let frnn_port = graph.port(Element::bf16(), &[m, h]).map_err(SubmitError::from)?;
             let hdraft_port = graph
                 .port(Element::bf16(), &[total, h])
-                .map_err(device_err)?;
-            let frnn_out_port = graph.port(Element::f32(), &[m, r3]).map_err(device_err)?;
+                .map_err(SubmitError::from)?;
+            let frnn_out_port = graph.port(Element::f32(), &[m, r3]).map_err(SubmitError::from)?;
             let x_out_port = graph
                 .port(Element::f32(), &[total, r3])
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
 
-            let w_frnn_p = graph.port(Element::bf16(), &[r3, h]).map_err(device_err)?;
-            let rnn_b_p = graph.port(Element::f32(), &[1, r3]).map_err(device_err)?;
-            let w_x_p = graph.port(Element::bf16(), &[r3, h]).map_err(device_err)?;
+            let w_frnn_p = graph.port(Element::bf16(), &[r3, h]).map_err(SubmitError::from)?;
+            let rnn_b_p = graph.port(Element::f32(), &[1, r3]).map_err(SubmitError::from)?;
+            let w_x_p = graph.port(Element::bf16(), &[r3, h]).map_err(SubmitError::from)?;
 
             let empty_bias_t = f32_tensor(&self.charges, &[0, r3], &[])?;
             let empty_res_f_t = f32_tensor(&self.charges, &[0, m, r3], &[])?;
             let empty_gate_f_t =
                 Tensor::from_host(&self.charges, Element::bf16(), &[0, m, r3], &[])
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
             let empty_res_x_t = f32_tensor(&self.charges, &[0, total, r3], &[])?;
             let empty_gate_x_t =
                 Tensor::from_host(&self.charges, Element::bf16(), &[0, total, r3], &[])
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
 
-            let empty_f32_p = graph.port(Element::f32(), &[0]).map_err(device_err)?;
-            let empty_bias_p = graph.port(Element::f32(), &[0, r3]).map_err(device_err)?;
+            let empty_f32_p = graph.port(Element::f32(), &[0]).map_err(SubmitError::from)?;
+            let empty_bias_p = graph.port(Element::f32(), &[0, r3]).map_err(SubmitError::from)?;
             let empty_res_f_p = graph
                 .port(Element::f32(), &[0, m, r3])
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             let empty_gate_f_p = graph
                 .port(Element::bf16(), &[0, m, r3])
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             let empty_res_x_p = graph
                 .port(Element::f32(), &[0, total, r3])
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             let empty_gate_x_p = graph
                 .port(Element::bf16(), &[0, total, r3])
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
 
             let frnn_out = graph
                 .enqueue(
@@ -1604,7 +1643,7 @@ impl BoundRnnDraft {
                         activation: 0i32.into(),
                     },
                 )
-                .map_err(device_err)?
+                .map_err(SubmitError::from)?
                 .value;
             let x_out = graph
                 .enqueue(
@@ -1620,13 +1659,13 @@ impl BoundRnnDraft {
                         activation: 0i32.into(),
                     },
                 )
-                .map_err(device_err)?
+                .map_err(SubmitError::from)?
                 .value;
 
-            graph.store(&frnn_out, &frnn_out_port).map_err(device_err)?;
-            graph.store(&x_out, &x_out_port).map_err(device_err)?;
+            graph.store(&frnn_out, &frnn_out_port).map_err(SubmitError::from)?;
+            graph.store(&x_out, &x_out_port).map_err(SubmitError::from)?;
 
-            let plan = graph.seal().map_err(device_err)?;
+            let plan = graph.seal().map_err(SubmitError::from)?;
             let static_binds: Vec<(NativePort, Tensor)> = vec![
                 (w_frnn_p, self.markov.w_frnn_gpu.clone()),
                 (rnn_b_p, self.markov.rnn_b_gpu.clone()),
@@ -1693,36 +1732,36 @@ impl BoundRnnDraft {
         let hdraft_bytes = act_bytes(Element::bf16(), h_draft_steps)?;
         g.frnn_buf
             .write_from_host(&frnn_bytes)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         g.hdraft_buf
             .write_from_host(&hdraft_bytes)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         let mut bindings = g.bound.bindings();
         bindings
             .set(&self.charges, &g.frnn_port, &g.frnn_buf)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         bindings
             .set(&self.charges, &g.hdraft_port, &g.hdraft_buf)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         bindings
             .set(&self.charges, &g.frnn_out_port, &g.frnn_out_buf)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         bindings
             .set(&self.charges, &g.x_out_port, &g.x_out_buf)
-            .map_err(device_err)?;
-        let mut active = g.slot.activate(&g.plan).map_err(device_err)?;
+            .map_err(SubmitError::from)?;
+        let mut active = g.slot.activate(&g.plan).map_err(SubmitError::from)?;
         let ready = active
             .attach(
                 bindings,
-                g.plan.new_outputs(&self.charges).map_err(device_err)?,
+                g.plan.new_outputs(&self.charges).map_err(SubmitError::from)?,
             )
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         let mut seq = self.charges.device().native_sequence(NativeQueue::Compute);
-        let _ = ready.queue(&mut seq).map_err(device_err)?;
+        let _ = ready.queue(&mut seq).map_err(SubmitError::from)?;
         seq.submit()
-            .map_err(device_err)?
+            .map_err(SubmitError::from)?
             .wait()
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
 
         let frnn_out = read_f32(&g.frnn_out_buf)?;
         let mut x_out = read_f32(&g.x_out_buf)?;
@@ -1792,32 +1831,32 @@ impl BoundRnnDraft {
         if !cache.contains_key(&m) {
             let device = self.charges.device();
             let mut graph = device.native_graph();
-            let latent_port = graph.port(Element::bf16(), &[m, r]).map_err(device_err)?;
+            let latent_port = graph.port(Element::bf16(), &[m, r]).map_err(SubmitError::from)?;
             let hdraft_port = graph
                 .port(Element::f32(), &[1, m, k])
-                .map_err(device_err)?;
-            let out_w_p = graph.port(Element::bf16(), &[k, r]).map_err(device_err)?;
-            let out_b_p = graph.port(Element::f32(), &[1, k]).map_err(device_err)?;
+                .map_err(SubmitError::from)?;
+            let out_w_p = graph.port(Element::bf16(), &[k, r]).map_err(SubmitError::from)?;
+            let out_b_p = graph.port(Element::f32(), &[1, k]).map_err(SubmitError::from)?;
             let empty_gate_t =
                 Tensor::from_host(&self.charges, Element::bf16(), &[0, m, k], &[])
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
             let empty_gate_p = graph
                 .port(Element::bf16(), &[0, m, k])
-                .map_err(device_err)?;
-            let empty_f32_p = graph.port(Element::f32(), &[0]).map_err(device_err)?;
+                .map_err(SubmitError::from)?;
+            let empty_f32_p = graph.port(Element::f32(), &[0]).map_err(SubmitError::from)?;
 
             let weight = graph
                 .port(self.lm_head.element(), &[v, k])
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             let scale_t = self.lm_head.scale.as_ref().unwrap_or(&self.empty_f32);
             let scale_p = graph
                 .port(scale_t.element(), scale_t.extents())
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             let id_rows_t = i32_tensor(&self.charges, &[m], &(0..m as i32).collect::<Vec<_>>())?;
-            let id_rows_p = graph.port(Element::i32(), &[m]).map_err(device_err)?;
-            let mut candidates = graph.port(Element::i32(), &[m, 2]).map_err(device_err)?;
-            let mut unary = graph.port(Element::f32(), &[m, 1]).map_err(device_err)?;
-            let mut confidence = graph.port(Element::f32(), &[m]).map_err(device_err)?;
+            let id_rows_p = graph.port(Element::i32(), &[m]).map_err(SubmitError::from)?;
+            let mut candidates = graph.port(Element::i32(), &[m, 2]).map_err(SubmitError::from)?;
+            let mut unary = graph.port(Element::f32(), &[m, 1]).map_err(SubmitError::from)?;
+            let mut confidence = graph.port(Element::f32(), &[m]).map_err(SubmitError::from)?;
 
             let mut owned = vec![id_rows_t.clone(), empty_gate_t.clone()];
             let mut static_binds: Vec<(NativePort, Tensor)> = vec![
@@ -1844,17 +1883,25 @@ impl BoundRnnDraft {
                         activation: 0i32.into(),
                     },
                 )
-                .map_err(device_err)?
+                .map_err(SubmitError::from)?
                 .value;
 
+            let empty_rht_t =
+                Tensor::from_host(&self.charges, Element::i32(), &[0, 0], &[])
+                    .map_err(SubmitError::from)?;
+            let empty_rht_p = graph
+                .port(Element::i32(), &[0, 0])
+                .map_err(SubmitError::from)?;
+            static_binds.push((empty_rht_p.clone(), empty_rht_t.clone()));
+            owned.push(empty_rht_t);
             let logits = if let Some(rp_k) = &self.readout_project {
                 let active_s = self.prepared.active_vocab.min(v);
                 let empty_tok_t =
                     Tensor::from_host(&self.charges, Element::i32(), &[m, 0, active_s], &[])
-                        .map_err(device_err)?;
+                        .map_err(SubmitError::from)?;
                 let empty_tok_p = graph
                     .port(Element::i32(), &[m, 0, active_s])
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
                 static_binds.push((empty_tok_p.clone(), empty_tok_t.clone()));
                 owned.push(empty_tok_t);
                 graph
@@ -1866,15 +1913,17 @@ impl BoundRnnDraft {
                             token_rows: empty_tok_p.tensor().into(),
                             weight_scale: scale_p.tensor().into(),
                             softcap: softcap.into(),
+                            rht: empty_rht_p.tensor().into(),
+                            coarse: empty_rht_p.tensor().into(),
                         },
                     )
-                    .map_err(device_err)?
+                    .map_err(SubmitError::from)?
                     .value
             } else {
                 let bound_t = self.lm_head.bound.as_ref().unwrap_or(&self.empty_f32);
                 let bound_p = graph
                     .port(bound_t.element(), bound_t.extents())
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
                 static_binds.push((bound_p.clone(), bound_t.clone()));
                 graph
                     .enqueue(
@@ -1884,9 +1933,10 @@ impl BoundRnnDraft {
                             weight: weight.tensor().into(),
                             weight_scale: scale_p.tensor().into(),
                             weight_bound: bound_p.tensor().into(),
+                            rht: empty_rht_p.tensor().into(),
                         },
                     )
-                    .map_err(device_err)?
+                    .map_err(SubmitError::from)?
                     .value
             };
 
@@ -1899,7 +1949,7 @@ impl BoundRnnDraft {
                         unary: unary.tensor_mut().into(),
                     },
                 )
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             graph
                 .enqueue(
                     conf_k,
@@ -1910,9 +1960,9 @@ impl BoundRnnDraft {
                         confidence: confidence.tensor_mut().into(),
                     },
                 )
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
 
-            let plan = graph.seal().map_err(device_err)?;
+            let plan = graph.seal().map_err(SubmitError::from)?;
             let bind_refs: Vec<(&NativePort, &Tensor)> =
                 static_binds.iter().map(|(p, t)| (p, t)).collect();
             let bound = plan
@@ -1962,39 +2012,39 @@ impl BoundRnnDraft {
         let latent_bytes = act_bytes(Element::bf16(), latents)?;
         g.latent_buf
             .write_from_host(&latent_bytes)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         let mut bindings = g.bound.bindings();
         bindings
             .set(&self.charges, &g.latent_port, &g.latent_buf)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         bindings
             .set(&self.charges, &g.hdraft_port, h_draft_step)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         bindings
             .set(&self.charges, &g.candidates, &g.cand_buf)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         bindings
             .set(&self.charges, &g.unary, &g.unary_buf)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         bindings
             .set(&self.charges, &g.confidence, &g.conf_buf)
-            .map_err(device_err)?;
-        let mut active = g.slot.activate(&g.plan).map_err(device_err)?;
+            .map_err(SubmitError::from)?;
+        let mut active = g.slot.activate(&g.plan).map_err(SubmitError::from)?;
         let ready = active
             .attach(
                 bindings,
-                g.plan.new_outputs(&self.charges).map_err(device_err)?,
+                g.plan.new_outputs(&self.charges).map_err(SubmitError::from)?,
             )
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         let mut seq = self.charges.device().native_sequence(NativeQueue::Compute);
-        let _ = ready.queue(&mut seq).map_err(device_err)?;
+        let _ = ready.queue(&mut seq).map_err(SubmitError::from)?;
         seq.submit()
-            .map_err(device_err)?
+            .map_err(SubmitError::from)?
             .wait()
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
 
-        let cand_bytes = g.cand_buf.read_to_host().map_err(device_err)?;
-        let conf_bytes = g.conf_buf.read_to_host().map_err(device_err)?;
+        let cand_bytes = g.cand_buf.read_to_host().map_err(SubmitError::from)?;
+        let conf_bytes = g.conf_buf.read_to_host().map_err(SubmitError::from)?;
         let mut out = Vec::with_capacity(slots);
         for s in 0..slots {
             let tok = i32::from_le_bytes(cand_bytes[s * 8..s * 8 + 4].try_into().unwrap())
@@ -2090,87 +2140,90 @@ impl BoundRnnDraft {
             let mut graph = device.native_graph();
 
             // Dynamic run inputs and outputs.
-            let frnn_port = graph.port(Element::bf16(), &[m, h]).map_err(device_err)?;
+            let frnn_port = graph.port(Element::bf16(), &[m, h]).map_err(SubmitError::from)?;
             let hdraft_act_port = graph
                 .port(Element::bf16(), &[total, h])
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             let hdraft_f32_port = graph
                 .port(Element::f32(), &[st, m, h])
-                .map_err(device_err)?;
-            let anchor_port = graph.port(Element::i32(), &[m, 2]).map_err(device_err)?;
-            let tokens_out_port = graph.port(Element::i32(), &[total, 2]).map_err(device_err)?;
-            let unary_out_port = graph.port(Element::f32(), &[total, 1]).map_err(device_err)?;
-            let conf_out_port = graph.port(Element::f32(), &[total]).map_err(device_err)?;
+                .map_err(SubmitError::from)?;
+            let anchor_port = graph.port(Element::i32(), &[m, 2]).map_err(SubmitError::from)?;
+            let tokens_out_port = graph.port(Element::i32(), &[total, 2]).map_err(SubmitError::from)?;
+            let unary_out_port = graph.port(Element::f32(), &[total, 1]).map_err(SubmitError::from)?;
+            let conf_out_port = graph.port(Element::f32(), &[total]).map_err(SubmitError::from)?;
 
             // Static weight ports.
-            let w_frnn_p = graph.port(Element::bf16(), &[r3, h]).map_err(device_err)?;
-            let rnn_b_p = graph.port(Element::f32(), &[1, r3]).map_err(device_err)?;
-            let w_x_p = graph.port(Element::bf16(), &[r3, h]).map_err(device_err)?;
+            let w_frnn_p = graph.port(Element::bf16(), &[r3, h]).map_err(SubmitError::from)?;
+            let rnn_b_p = graph.port(Element::f32(), &[1, r3]).map_err(SubmitError::from)?;
+            let w_x_p = graph.port(Element::bf16(), &[r3, h]).map_err(SubmitError::from)?;
             // `w_h_p` is only referenced for `k >= 1` (`h_prev` is zero at `k == 0`);
             // omit the port when `st == 1` so `graph.seal()` never sees an unused port.
             let w_h_p = if st > 1 {
-                Some(graph.port(Element::bf16(), &[r3, r]).map_err(device_err)?)
+                Some(graph.port(Element::bf16(), &[r3, r]).map_err(SubmitError::from)?)
             } else {
                 None
             };
-            let w_e_p = graph.port(Element::bf16(), &[r3, r]).map_err(device_err)?;
-            let out_w_p = graph.port(Element::bf16(), &[h, r]).map_err(device_err)?;
-            let out_b_p = graph.port(Element::f32(), &[1, h]).map_err(device_err)?;
+            let w_e_p = graph.port(Element::bf16(), &[r3, r]).map_err(SubmitError::from)?;
+            let out_w_p = graph.port(Element::bf16(), &[h, r]).map_err(SubmitError::from)?;
+            let out_b_p = graph.port(Element::f32(), &[1, h]).map_err(SubmitError::from)?;
             let markov_emb_p = graph
                 .port(self.markov.markov_emb_gpu.element(), &[emb_v, emb_r])
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             let lm_w_p = graph
                 .port(self.lm_head.element(), &[v, lm_k])
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             let scale_t = self.lm_head.scale.as_ref().unwrap_or(&self.empty_f32);
             let lm_scale_p = graph
                 .port(scale_t.element(), scale_t.extents())
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
 
             // Static constant / zero / empty tensors.
             let empty_dir_t = i32_tensor(&self.charges, &[0, 1], &[])?;
             let id_rows_t = i32_tensor(&self.charges, &[m], &(0..m as i32).collect::<Vec<_>>())?;
             let zero_h_init_t =
-                Tensor::zeros(&self.charges, Element::f32(), &[m, r]).map_err(device_err)?;
+                Tensor::zeros(&self.charges, Element::f32(), &[m, r]).map_err(SubmitError::from)?;
             let zero_he_h_t =
-                Tensor::zeros(&self.charges, Element::f32(), &[m, r3]).map_err(device_err)?;
+                Tensor::zeros(&self.charges, Element::f32(), &[m, r3]).map_err(SubmitError::from)?;
             let empty_bias_r3_t = f32_tensor(&self.charges, &[0, r3], &[])?;
             let empty_res_s_r3_t = f32_tensor(&self.charges, &[0, m, r3], &[])?;
             let empty_gate_s_r3_t =
                 Tensor::from_host(&self.charges, Element::bf16(), &[0, m, r3], &[])
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
             let empty_res_total_r3_t = f32_tensor(&self.charges, &[0, total, r3], &[])?;
             let empty_gate_total_r3_t =
                 Tensor::from_host(&self.charges, Element::bf16(), &[0, total, r3], &[])
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
             let empty_gate_s_h_t =
                 Tensor::from_host(&self.charges, Element::bf16(), &[0, m, h], &[])
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
 
-            let empty_f32_p = graph.port(Element::f32(), &[0]).map_err(device_err)?;
-            let empty_dir_p = graph.port(Element::i32(), &[0, 1]).map_err(device_err)?;
-            let id_rows_p = graph.port(Element::i32(), &[m]).map_err(device_err)?;
-            let zero_h_init_p = graph.port(Element::f32(), &[m, r]).map_err(device_err)?;
-            let zero_he_h_p = graph.port(Element::f32(), &[m, r3]).map_err(device_err)?;
-            let empty_bias_r3_p = graph.port(Element::f32(), &[0, r3]).map_err(device_err)?;
+            let empty_f32_p = graph.port(Element::f32(), &[0]).map_err(SubmitError::from)?;
+            let empty_dir_p = graph.port(Element::i32(), &[0, 1]).map_err(SubmitError::from)?;
+            let zero_rht_p = graph.port(Element::i32(), &[0, 0]).map_err(SubmitError::from)?;
+            let zero_rht_t = i32_tensor(&self.charges, &[0, 0], &[])?;
+            let id_rows_p = graph.port(Element::i32(), &[m]).map_err(SubmitError::from)?;
+            let zero_h_init_p = graph.port(Element::f32(), &[m, r]).map_err(SubmitError::from)?;
+            let zero_he_h_p = graph.port(Element::f32(), &[m, r3]).map_err(SubmitError::from)?;
+            let empty_bias_r3_p = graph.port(Element::f32(), &[0, r3]).map_err(SubmitError::from)?;
             let empty_res_s_r3_p = graph
                 .port(Element::f32(), &[0, m, r3])
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             let empty_gate_s_r3_p = graph
                 .port(Element::bf16(), &[0, m, r3])
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             let empty_res_total_r3_p = graph
                 .port(Element::f32(), &[0, total, r3])
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             let empty_gate_total_r3_p = graph
                 .port(Element::bf16(), &[0, total, r3])
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             let empty_gate_s_h_p = graph
                 .port(Element::bf16(), &[0, m, h])
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
 
             let mut owned = vec![
                 empty_dir_t.clone(),
+                zero_rht_t.clone(),
                 id_rows_t.clone(),
                 zero_h_init_t.clone(),
                 zero_he_h_t.clone(),
@@ -2182,6 +2235,7 @@ impl BoundRnnDraft {
                 empty_gate_s_h_t.clone(),
             ];
             let mut static_binds: Vec<(NativePort, Tensor)> = vec![
+                (zero_rht_p.clone(), zero_rht_t),
                 (w_frnn_p.clone(), self.markov.w_frnn_gpu.clone()),
                 (rnn_b_p.clone(), self.markov.rnn_b_gpu.clone()),
                 (w_x_p.clone(), self.markov.w_x_gpu.clone()),
@@ -2211,10 +2265,10 @@ impl BoundRnnDraft {
                 let active_s = self.prepared.active_vocab.min(v);
                 let empty_tok_t =
                     Tensor::from_host(&self.charges, Element::i32(), &[m, 0, active_s], &[])
-                        .map_err(device_err)?;
+                        .map_err(SubmitError::from)?;
                 let empty_tok_p = graph
                     .port(Element::i32(), &[m, 0, active_s])
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
                 static_binds.push((empty_tok_p.clone(), empty_tok_t.clone()));
                 owned.push(empty_tok_t);
                 (Some(empty_tok_p), None)
@@ -2222,7 +2276,7 @@ impl BoundRnnDraft {
                 let bound_t = self.lm_head.bound.as_ref().unwrap_or(&self.empty_f32);
                 let bound_p = graph
                     .port(bound_t.element(), bound_t.extents())
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
                 static_binds.push((bound_p.clone(), bound_t.clone()));
                 (None, Some(bound_p))
             };
@@ -2243,7 +2297,7 @@ impl BoundRnnDraft {
                         activation: 0i32.into(),
                     },
                 )
-                .map_err(device_err)?
+                .map_err(SubmitError::from)?
                 .value;
             let base_x_all = graph
                 .enqueue(
@@ -2259,7 +2313,7 @@ impl BoundRnnDraft {
                         activation: 0i32.into(),
                     },
                 )
-                .map_err(device_err)?
+                .map_err(SubmitError::from)?
                 .value;
 
             // Unrolled Markov chain `k = 0..steps`, completely device-resident.
@@ -2280,12 +2334,14 @@ impl BoundRnnDraft {
                             table: markov_emb_p.tensor().into(),
                             tokens: (&prev_tok).into(),
                             directory: empty_dir_p.tensor().into(),
+                            table_scale: empty_f32_p.tensor().into(),
+                            rht: zero_rht_p.tensor().into(),
                             scale: 1.0f32.into(),
                             normalize: 0i32.into(),
                             epsilon: 1e-6f32.into(),
                         },
                     )
-                    .map_err(device_err)?
+                    .map_err(SubmitError::from)?
                     .r0;
 
                 let he_e = graph
@@ -2302,7 +2358,7 @@ impl BoundRnnDraft {
                             activation: 0i32.into(),
                         },
                     )
-                    .map_err(device_err)?
+                    .map_err(SubmitError::from)?
                     .value;
 
                 // At step 0, `h_prev == 0` so `W_h @ h_prev == 0` identically.
@@ -2325,7 +2381,7 @@ impl BoundRnnDraft {
                                 activation: 0i32.into(),
                             },
                         )
-                        .map_err(device_err)?
+                        .map_err(SubmitError::from)?
                         .value
                 } else {
                     zero_he_h_p.tensor().clone()
@@ -2343,7 +2399,7 @@ impl BoundRnnDraft {
                             he_e: (&he_e).into(),
                         },
                     )
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
                 h_prev = gated.r0;
                 h_prev_a_opt = Some(gated.r1);
                 let latent = gated.r2;
@@ -2363,9 +2419,17 @@ impl BoundRnnDraft {
                             activation: 0i32.into(),
                         },
                     )
-                    .map_err(device_err)?
+                    .map_err(SubmitError::from)?
                     .value;
 
+                let empty_rht_t =
+                    Tensor::from_host(&self.charges, Element::i32(), &[0, 0], &[])
+                        .map_err(SubmitError::from)?;
+                let empty_rht_p = graph
+                    .port(Element::i32(), &[0, 0])
+                    .map_err(SubmitError::from)?;
+                static_binds.push((empty_rht_p.clone(), empty_rht_t.clone()));
+                owned.push(empty_rht_t);
                 let logits = if let Some(rp_k) = &self.readout_project {
                     graph
                         .enqueue(
@@ -2376,9 +2440,11 @@ impl BoundRnnDraft {
                                 token_rows: empty_tok_p_opt.as_ref().unwrap().tensor().into(),
                                 weight_scale: lm_scale_p.tensor().into(),
                                 softcap: softcap.into(),
+                                rht: empty_rht_p.tensor().into(),
+                                coarse: empty_rht_p.tensor().into(),
                             },
                         )
-                        .map_err(device_err)?
+                        .map_err(SubmitError::from)?
                         .value
                 } else {
                     graph
@@ -2389,9 +2455,10 @@ impl BoundRnnDraft {
                                 weight: lm_w_p.tensor().into(),
                                 weight_scale: lm_scale_p.tensor().into(),
                                 weight_bound: lm_bound_p_opt.as_ref().unwrap().tensor().into(),
+                                rht: empty_rht_p.tensor().into(),
                             },
                         )
-                        .map_err(device_err)?
+                        .map_err(SubmitError::from)?
                         .value
                 };
 
@@ -2406,7 +2473,7 @@ impl BoundRnnDraft {
                             unary: (&mut step_unary).into(),
                         },
                     )
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
 
                 let mut step_conf = conf_out_port.tensor().slice_leading(k * m, (k + 1) * m);
                 graph
@@ -2419,10 +2486,10 @@ impl BoundRnnDraft {
                             confidence: (&mut step_conf).into(),
                         },
                     )
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
             }
 
-            let plan = graph.seal().map_err(device_err)?;
+            let plan = graph.seal().map_err(SubmitError::from)?;
             let bind_refs: Vec<(&NativePort, &Tensor)> =
                 static_binds.iter().map(|(p, t)| (p, t)).collect();
             let bound = plan
@@ -2496,56 +2563,56 @@ impl BoundRnnDraft {
 
         g.frnn_buf
             .write_from_host(&frnn_bytes)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         g.hdraft_act_buf
             .write_from_host(&hdraft_act_bytes)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         g.hdraft_f32_buf
             .write_from_host(&hdraft_f32_bytes)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         g.anchor_buf
             .write_from_host(&anchor_bytes)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
 
         let mut bindings = g.bound.bindings();
         bindings
             .set(&self.charges, &g.frnn_port, &g.frnn_buf)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         bindings
             .set(&self.charges, &g.hdraft_act_port, &g.hdraft_act_buf)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         bindings
             .set(&self.charges, &g.hdraft_f32_port, &g.hdraft_f32_buf)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         bindings
             .set(&self.charges, &g.anchor_port, &g.anchor_buf)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         bindings
             .set(&self.charges, &g.tokens_out_port, &g.tokens_out_buf)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         bindings
             .set(&self.charges, &g.unary_out_port, &g.unary_out_buf)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         bindings
             .set(&self.charges, &g.conf_out_port, &g.conf_out_buf)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
 
-        let mut active = g.slot.activate(&g.plan).map_err(device_err)?;
+        let mut active = g.slot.activate(&g.plan).map_err(SubmitError::from)?;
         let ready = active
             .attach(
                 bindings,
-                g.plan.new_outputs(&self.charges).map_err(device_err)?,
+                g.plan.new_outputs(&self.charges).map_err(SubmitError::from)?,
             )
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         let mut seq = self.charges.device().native_sequence(NativeQueue::Compute);
-        let _ = ready.queue(&mut seq).map_err(device_err)?;
+        let _ = ready.queue(&mut seq).map_err(SubmitError::from)?;
         seq.submit()
-            .map_err(device_err)?
+            .map_err(SubmitError::from)?
             .wait()
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
 
-        let tok_bytes = g.tokens_out_buf.read_to_host().map_err(device_err)?;
-        let conf_bytes = g.conf_out_buf.read_to_host().map_err(device_err)?;
+        let tok_bytes = g.tokens_out_buf.read_to_host().map_err(SubmitError::from)?;
+        let conf_bytes = g.conf_out_buf.read_to_host().map_err(SubmitError::from)?;
         let total_usize = steps * slots;
         let mut tokens = Vec::with_capacity(total_usize);
         let mut confs = Vec::with_capacity(total_usize);
@@ -2572,6 +2639,7 @@ impl BoundRnnDraft {
         let tok_pairs: Vec<i32> = rows.iter().flat_map(|&r| [r, 0]).collect();
         let tok_t = i32_tensor(&self.charges, &[m as u64, 2], &tok_pairs)?;
         let dir_t = i32_tensor(&self.charges, &[0, 1], &[])?;
+        let emb_table_scale = self.emb_table_scale.as_ref().unwrap_or(&self.empty_f32);
         let out = self
             .emb_kernel
             .call(
@@ -2580,12 +2648,14 @@ impl BoundRnnDraft {
                     table: &self.emb_table,
                     tokens: &tok_t,
                     directory: &dir_t,
+                    table_scale: emb_table_scale,
+                    rht: &self.emb_rht_tag,
                     scale: self.prepared.draft.embedding_scale as f32,
                     normalize: 0,
                     epsilon: 1e-6,
                 },
             )
-            .map_err(|e| device_err(format!("rnn emb_kernel(m={m}): {e}")))?
+            .map_err(SubmitError::from_call)?
             .r0;
         read_f32(&out)
     }
@@ -2662,10 +2732,10 @@ impl BoundRnnDraft {
             let mut static_binds: Vec<(NativePort, Tensor)> = Vec::new();
             let mut owned: Vec<Tensor> = Vec::new();
 
-            let empty_f32_p = graph.port(Element::f32(), &[0]).map_err(device_err)?;
+            let empty_f32_p = graph.port(Element::f32(), &[0]).map_err(SubmitError::from)?;
             static_binds.push((empty_f32_p.clone(), self.empty_f32.clone()));
 
-            let coords_p = graph.port(Element::i32(), &[m, 4]).map_err(device_err)?;
+            let coords_p = graph.port(Element::i32(), &[m, 4]).map_err(SubmitError::from)?;
             let mut fused_ports = Vec::with_capacity(num_layers);
             let mut dest_ports = Vec::with_capacity(num_layers);
             let mut hk_ports = Vec::with_capacity(num_layers);
@@ -2706,14 +2776,14 @@ impl BoundRnnDraft {
                 };
                 let (_, _, _, hist_rows, slab_rows) = slabs[l];
 
-                let fused_p = graph.port(kv_elem, &[m, h]).map_err(device_err)?;
-                let dest_p = graph.port(Element::i32(), &[m]).map_err(device_err)?;
+                let fused_p = graph.port(kv_elem, &[m, h]).map_err(SubmitError::from)?;
+                let dest_p = graph.port(Element::i32(), &[m]).map_err(SubmitError::from)?;
                 let mut hk_p = graph
                     .port(kv_elem, &[hist_rows, kv_heads, head_dim])
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
                 let mut hv_p = graph
                     .port(kv_elem, &[hist_rows, kv_heads, head_dim])
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
                 fused_ports.push(fused_p.clone());
                 dest_ports.push(dest_p.clone());
                 hk_ports.push(hk_p.clone());
@@ -2721,36 +2791,36 @@ impl BoundRnnDraft {
 
                 let wk_p = graph
                     .port(wk.element(), wk.tensor.extents())
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
                 static_binds.push((wk_p.clone(), wk.tensor.clone()));
                 let wv_p = graph
                     .port(wv.element(), wv.tensor.extents())
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
                 static_binds.push((wv_p.clone(), wv.tensor.clone()));
 
                 let wk_s_p = if let Some(sc) = &wk.scale {
-                    let p_s = graph.port(Element::f32(), sc.extents()).map_err(device_err)?;
+                    let p_s = graph.port(Element::f32(), sc.extents()).map_err(SubmitError::from)?;
                     static_binds.push((p_s.clone(), sc.clone()));
                     p_s
                 } else {
                     empty_f32_p.clone()
                 };
                 let wk_b_p = if let Some(bd) = &wk.bound {
-                    let p_b = graph.port(Element::f32(), bd.extents()).map_err(device_err)?;
+                    let p_b = graph.port(Element::f32(), bd.extents()).map_err(SubmitError::from)?;
                     static_binds.push((p_b.clone(), bd.clone()));
                     p_b
                 } else {
                     empty_f32_p.clone()
                 };
                 let wv_s_p = if let Some(sc) = &wv.scale {
-                    let p_s = graph.port(Element::f32(), sc.extents()).map_err(device_err)?;
+                    let p_s = graph.port(Element::f32(), sc.extents()).map_err(SubmitError::from)?;
                     static_binds.push((p_s.clone(), sc.clone()));
                     p_s
                 } else {
                     empty_f32_p.clone()
                 };
                 let wv_b_p = if let Some(bd) = &wv.bound {
-                    let p_b = graph.port(Element::f32(), bd.extents()).map_err(device_err)?;
+                    let p_b = graph.port(Element::f32(), bd.extents()).map_err(SubmitError::from)?;
                     static_binds.push((p_b.clone(), bd.clone()));
                     p_b
                 } else {
@@ -2770,9 +2840,10 @@ impl BoundRnnDraft {
                         ("N", kv_dim),
                         ("WS", wk.scale_extent()),
                         ("WB", wk.bound_extent()),
+                        ("RHT", 0),
                     ],
                 )
-                .map_err(device_err)?;
+                .map_err(SubmitError::execution)?;
                 let pv_k = self.kernels.prepare(
                     &self.prepared.device,
                     project_rows::native_entry_with(project_rows::Elements {
@@ -2786,9 +2857,19 @@ impl BoundRnnDraft {
                         ("N", kv_dim),
                         ("WS", wv.scale_extent()),
                         ("WB", wv.bound_extent()),
+                        ("RHT", 0),
                     ],
                 )
-                .map_err(device_err)?;
+                .map_err(SubmitError::execution)?;
+
+                let empty_rht_t =
+                    Tensor::from_host(&self.charges, Element::i32(), &[0, 0], &[])
+                        .map_err(SubmitError::from)?;
+                let empty_rht_p = graph
+                    .port(Element::i32(), &[0, 0])
+                    .map_err(SubmitError::from)?;
+                static_binds.push((empty_rht_p.clone(), empty_rht_t.clone()));
+                owned.push(empty_rht_t);
 
                 let k_out = graph
                     .enqueue(
@@ -2798,9 +2879,10 @@ impl BoundRnnDraft {
                             weight: wk_p.tensor().into(),
                             weight_scale: wk_s_p.tensor().into(),
                             weight_bound: wk_b_p.tensor().into(),
+                            rht: empty_rht_p.tensor().into(),
                         },
                     )
-                    .map_err(device_err)?
+                    .map_err(SubmitError::from)?
                     .value
                     .reshape(&[1, m, kv_dim]);
 
@@ -2812,9 +2894,10 @@ impl BoundRnnDraft {
                             weight: wv_p.tensor().into(),
                             weight_scale: wv_s_p.tensor().into(),
                             weight_bound: wv_b_p.tensor().into(),
+                            rht: empty_rht_p.tensor().into(),
                         },
                     )
-                    .map_err(device_err)?
+                    .map_err(SubmitError::from)?
                     .value
                     .reshape(&[1, m, kv_dim]);
 
@@ -2824,11 +2907,11 @@ impl BoundRnnDraft {
                 let rf_t = f32_tensor(&self.charges, &[p], &r_freq)?;
                 let ra_t = f32_tensor(&self.charges, &[p], &r_amp)?;
 
-                let kn_p = graph.port(Element::f32(), &[1, head_dim]).map_err(device_err)?;
-                let vn_p = graph.port(Element::f32(), &[0, head_dim]).map_err(device_err)?;
-                let rc_p = graph.port(Element::i32(), &[p]).map_err(device_err)?;
-                let rf_p = graph.port(Element::f32(), &[p]).map_err(device_err)?;
-                let ra_p = graph.port(Element::f32(), &[p]).map_err(device_err)?;
+                let kn_p = graph.port(Element::f32(), &[1, head_dim]).map_err(SubmitError::from)?;
+                let vn_p = graph.port(Element::f32(), &[0, head_dim]).map_err(SubmitError::from)?;
+                let rc_p = graph.port(Element::i32(), &[p]).map_err(SubmitError::from)?;
+                let rf_p = graph.port(Element::f32(), &[p]).map_err(SubmitError::from)?;
+                let ra_p = graph.port(Element::f32(), &[p]).map_err(SubmitError::from)?;
                 static_binds.push((kn_p.clone(), kn_t.clone()));
                 static_binds.push((vn_p.clone(), vn_t.clone()));
                 static_binds.push((rc_p.clone(), rc_t.clone()));
@@ -2854,7 +2937,7 @@ impl BoundRnnDraft {
                         ("KR", 0),
                     ],
                 )
-                .map_err(device_err)?;
+                .map_err(SubmitError::execution)?;
 
                 let append_form = dest_p
                     .tensor()
@@ -2885,10 +2968,10 @@ impl BoundRnnDraft {
                             key_amax_floor: 0.0f32.into(),
                         },
                     )
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
             }
 
-            let plan = graph.seal().map_err(device_err)?;
+            let plan = graph.seal().map_err(SubmitError::from)?;
             let bind_refs: Vec<(&NativePort, &Tensor)> =
                 static_binds.iter().map(|(p, t)| (p, t)).collect();
             let bound = plan
@@ -2941,49 +3024,49 @@ impl BoundRnnDraft {
         let coords_bytes: Vec<u8> = entry_coords.iter().flat_map(|v| v.to_le_bytes()).collect();
         g.coords_buf
             .write_from_host(&coords_bytes)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         bindings
             .set(&self.charges, &g.coords_port, &g.coords_buf)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         for l in 0..num_layers {
             let f_bytes = act_bytes(kv_elem, &fused[l])?;
             g.fused_bufs[l]
                 .write_from_host(&f_bytes)
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             let d_bytes: Vec<u8> = dests_per_layer[l]
                 .iter()
                 .flat_map(|v| v.to_le_bytes())
                 .collect();
             g.dest_bufs[l]
                 .write_from_host(&d_bytes)
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             bindings
                 .set(&self.charges, &g.fused_ports[l], &g.fused_bufs[l])
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             bindings
                 .set(&self.charges, &g.dest_ports[l], &g.dest_bufs[l])
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             bindings
                 .set(&self.charges, &g.hk_ports[l], &slabs[l].1)
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             bindings
                 .set(&self.charges, &g.hv_ports[l], &slabs[l].2)
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
         }
 
-        let mut active = g.slot.activate(&g.plan).map_err(device_err)?;
+        let mut active = g.slot.activate(&g.plan).map_err(SubmitError::from)?;
         let ready = active
             .attach(
                 bindings,
-                g.plan.new_outputs(&self.charges).map_err(device_err)?,
+                g.plan.new_outputs(&self.charges).map_err(SubmitError::from)?,
             )
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         let mut seq = self.charges.device().native_sequence(NativeQueue::Compute);
-        let _ = ready.queue(&mut seq).map_err(device_err)?;
+        let _ = ready.queue(&mut seq).map_err(SubmitError::from)?;
         seq.submit()
-            .map_err(device_err)?
+            .map_err(SubmitError::from)?
             .wait()
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         Ok(())
     }
 
@@ -3019,7 +3102,7 @@ impl BoundRnnDraft {
             let mut static_binds: Vec<(NativePort, Tensor)> = Vec::new();
             let mut owned: Vec<Tensor> = Vec::new();
 
-            let empty_f32_p = graph.port(Element::f32(), &[0]).map_err(device_err)?;
+            let empty_f32_p = graph.port(Element::f32(), &[0]).map_err(SubmitError::from)?;
             static_binds.push((empty_f32_p.clone(), self.empty_f32.clone()));
 
             let empty_bias_t = f32_tensor(&self.charges, &[0, h], &[])?;
@@ -3030,12 +3113,12 @@ impl BoundRnnDraft {
             let empty_inject_t = f32_tensor(&self.charges, &[m, 0], &[])?;
             let empty_sel_rows_t = i32_tensor(&self.charges, &[m, 0], &[])?;
 
-            let empty_bias_p = graph.port(Element::f32(), &[0, h]).map_err(device_err)?;
-            let empty_order_p = graph.port(Element::i32(), &[0, m]).map_err(device_err)?;
-            let out_rows_p = graph.port(Element::i32(), &[m]).map_err(device_err)?;
-            let neg_dest_p = graph.port(Element::i32(), &[m]).map_err(device_err)?;
-            let empty_inject_p = graph.port(Element::f32(), &[m, 0]).map_err(device_err)?;
-            let empty_sel_rows_p = graph.port(Element::i32(), &[m, 0]).map_err(device_err)?;
+            let empty_bias_p = graph.port(Element::f32(), &[0, h]).map_err(SubmitError::from)?;
+            let empty_order_p = graph.port(Element::i32(), &[0, m]).map_err(SubmitError::from)?;
+            let out_rows_p = graph.port(Element::i32(), &[m]).map_err(SubmitError::from)?;
+            let neg_dest_p = graph.port(Element::i32(), &[m]).map_err(SubmitError::from)?;
+            let empty_inject_p = graph.port(Element::f32(), &[m, 0]).map_err(SubmitError::from)?;
+            let empty_sel_rows_p = graph.port(Element::i32(), &[m, 0]).map_err(SubmitError::from)?;
 
             static_binds.push((empty_bias_p.clone(), empty_bias_t.clone()));
             static_binds.push((empty_order_p.clone(), empty_order_t.clone()));
@@ -3052,10 +3135,10 @@ impl BoundRnnDraft {
                 empty_sel_rows_t,
             ]);
 
-            let x_in_p = graph.port(Element::f32(), &[m, h]).map_err(device_err)?;
-            let coords_p = graph.port(Element::i32(), &[m, 4]).map_err(device_err)?;
-            let fresh_p = graph.port(Element::i32(), &[m, 2]).map_err(device_err)?;
-            let out_port = graph.port(Element::f32(), &[m, h]).map_err(device_err)?;
+            let x_in_p = graph.port(Element::f32(), &[m, h]).map_err(SubmitError::from)?;
+            let coords_p = graph.port(Element::i32(), &[m, 4]).map_err(SubmitError::from)?;
+            let fresh_p = graph.port(Element::i32(), &[m, 2]).map_err(SubmitError::from)?;
+            let out_port = graph.port(Element::f32(), &[m, h]).map_err(SubmitError::from)?;
 
             let mut visible_ports = Vec::with_capacity(num_layers);
             let mut hk_ports = Vec::with_capacity(num_layers);
@@ -3088,13 +3171,13 @@ impl BoundRnnDraft {
 
                 let vis_p = graph
                     .port(Element::i32(), &[m, spans, 2])
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
                 let mut hk_p = graph
                     .port(kv_elem, &[hist_rows, kv_heads, head_dim])
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
                 let mut hv_p = graph
                     .port(kv_elem, &[hist_rows, kv_heads, head_dim])
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
                 visible_ports.push(vis_p.clone());
                 hk_ports.push(hk_p.clone());
                 hv_ports.push(hv_p.clone());
@@ -3103,11 +3186,11 @@ impl BoundRnnDraft {
                 let attn_norm_w = self.weight(s0, WeightKind::InputNorm)?;
                 let an_p = graph
                     .port(attn_norm_w.element(), &[1, h])
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
                 let an_reshaped = attn_norm_w
                     .tensor
                     .reshape(&[1, h])
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
                 static_binds.push((an_p.clone(), an_reshaped.clone()));
                 owned.push(an_reshaped);
 
@@ -3120,7 +3203,7 @@ impl BoundRnnDraft {
                     }),
                     &[("G", 1), ("H", h), ("NW", 1), ("NB", 0), ("NO", 0)],
                 )
-                .map_err(device_err)?;
+                .map_err(SubmitError::execution)?;
                 let x3 = x.reshape(&[m, 1, h]);
                 let normed = graph
                     .enqueue(
@@ -3136,24 +3219,24 @@ impl BoundRnnDraft {
                             activation: 0i32.into(),
                         },
                     )
-                    .map_err(device_err)?
+                    .map_err(SubmitError::from)?
                     .value;
 
                 // 2. Q / K / V projections
                 let mut bind_proj = |w: &BoundWeight, out_n: u64| -> Result<seismic::WorkflowTensor, SubmitError> {
                     let wp = graph
                         .port(w.element(), w.tensor.extents())
-                        .map_err(device_err)?;
+                        .map_err(SubmitError::from)?;
                     static_binds.push((wp.clone(), w.tensor.clone()));
                     let sp = if let Some(sc) = &w.scale {
-                        let ps = graph.port(Element::f32(), sc.extents()).map_err(device_err)?;
+                        let ps = graph.port(Element::f32(), sc.extents()).map_err(SubmitError::from)?;
                         static_binds.push((ps.clone(), sc.clone()));
                         ps
                     } else {
                         empty_f32_p.clone()
                     };
                     let bp = if let Some(bd) = &w.bound {
-                        let pb = graph.port(Element::f32(), bd.extents()).map_err(device_err)?;
+                        let pb = graph.port(Element::f32(), bd.extents()).map_err(SubmitError::from)?;
                         static_binds.push((pb.clone(), bd.clone()));
                         pb
                     } else {
@@ -3172,9 +3255,17 @@ impl BoundRnnDraft {
                             ("N", out_n),
                             ("WS", w.scale_extent()),
                             ("WB", w.bound_extent()),
+                            ("RHT", 0),
                         ],
                     )
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::execution)?;
+                    let rht_p = graph
+                        .port(Element::i32(), &[0, 0])
+                        .map_err(SubmitError::from)?;
+                    let rht_t = Tensor::from_host(&self.charges, Element::i32(), &[0, 0], &[])
+                        .map_err(SubmitError::from)?;
+                    static_binds.push((rht_p.clone(), rht_t.clone()));
+                    owned.push(rht_t);
                     Ok(graph
                         .enqueue(
                             &pk,
@@ -3183,9 +3274,10 @@ impl BoundRnnDraft {
                                 weight: wp.tensor().into(),
                                 weight_scale: sp.tensor().into(),
                                 weight_bound: bp.tensor().into(),
+                                rht: rht_p.tensor().into(),
                             },
                         )
-                        .map_err(device_err)?
+                        .map_err(SubmitError::from)?
                         .value)
                 };
 
@@ -3202,25 +3294,25 @@ impl BoundRnnDraft {
                 let vn_t = f32_tensor(&self.charges, &[0, head_dim], &[])?;
                 let sinks_t = f32_tensor(&self.charges, &[0, q_heads], &[])?;
                 let gate_t = Tensor::from_host(&self.charges, kv_elem, &[m, q_heads, 0], &[])
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
                 let sel_slab_t =
                     Tensor::from_host(&self.charges, kv_elem, &[0, kv_heads, head_dim], &[])
-                        .map_err(device_err)?;
+                        .map_err(SubmitError::from)?;
                 let rc_t = i32_tensor(&self.charges, &[p], &r_comp)?;
                 let rf_t = f32_tensor(&self.charges, &[p], &r_freq)?;
                 let ra_t = f32_tensor(&self.charges, &[p], &r_amp)?;
 
-                let qn_p = graph.port(Element::f32(), &[1, head_dim]).map_err(device_err)?;
-                let kn_p = graph.port(Element::f32(), &[1, head_dim]).map_err(device_err)?;
-                let vn_p = graph.port(Element::f32(), &[0, head_dim]).map_err(device_err)?;
-                let sinks_p = graph.port(Element::f32(), &[0, q_heads]).map_err(device_err)?;
-                let gate_p = graph.port(kv_elem, &[m, q_heads, 0]).map_err(device_err)?;
+                let qn_p = graph.port(Element::f32(), &[1, head_dim]).map_err(SubmitError::from)?;
+                let kn_p = graph.port(Element::f32(), &[1, head_dim]).map_err(SubmitError::from)?;
+                let vn_p = graph.port(Element::f32(), &[0, head_dim]).map_err(SubmitError::from)?;
+                let sinks_p = graph.port(Element::f32(), &[0, q_heads]).map_err(SubmitError::from)?;
+                let gate_p = graph.port(kv_elem, &[m, q_heads, 0]).map_err(SubmitError::from)?;
                 let sel_slab_p = graph
                     .port(kv_elem, &[0, kv_heads, head_dim])
-                    .map_err(device_err)?;
-                let rc_p = graph.port(Element::i32(), &[p]).map_err(device_err)?;
-                let rf_p = graph.port(Element::f32(), &[p]).map_err(device_err)?;
-                let ra_p = graph.port(Element::f32(), &[p]).map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
+                let rc_p = graph.port(Element::i32(), &[p]).map_err(SubmitError::from)?;
+                let rf_p = graph.port(Element::f32(), &[p]).map_err(SubmitError::from)?;
+                let ra_p = graph.port(Element::f32(), &[p]).map_err(SubmitError::from)?;
 
                 static_binds.push((qn_p.clone(), qn_t.clone()));
                 static_binds.push((kn_p.clone(), kn_t.clone()));
@@ -3257,7 +3349,7 @@ impl BoundRnnDraft {
                         ("KS", 0),
                     ],
                 )
-                .map_err(device_err)?;
+                .map_err(SubmitError::execution)?;
 
                 let form_table = neg_dest_p
                     .tensor()
@@ -3299,24 +3391,24 @@ impl BoundRnnDraft {
                             key_amax_floor: 0.0f32.into(),
                         },
                     )
-                    .map_err(device_err)?
+                    .map_err(SubmitError::from)?
                     .value;
 
                 // 4. Attention output projection + residual add
                 let wo = self.weight(s0, WeightKind::AttentionOutput)?;
                 let wo_p = graph
                     .port(wo.element(), wo.tensor.extents())
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
                 static_binds.push((wo_p.clone(), wo.tensor.clone()));
                 let wo_s_p = if let Some(sc) = &wo.scale {
-                    let ps = graph.port(Element::f32(), sc.extents()).map_err(device_err)?;
+                    let ps = graph.port(Element::f32(), sc.extents()).map_err(SubmitError::from)?;
                     static_binds.push((ps.clone(), sc.clone()));
                     ps
                 } else {
                     empty_f32_p.clone()
                 };
                 let wo_b_p = if let Some(bd) = &wo.bound {
-                    let pb = graph.port(Element::f32(), bd.extents()).map_err(device_err)?;
+                    let pb = graph.port(Element::f32(), bd.extents()).map_err(SubmitError::from)?;
                     static_binds.push((pb.clone(), bd.clone()));
                     pb
                 } else {
@@ -3336,9 +3428,18 @@ impl BoundRnnDraft {
                         ("W", head_dim),
                         ("OS", wo.scale_extent()),
                         ("OB", wo.bound_extent()),
+                        ("RHT", 0),
                     ],
                 )
-                .map_err(device_err)?;
+                .map_err(SubmitError::execution)?;
+                let empty_rht_t =
+                    Tensor::from_host(&self.charges, Element::i32(), &[0, 0], &[])
+                        .map_err(SubmitError::from)?;
+                let empty_rht_p = graph
+                    .port(Element::i32(), &[0, 0])
+                    .map_err(SubmitError::from)?;
+                static_binds.push((empty_rht_p.clone(), empty_rht_t.clone()));
+                owned.push(empty_rht_t);
                 x = graph
                     .enqueue(
                         &ao_k,
@@ -3347,11 +3448,13 @@ impl BoundRnnDraft {
                             inject: empty_inject_p.tensor().into(),
                             gated: (&attn_ctx).into(),
                             output_weight: wo_p.tensor().into(),
+                            unrounded: 0.into(),
                             output_scale: wo_s_p.tensor().into(),
                             output_bound: wo_b_p.tensor().into(),
+                            rht: empty_rht_p.tensor().into(),
                         },
                     )
-                    .map_err(device_err)?
+                    .map_err(SubmitError::from)?
                     .value;
 
                 // 5. Dense SwiGLU FFN (`dense_expand` + `dense_output`)
@@ -3363,58 +3466,58 @@ impl BoundRnnDraft {
 
                 let fn_p = graph
                     .port(ffn_norm_w.element(), &[h])
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
                 static_binds.push((fn_p.clone(), ffn_norm_w.tensor.clone()));
                 let wg_p = graph
                     .port(wg.element(), wg.tensor.extents())
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
                 static_binds.push((wg_p.clone(), wg.tensor.clone()));
                 let wu_p = graph
                     .port(wu.element(), wu.tensor.extents())
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
                 static_binds.push((wu_p.clone(), wu.tensor.clone()));
                 let wd_p = graph
                     .port(wd.element(), wd.tensor.extents())
-                    .map_err(device_err)?;
+                    .map_err(SubmitError::from)?;
                 static_binds.push((wd_p.clone(), wd.tensor.clone()));
 
                 let wg_s_p = if let Some(sc) = &wg.scale {
-                    let ps = graph.port(Element::f32(), sc.extents()).map_err(device_err)?;
+                    let ps = graph.port(Element::f32(), sc.extents()).map_err(SubmitError::from)?;
                     static_binds.push((ps.clone(), sc.clone()));
                     ps
                 } else {
                     empty_f32_p.clone()
                 };
                 let wu_s_p = if let Some(sc) = &wu.scale {
-                    let ps = graph.port(Element::f32(), sc.extents()).map_err(device_err)?;
+                    let ps = graph.port(Element::f32(), sc.extents()).map_err(SubmitError::from)?;
                     static_binds.push((ps.clone(), sc.clone()));
                     ps
                 } else {
                     empty_f32_p.clone()
                 };
                 let wg_b_p = if let Some(bd) = &wg.bound {
-                    let pb = graph.port(Element::f32(), bd.extents()).map_err(device_err)?;
+                    let pb = graph.port(Element::f32(), bd.extents()).map_err(SubmitError::from)?;
                     static_binds.push((pb.clone(), bd.clone()));
                     pb
                 } else {
                     empty_f32_p.clone()
                 };
                 let wu_b_p = if let Some(bd) = &wu.bound {
-                    let pb = graph.port(Element::f32(), bd.extents()).map_err(device_err)?;
+                    let pb = graph.port(Element::f32(), bd.extents()).map_err(SubmitError::from)?;
                     static_binds.push((pb.clone(), bd.clone()));
                     pb
                 } else {
                     empty_f32_p.clone()
                 };
                 let wd_s_p = if let Some(sc) = &wd.scale {
-                    let ps = graph.port(Element::f32(), sc.extents()).map_err(device_err)?;
+                    let ps = graph.port(Element::f32(), sc.extents()).map_err(SubmitError::from)?;
                     static_binds.push((ps.clone(), sc.clone()));
                     ps
                 } else {
                     empty_f32_p.clone()
                 };
                 let wd_b_p = if let Some(bd) = &wd.bound {
-                    let pb = graph.port(Element::f32(), bd.extents()).map_err(device_err)?;
+                    let pb = graph.port(Element::f32(), bd.extents()).map_err(SubmitError::from)?;
                     static_binds.push((pb.clone(), bd.clone()));
                     pb
                 } else {
@@ -3439,9 +3542,10 @@ impl BoundRnnDraft {
                         ("GB", wg.bound_extent()),
                         ("UB", wu.bound_extent()),
                         ("LB", 0),
+                        ("RHT", 0),
                     ],
                 )
-                .map_err(device_err)?;
+                .map_err(SubmitError::execution)?;
                 let glu_limit = out_rows_p
                     .tensor()
                     .slice_leading(0, 0)
@@ -3462,9 +3566,10 @@ impl BoundRnnDraft {
                             gate_bound: wg_b_p.tensor().into(),
                             up_bound: wu_b_p.tensor().into(),
                             glu_limit: (&glu_limit).into(),
+                            rht: (&glu_limit).into(),
                         },
                     )
-                    .map_err(device_err)?
+                    .map_err(SubmitError::from)?
                     .value;
 
                 let out_k = self.kernels.prepare(
@@ -3482,7 +3587,7 @@ impl BoundRnnDraft {
                         ("DB", wd.bound_extent()),
                     ],
                 )
-                .map_err(device_err)?;
+                .map_err(SubmitError::execution)?;
                 let inject = x.slice_leading(0, 0).reshape(&[m, 0]);
                 x = graph
                     .enqueue(
@@ -3497,7 +3602,7 @@ impl BoundRnnDraft {
                             down_bound: wd_b_p.tensor().into(),
                         },
                     )
-                    .map_err(device_err)?
+                    .map_err(SubmitError::from)?
                     .value;
             }
 
@@ -3505,8 +3610,8 @@ impl BoundRnnDraft {
             let out_norm_w = self.weight(WeightScope::Draft, WeightKind::OutputNorm)?;
             let on_p = graph
                 .port(out_norm_w.element(), &[1, h])
-                .map_err(device_err)?;
-            let on_reshaped = out_norm_w.tensor.reshape(&[1, h]).map_err(device_err)?;
+                .map_err(SubmitError::from)?;
+            let on_reshaped = out_norm_w.tensor.reshape(&[1, h]).map_err(SubmitError::from)?;
             static_binds.push((on_p.clone(), on_reshaped.clone()));
             owned.push(on_reshaped);
 
@@ -3519,7 +3624,7 @@ impl BoundRnnDraft {
                 }),
                 &[("G", 1), ("H", h), ("NW", 1), ("NB", 0), ("NO", 0)],
             )
-            .map_err(device_err)?;
+            .map_err(SubmitError::execution)?;
             let x3 = x.reshape(&[m, 1, h]);
             let x_out = graph
                 .enqueue(
@@ -3535,11 +3640,11 @@ impl BoundRnnDraft {
                         activation: 0i32.into(),
                     },
                 )
-                .map_err(device_err)?
+                .map_err(SubmitError::from)?
                 .value;
 
-            graph.store(&x_out, &out_port).map_err(device_err)?;
-            let plan = graph.seal().map_err(device_err)?;
+            graph.store(&x_out, &out_port).map_err(SubmitError::from)?;
+            let plan = graph.seal().map_err(SubmitError::from)?;
             let bind_refs: Vec<(&NativePort, &Tensor)> =
                 static_binds.iter().map(|(p, t)| (p, t)).collect();
             let bound = plan
@@ -3597,25 +3702,25 @@ impl BoundRnnDraft {
         let x_bytes: Vec<u8> = x_in.iter().flat_map(|v| v.to_le_bytes()).collect();
         let coords_bytes: Vec<u8> = coords.iter().flat_map(|v| v.to_le_bytes()).collect();
         let fresh_bytes: Vec<u8> = fresh.iter().flat_map(|v| v.to_le_bytes()).collect();
-        g.x_in_buf.write_from_host(&x_bytes).map_err(device_err)?;
+        g.x_in_buf.write_from_host(&x_bytes).map_err(SubmitError::from)?;
         g.coords_buf
             .write_from_host(&coords_bytes)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         g.fresh_buf
             .write_from_host(&fresh_bytes)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         bindings
             .set(&self.charges, &g.x_in_port, &g.x_in_buf)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         bindings
             .set(&self.charges, &g.coords_port, &g.coords_buf)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         bindings
             .set(&self.charges, &g.fresh_port, &g.fresh_buf)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         bindings
             .set(&self.charges, &g.out_port, &g.out_buf)
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         for l in 0..num_layers {
             let vis_bytes: Vec<u8> = visible_per_layer[l]
                 .iter()
@@ -3623,31 +3728,31 @@ impl BoundRnnDraft {
                 .collect();
             g.vis_bufs[l]
                 .write_from_host(&vis_bytes)
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             bindings
                 .set(&self.charges, &g.visible_ports[l], &g.vis_bufs[l])
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             bindings
                 .set(&self.charges, &g.hk_ports[l], &slabs[l].1)
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
             bindings
                 .set(&self.charges, &g.hv_ports[l], &slabs[l].2)
-                .map_err(device_err)?;
+                .map_err(SubmitError::from)?;
         }
 
-        let mut active = g.slot.activate(&g.plan).map_err(device_err)?;
+        let mut active = g.slot.activate(&g.plan).map_err(SubmitError::from)?;
         let ready = active
             .attach(
                 bindings,
-                g.plan.new_outputs(&self.charges).map_err(device_err)?,
+                g.plan.new_outputs(&self.charges).map_err(SubmitError::from)?,
             )
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         let mut seq = self.charges.device().native_sequence(NativeQueue::Compute);
-        let _ = ready.queue(&mut seq).map_err(device_err)?;
+        let _ = ready.queue(&mut seq).map_err(SubmitError::from)?;
         seq.submit()
-            .map_err(device_err)?
+            .map_err(SubmitError::from)?
             .wait()
-            .map_err(device_err)?;
+            .map_err(SubmitError::from)?;
         read_f32(&g.out_buf)
     }
 
@@ -3714,7 +3819,12 @@ impl BoundRnnDraft {
                 } => match &reads.features {
                     crate::FrontFeatures::Rows(features) => read_f32(features.tensor())?,
                     crate::FrontFeatures::Boundary(boundary) => {
-                        read_f32(boundary.allocation().tensor().map_err(device_err)?)?
+                        read_f32(
+                            boundary
+                                .allocation()
+                                .tensor()
+                                .map_err(|error| SubmitError::execution(error.to_string()))?,
+                        )?
                     }
                 },
             };
@@ -3874,7 +3984,7 @@ impl BoundRnnDraft {
                 conditioning: crate::HeadConditioning::Front(reads),
                 ..
             } => {
-                let bytes = reads.selected.tensor().read_to_host().map_err(device_err)?;
+                let bytes = reads.selected.tensor().read_to_host().map_err(SubmitError::from)?;
                 let vals: Vec<i32> = bytes
                     .chunks_exact(4)
                     .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -4236,7 +4346,7 @@ impl BoundRnnDraft {
                 if let Some(hd_gpu) = &h_draft_steps_gpu {
                     let hd_step = hd_gpu
                         .slice_leading(k as u64, (k + 1) as u64)
-                        .map_err(device_err)?;
+                        .map_err(SubmitError::from)?;
                     if let Some(selected) = self.step_markov_gpu(
                         &latents,
                         &hd_step,
@@ -4316,14 +4426,14 @@ impl BoundRnnDraft {
             &[steps as u64, row_class_slots as u64, 2],
             &tok_bytes,
         )
-        .map_err(device_err)?;
+        .map_err(SubmitError::from)?;
         let conf_t = Tensor::from_host(
             &self.charges,
             Element::f32(),
             &[(steps * row_class_slots) as u64],
             &conf_bytes,
         )
-        .map_err(device_err)?;
+        .map_err(SubmitError::from)?;
         Ok(HeadOutput {
             selected: HeadSelected::Proposals(HeadSelections {
                 tokens: crate::GraphOutputTensor::standalone(tokens_t),
@@ -4555,7 +4665,7 @@ mod tests {
                 EW: Element::bf16(),
                 A: Element::bf16(),
             }),
-            &[("D", hu)],
+            &[("D", hu), ("RHT", 0)],
         )
         .unwrap();
         let markov_emb_kernel = prepare_kernel(
@@ -4564,7 +4674,7 @@ mod tests {
                 EW: Element::bf16(),
                 A: Element::bf16(),
             }),
-            &[("D", ru)],
+            &[("D", ru), ("RHT", 0)],
         )
         .unwrap();
         let frnn_linear = prepare_kernel(
@@ -4623,7 +4733,7 @@ mod tests {
                 A: Element::bf16(),
                 OW: Element::bf16(),
             }),
-            &[("V", vu), ("D", hu), ("S", vu), ("I", 0), ("WS", 0)],
+            &[("V", vu), ("D", hu), ("S", vu), ("I", 0), ("WS", 0), ("RHT", 0), ("COARSE", 0)],
         )
         .ok();
         let mut projects = HashMap::new();
@@ -4634,7 +4744,7 @@ mod tests {
                 W: Element::bf16(),
                 Y: Element::f32(),
             }),
-            &[("G", 1), ("K", hu), ("N", vu), ("WS", 0), ("WB", 0)],
+            &[("G", 1), ("K", hu), ("N", vu), ("WS", 0), ("WB", 0), ("RHT", 0)],
         ) {
             projects.insert((Element::bf16(), Element::bf16(), Element::f32(), hu, vu, 0, 0), pk);
         }
@@ -4666,6 +4776,7 @@ mod tests {
             logit_softcap: None,
             block_size: (steps + 1) as u64,
             layout: magnitude_family_contracts::BlockLayout::AnchorFirst,
+            input_basis: None,
             method: DraftMethod::DSpark {
                 markov: MarkovHead::RnnHidden(magnitude_family_contracts::RnnMarkovHead {
                     rank: ru,
@@ -4689,6 +4800,7 @@ mod tests {
                 draft_def,
                 vu,
                 hu,
+                0,
                 Vec::new(),
                 RnnDraftBudget::default(),
             ),
@@ -4699,6 +4811,8 @@ mod tests {
                 bound: None,
             },
             emb_table: emb_t,
+            emb_table_scale: None,
+            emb_rht_tag: i32_tensor(&charges, &[0, 0], &[]).unwrap(),
             emb_kernel,
             readout_project,
             top_k_kernel: Some(top_k_kernel),

@@ -17,7 +17,13 @@ import type { OwnerAgent } from "./owned-service"
 import { ownerDone, ownerResult, ownerUnsupported } from "./owner-agent"
 import { acquireLinuxInstallationLease } from "./linux-installation-lease"
 import { isUpdateInstallationActive } from "./update-installation-lease"
-import { acquireMacApplicationInstallationLease, nativeMacUpdateAdmission } from "./mac-update-lease"
+import {
+  acquireMacApplicationInstallationLease,
+  macReadOnlyLogMessage,
+  macReadOnlyUpdateMessage,
+  nativeMacUpdateAdmission,
+  type MacInstallationLeaseStatus,
+} from "./mac-update-lease"
 import { MacApplicationInstallation, NativeMacApplicationInstallation } from "./mac-update-installation"
 import { ProcessGroupController } from "@magnitudedev/utils/process-groups"
 import { ProcessGroupControllerLive } from "@magnitudedev/utils/process-groups/native"
@@ -67,6 +73,7 @@ export const runHeadlessApplication = (options: {
    */
   readonly startupFailed?: (report: Effect.Effect<void>, updates: ApplicationUpdate) => Effect.Effect<boolean>
   readonly container?: { readonly image: string }
+  readonly currentVersion?: string
 }) => Effect.scoped(Effect.gen(function* () {
   const stop = yield* Deferred.make<HeadlessStop>()
   yield* options.stop.pipe(Effect.zipRight(Deferred.succeed(stop, "Requested")), Effect.forkScoped)
@@ -81,21 +88,29 @@ export const runHeadlessApplication = (options: {
   if (yield* Deferred.isDone(stop)) return yield* Deferred.await(stop)
   if (options.prepareStartup) yield* Effect.raceFirst(options.prepareStartup, Deferred.await(stop))
   if (yield* Deferred.isDone(stop)) return yield* Deferred.await(stop)
-  let macInstallationReadOnly = false
+  let macInstallationLease: MacInstallationLeaseStatus = { _tag: "Writable" }
   if (options.runtime._tag === "Installed" && options.runtime.layout === "Desktop") {
     if (process.platform === "linux") yield* acquireLinuxInstallationLease(addon)
     if (process.platform === "darwin") {
       const bundle = dirname(dirname(options.runtime.resourcesDirectory))
       const active = yield* Effect.flatMap(MacApplicationInstallation, installation => installation.isInstalling(bundle)).pipe(Effect.provide(NativeMacApplicationInstallation))
       if (active) return yield* new HeadlessApplicationFailed({ message: "A Magnitude update is being installed. Run `magnitude serve` when it finishes." })
-      const leaseStatus = yield* acquireMacApplicationInstallationLease(bundle).pipe(Effect.provide(nativeMacUpdateAdmission(addon)))
-      macInstallationReadOnly = leaseStatus === "ReadOnly"
+      macInstallationLease = yield* acquireMacApplicationInstallationLease(bundle).pipe(
+        Effect.provide(nativeMacUpdateAdmission(addon)),
+        Effect.catchTag("MacUpdateAdmissionFailed", () =>
+          Effect.succeed<MacInstallationLeaseStatus>({ _tag: "ReadOnly", reason: "AdmissionUnavailable" }),
+        ),
+        Effect.mapError(() => new HeadlessApplicationFailed({ message: "A Magnitude update is being installed. Run `magnitude serve` when it finishes." })),
+      )
+      if (macInstallationLease._tag === "ReadOnly") {
+        yield* Effect.logWarning(macReadOnlyLogMessage(macInstallationLease.reason))
+      }
     }
   }
   if (yield* Deferred.isDone(stop)) return yield* Deferred.await(stop)
   const serviceState = yield* Ref.make<Option.Option<OwnedServiceState>>(Option.none())
-  const updates = yield* (macInstallationReadOnly
-    ? Effect.succeed(unavailableApplicationUpdate("NotInThisBuild", "Application updates must be installed by the user who owns this Magnitude installation."))
+  const updates = yield* (macInstallationLease._tag === "ReadOnly"
+    ? Effect.succeed(unavailableApplicationUpdate("NotInThisBuild", macReadOnlyUpdateMessage(macInstallationLease.reason)))
     : (options.initializeUpdates ?? Effect.succeed(unavailableApplicationUpdate("NotInThisBuild", "Application updates require an installed Magnitude application.")))).pipe(
     Effect.provideService(UpdateHardwareSource, { current: Ref.get(serviceState).pipe(Effect.map(Option.flatMap(updateHardwareFromService))) }))
   if (yield* Deferred.isDone(stop)) return yield* Deferred.await(stop)
@@ -104,7 +119,7 @@ export const runHeadlessApplication = (options: {
   const report = (reason: UpdateCheckReason) => reportUpdateOutcome(updates, reason)
   const install: HeadlessInstall = options.container ? { _tag: "Refuse", message: containerUpdateRefusal(options.container.image) }
     : options.runtime._tag === "Installed" && options.runtime.layout === "Standalone" && options.installWhenIdle ? { _tag: "WhenIdle" } : packageInstallRefusal
-  const update = yield* makeHeadlessUpdateControl(updates, Deferred.await(firstReady), install)
+  const update = yield* makeHeadlessUpdateControl(updates, Deferred.await(firstReady), install, options.currentVersion)
   if (options.updateReady) {
     const notify = options.updateReady
     yield* updates.changes.pipe(Stream.map(state => state.transfer), Stream.changesWith((a, b) =>
@@ -119,7 +134,10 @@ export const runHeadlessApplication = (options: {
         case "DownloadUpdate": return ownerResult(update("download"))
         case "DiscardUpdate": return ownerResult(update("discard"))
         case "InstallUpdate": return ownerResult(update("install"))
+        case "InstallVersion": return ownerResult(updates.installVersion(request.version))
         case "SetAutoDownload": return ownerResult(updates.setAutoDownload(request.enabled))
+        case "SetUpdatePin": return ownerResult(updates.setPinnedVersion(request.version))
+        case "RefreshUpdateState": return ownerResult(updates.refresh)
         // The desktop in another account sends Quit to take the port (`takeOverServicePort`). The server waits as it does
         // for a Yield, instead of exiting into a service manager's restart that would take the port back before the desktop binds it.
         case "Quit": return options.container ? ownerUnsupported : Effect.succeed(ownerDone(Deferred.succeed(stop, "DesktopTakeover").pipe(Effect.asVoid)))

@@ -10,9 +10,9 @@
 //! paths between them are found by elimination by reference.
 use crate::{
     elimination,
-    language::Regexes,
+    language::{Question, Regexes},
     network::{Network, Node, RepeatId, RuleId},
-    terminal::{is_regular, Allowance, Class, Term, TermId, Terms, EMPTY},
+    terminal::{intersects, is_regular, Allowance, Bytes, Class, Term, TermId, Terms, EMPTY},
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -229,8 +229,12 @@ impl<'n> Builder<'n, '_> {
                     return;
                 }
                 let mut current = from;
-                for _ in 0..*min {
-                    let next = self.state();
+                for step in 0..*min {
+                    let next = if *max == Some(*min) && step + 1 == *min {
+                        to
+                    } else {
+                        self.state()
+                    };
                     self.build(part, current, next);
                     current = next;
                 }
@@ -260,13 +264,18 @@ impl<'n> Builder<'n, '_> {
                         self.eps(repeat, to);
                     }
                     Some(max) => {
-                        for _ in *min..*max {
-                            let next = self.state();
-                            self.eps(current, to);
-                            self.build(part, current, next);
-                            current = next;
+                        if *min == *max {
+                            if *min == 0 {
+                                self.eps(current, to);
+                            }
+                        } else {
+                            for step in *min..*max {
+                                let next = if step + 1 == *max { to } else { self.state() };
+                                self.eps(current, to);
+                                self.build(part, current, next);
+                                current = next;
+                            }
                         }
-                        self.eps(current, to);
                     }
                 }
             }
@@ -577,6 +586,17 @@ fn choose_flattened(
 }
 
 impl Plan {
+    #[cfg(test)]
+    pub(crate) fn from_rules_for_test(rules: Vec<Earley>) -> Self {
+        Self {
+            rules,
+            twins: HashMap::new(),
+            unflattened: 0,
+            hubs: 0,
+            peeled: 0,
+        }
+    }
+
     /// Flatten what the allowance permits; while some boundary would start
     /// more than `FANOUT` lexemes, keep the costliest copied rule as a call.
     pub(crate) fn build(
@@ -599,16 +619,40 @@ impl Plan {
         let mut kept = BTreeSet::new();
         loop {
             let flattened = choose_flattened(network, &regular, classes, &kept, terms);
-            let mut attempt = allowance.clone();
-            let mut plan = Self::assemble(
+            // Check fanout before spending regex fuel on loop peeling; peeling
+            // only adds paths, so any flattening that already exceeds `FANOUT`
+            // unpeeled will be discarded.
+            let mut unpeeled_allowance = allowance.clone();
+            let (mut plan, has_heads) = Self::assemble(
                 network,
                 &regular,
                 classes,
                 &flattened,
                 terms,
-                &mut attempt,
-                regexes,
+                &mut unpeeled_allowance,
+                None,
             );
+            if plan.fanout() > FANOUT {
+                if let Some(rule) = costliest(network, &regular, classes, &flattened) {
+                    kept.insert(rule);
+                    continue;
+                }
+            }
+            let attempt = if has_heads {
+                let mut attempt = allowance.clone();
+                (plan, _) = Self::assemble(
+                    network,
+                    &regular,
+                    classes,
+                    &flattened,
+                    terms,
+                    &mut attempt,
+                    Some(regexes),
+                );
+                attempt
+            } else {
+                unpeeled_allowance
+            };
             plan.unflattened = structural - flattened.len();
             let next = if plan.fanout() > FANOUT {
                 costliest(network, &regular, classes, &flattened)
@@ -651,8 +695,8 @@ impl Plan {
         flattened: &BTreeSet<RuleId>,
         terms: &mut Terms,
         allowance: &mut Allowance,
-        regexes: &mut Regexes,
-    ) -> Self {
+        mut regexes: Option<&mut Regexes>,
+    ) -> (Self, bool) {
         let mut plan = Self {
             rules: Vec::new(),
             twins: HashMap::new(),
@@ -660,6 +704,7 @@ impl Plan {
             hubs: 0,
             peeled: 0,
         };
+        let mut has_heads = false;
         let mut index: HashMap<PlanKey, usize> = HashMap::new();
         let mut repeats: BTreeMap<RepeatId, &Node> = BTreeMap::new();
         let mut pending = VecDeque::from([PlanKey::Rule(network.root)]);
@@ -716,10 +761,14 @@ impl Plan {
                 let mut attempt = allowance.clone();
                 let (boundaries, edges, heads, hubs) =
                     regions(skeleton, terms, &mut attempt, resolve);
-                let delimiting = delimiting(&edges, &heads, terms, regexes)
-                    .difference(&peeled)
-                    .copied()
-                    .collect::<Vec<_>>();
+                has_heads |= !heads.is_empty();
+                let delimiting = match regexes.as_deref_mut() {
+                    Some(regexes) if !heads.is_empty() => delimiting(&edges, &heads, terms, regexes)
+                        .difference(&peeled)
+                        .copied()
+                        .collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                };
                 if delimiting.is_empty() || !allowance.spend(size) {
                     *allowance = attempt;
                     repeats.extend(discovered);
@@ -733,7 +782,7 @@ impl Plan {
             plan.rules[rule].edges = edges;
             plan.hubs += hubs;
         }
-        plan
+        (plan, has_heads)
     }
 
     /// Iterate over every lexeme edge in the plan, yielding its handle,
@@ -957,32 +1006,75 @@ fn delimiting(
     terms: &Terms,
     regexes: &mut Regexes,
 ) -> BTreeSet<RepeatId> {
+    if heads.is_empty() {
+        return BTreeSet::new();
+    }
     let mut starting: BTreeMap<u32, Vec<TermId>> = BTreeMap::new();
     for edge in edges {
         if let EdgeKind::Lexeme { lexeme, .. } = edge.kind {
-            starting.entry(edge.from).or_default().push(lexeme);
+            if !terms.single_character(lexeme) {
+                starting.entry(edge.from).or_default().push(lexeme);
+            }
         }
     }
-    let ended = edges
+    let mut unique: HashMap<(TermId, Bytes, Vec<TermId>), usize> = HashMap::new();
+    let mut pending: Vec<(TermId, Bytes, Vec<TermId>)> = Vec::new();
+    let mut ended: Vec<(usize, RepeatId)> = Vec::new();
+    for edge in edges {
+        let EdgeKind::Lexeme { lexeme: text, .. } = edge.kind else {
+            continue;
+        };
+        let Some(head) = heads.get(&edge.to) else {
+            continue;
+        };
+        let follow = *terms.first(head.leading);
+        if follow == [0; 4] {
+            continue;
+        }
+        let Some(candidates) = starting.get(&edge.from) else {
+            continue;
+        };
+        let siblings = candidates
+            .iter()
+            .copied()
+            .filter(|&sibling| intersects(terms.first(text), terms.first(sibling)))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        if siblings.is_empty() {
+            continue;
+        }
+        if regexes.exhausted() {
+            ended.push((0, head.repeat));
+            continue;
+        }
+        let key = (text, follow, siblings);
+        let index = match unique.get(&key) {
+            Some(&index) => index,
+            None => {
+                let index = pending.len();
+                unique.insert(key.clone(), index);
+                pending.push(key);
+                index
+            }
+        };
+        ended.push((index, head.repeat));
+    }
+    if regexes.exhausted() {
+        return ended.into_iter().map(|(_, repeat)| repeat).collect();
+    }
+    let questions = pending
         .iter()
-        .filter_map(|edge| match edge.kind {
-            EdgeKind::Lexeme { lexeme, .. } => heads
-                .get(&edge.to)
-                .map(|head| (lexeme, &starting[&edge.from], *head)),
-            _ => None,
+        .map(|(text, follow, siblings)| Question::Overrun {
+            ended: *text,
+            follow: *follow,
+            continued: siblings,
         })
         .collect::<Vec<_>>();
-    let questions = ended
-        .iter()
-        .map(|&(text, siblings, head)| {
-            regexes.overrun(terms, text, terms.first(head.leading), siblings)
-        })
-        .collect::<Vec<_>>();
-    let answers = regexes.nonempty(&questions);
+    let answers = regexes.ask(terms, &questions);
     ended
-        .iter()
-        .zip(answers)
-        .filter(|(_, overrun)| *overrun)
-        .map(|((_, _, head), _)| head.repeat)
+        .into_iter()
+        .filter(|&(index, _)| answers[index])
+        .map(|(_, repeat)| repeat)
         .collect()
 }

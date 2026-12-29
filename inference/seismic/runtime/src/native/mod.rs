@@ -219,6 +219,9 @@ pub(crate) struct NativeState {
     metal_placement: Mutex<hazard::PlacementScratch>,
     /// What the graphs the device keeps may be made of.
     graph_budget: Mutex<GraphBudget>,
+    /// Whole-step `DirectGraph` replay vs direct-fallback submission counts.
+    whole_step_replayed: std::sync::atomic::AtomicU64,
+    whole_step_direct_fallback: std::sync::atomic::AtomicU64,
     /// Permanent 256-byte zeroed device allocation reused by CUDA layout graph
     /// recording (`over_placeholders`), allocated and accounted once to the
     /// device's own entry so newly instantiated graphs never reference an
@@ -232,26 +235,53 @@ pub(crate) struct NativeState {
 /// its backend as the driver takes it, never predicted here.
 #[derive(Default)]
 struct GraphBudget {
+    /// Ordinary replay-cache graph budget shared by `cuda_replays` /
+    /// `vulkan_replays` / `metal_schedules`.
     census: GraphCensus,
+    /// Private whole-step graph holds excluded from ordinary replay budget so
+    /// `ordinary + private` can never overspend total admitted device budget.
+    private_census: GraphCensus,
     holds: usize,
 }
 
 impl GraphBudget {
-    /// The budget's census becoming `census`: the bytes of what the device's
-    /// graphs cost (`DeviceInner::graph_cost`) the change gives up, none for
-    /// a growth.
-    fn charge(&mut self, device: &DeviceInner, census: GraphCensus) -> Result<u64, ExecutionError> {
+    fn total_census(&self) -> GraphCensus {
+        self.census
+            .plus(self.private_census)
+            .expect("a device's combined graph budget fits u64")
+    }
+
+    /// The budget's census becoming `(census, private_census)`: the bytes of
+    /// what the device's graphs cost (`DeviceInner::graph_cost`) the change
+    /// gives up, none for a growth.
+    fn charge(
+        &mut self,
+        device: &DeviceInner,
+        census: GraphCensus,
+        private_census: GraphCensus,
+    ) -> Result<u64, ExecutionError> {
         let cost = |census| {
             let bytes = device.graph_cost.bytes(census).expect("a device's graph budget's memory fits u64");
             bytes.device + bytes.upload
         };
-        let before = cost(self.census);
+        let total = census
+            .plus(private_census)
+            .expect("a device's combined graph budget fits u64");
+        let before = cost(self.total_census());
         self.census = census;
-        Ok(before.saturating_sub(cost(census)))
+        self.private_census = private_census;
+        Ok(before.saturating_sub(cost(total)))
     }
 }
 
 impl NativeState {
+    #[cfg(test)]
+    pub(crate) fn lock_order(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.order
+            .lock()
+            .expect("native submission order lock is never poisoned")
+    }
+
     /// What the device's graphs cost its submissions so far: graphs
     /// recorded (a submission during which one was paid its recording, not
     /// only its launches) and replays that updated their graph's parameters.
@@ -306,6 +336,26 @@ impl NativeState {
         self.graph_budget.lock().expect("graph budget lock is never poisoned").census
     }
 
+    pub(crate) fn record_whole_step_replay(&self) {
+        self.whole_step_replayed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_whole_step_direct_fallback(&self) {
+        self.whole_step_direct_fallback
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `(replayed, direct_fallback)` counts for whole-step `DirectGraph` submissions.
+    pub fn whole_step_counts(&self) -> (u64, u64) {
+        (
+            self.whole_step_replayed
+                .load(std::sync::atomic::Ordering::Relaxed),
+            self.whole_step_direct_fallback
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
     /// Track a live plan key so its `by_plan` counters are pruned when dropped.
     pub(crate) fn register_plan_key(&self, backend: BackendName, plan: u64) {
         match backend {
@@ -354,6 +404,34 @@ impl NativeState {
 pub struct GraphHold {
     device: Arc<DeviceInner>,
     census: GraphCensus,
+    /// When `true`, this hold is a private whole-step allowance excluded from
+    /// the device's ordinary replay-cache budget (`GraphBudget::census`).
+    private: bool,
+    /// Portion of `self.census` currently debited by live compiled whole-step
+    /// descriptors (and any permanently quarantined whole-step descriptors).
+    debited: Mutex<GraphCensus>,
+}
+
+/// RAII debit against a private [`GraphHold`], ensuring multiple live
+/// [`graph::CompiledWholeStep`] descriptors cannot concurrently over-borrow the
+/// same hold's census. Dropping credits the hold back; `std::mem::forget` on
+/// quarantine keeps the debit permanently held.
+pub(crate) struct WholeStepGraphReservation {
+    hold: Arc<GraphHold>,
+    census: GraphCensus,
+}
+
+impl Drop for WholeStepGraphReservation {
+    fn drop(&mut self) {
+        let mut debited = self
+            .hold
+            .debited
+            .lock()
+            .expect("whole-step graph debit lock is never poisoned");
+        *debited = debited
+            .minus(self.census)
+            .expect("whole-step reservation census is part of hold debit");
+    }
 }
 
 impl GraphHold {
@@ -363,9 +441,104 @@ impl GraphHold {
     fn new(device: &Arc<DeviceInner>, census: GraphCensus) -> Result<Self, ExecutionError> {
         let mut budget = device.native.graph_budget.lock().expect("graph budget lock is never poisoned");
         let grown = budget.census.plus(census).expect("a device's graph budget fits u64");
-        budget.charge(device, grown)?;
+        let private_census = budget.private_census;
+        budget.charge(device, grown, private_census)?;
         budget.holds += 1;
-        Ok(Self { device: device.clone(), census })
+        Ok(Self {
+            device: device.clone(),
+            census,
+            private: false,
+            debited: Mutex::new(GraphCensus::default()),
+        })
+    }
+
+    /// Reserve private budget in `device`'s graph ledger for `graphs`
+    /// whole-step graphs of `launches_per_graph` launches each (including
+    /// embedded external ops), excluded from the device's ordinary replay
+    /// budget. Released automatically on `Drop`.
+    pub fn whole_step(
+        device: &Arc<DeviceInner>,
+        launches_per_graph: u64,
+        graphs: u64,
+    ) -> Result<Self, ExecutionError> {
+        let one = GraphCensus::launch(0)
+            .times(launches_per_graph)
+            .and_then(GraphCensus::graph)
+            .ok_or_else(|| {
+                ExecutionError::SubmissionFailed("whole-step graph census overflows".into())
+            })?;
+        let census = one.times(graphs).ok_or_else(|| {
+            ExecutionError::SubmissionFailed("whole-step graph census overflows".into())
+        })?;
+        Self::whole_step_census(device, census)
+    }
+
+    /// Reserve an exact private [`GraphCensus`] in `device`'s graph ledger,
+    /// excluded from the device's ordinary replay budget. Released on `Drop`.
+    pub fn whole_step_census(
+        device: &Arc<DeviceInner>,
+        census: GraphCensus,
+    ) -> Result<Self, ExecutionError> {
+        let mut budget = device
+            .native
+            .graph_budget
+            .lock()
+            .expect("graph budget lock is never poisoned");
+        let ordinary = budget.census;
+        let grown_private = budget
+            .private_census
+            .plus(census)
+            .ok_or_else(|| {
+                ExecutionError::SubmissionFailed("private graph budget overflows".into())
+            })?;
+        budget.charge(device, ordinary, grown_private)?;
+        Ok(Self {
+            device: device.clone(),
+            census,
+            private: true,
+            debited: Mutex::new(GraphCensus::default()),
+        })
+    }
+
+    /// The private graph census reserved by this hold.
+    pub fn census(&self) -> GraphCensus {
+        self.census
+    }
+
+    /// The portion of [`Self::census`] currently debited by live whole-step
+    /// reservations.
+    pub fn debited_census(&self) -> GraphCensus {
+        *self
+            .debited
+            .lock()
+            .expect("whole-step graph debit lock is never poisoned")
+    }
+
+    /// Atomically debit `required` from this hold's private census, returning a
+    /// RAII reservation guard that credits back on `Drop`. Returns `None` if
+    /// `debited + required` would exceed `self.census`.
+    pub(crate) fn try_reserve_whole_step(
+        self: &Arc<Self>,
+        required: GraphCensus,
+    ) -> Option<WholeStepGraphReservation> {
+        let mut debited = self
+            .debited
+            .lock()
+            .expect("whole-step graph debit lock is never poisoned");
+        let next = debited.plus(required)?;
+        if !next.within(self.census) {
+            return None;
+        }
+        *debited = next;
+        Some(WholeStepGraphReservation {
+            hold: Arc::clone(self),
+            census: required,
+        })
+    }
+
+    /// Whether this hold belongs to `device`.
+    pub(crate) fn is_for_device(&self, device: &Arc<DeviceInner>) -> bool {
+        Arc::ptr_eq(&self.device, device)
     }
 }
 
@@ -376,6 +549,7 @@ impl GraphHold {
     /// more than their owners do. The bytes the device is no longer
     /// charged, none for a growth.
     fn resize(&mut self, census: GraphCensus) -> Result<u64, ExecutionError> {
+        debug_assert!(!self.private, "private whole-step holds are not resized");
         let shrinks = census.within(self.census);
         let (budget, freed) = {
             let mut budget = self.device.native.graph_budget.lock().expect("graph budget lock is never poisoned");
@@ -384,7 +558,8 @@ impl GraphHold {
                 .minus(self.census)
                 .and_then(|rest| rest.plus(census))
                 .expect("a hold's census is part of its device's budget");
-            let freed = budget.charge(&self.device, resized)?;
+            let private_census = budget.private_census;
+            let freed = budget.charge(&self.device, resized, private_census)?;
             (budget.census, freed)
         };
         self.census = census;
@@ -398,10 +573,12 @@ impl GraphHold {
     /// charged.
     fn release(self) -> u64 {
         let hold = std::mem::ManuallyDrop::new(self);
-        // SAFETY: `hold` is never used or dropped again; its device is read
-        // out of it once, and dropped once `unhold` returns.
+        // SAFETY: `hold` is never used or dropped again; its fields are read
+        // out once, and dropped once `unhold` returns.
         let device = unsafe { std::ptr::read(&hold.device) };
-        Self::unhold(&device, hold.census)
+        let debited = unsafe { std::ptr::read(&hold.debited) };
+        drop(debited);
+        Self::unhold(&device, hold.census, hold.private)
     }
 
     /// The budget shrinks by `census`, a hold's. Once no hold is live the
@@ -410,12 +587,28 @@ impl GraphHold {
     /// hold dropped would otherwise never be freed). A submission that
     /// records or fits graphs holds its runs' holds throughout, so this
     /// never runs beneath one. The bytes the device is no longer charged.
-    fn unhold(device: &Arc<DeviceInner>, census: GraphCensus) -> u64 {
+    fn unhold(device: &Arc<DeviceInner>, census: GraphCensus, private: bool) -> u64 {
+        if private {
+            let mut budget = device
+                .native
+                .graph_budget
+                .lock()
+                .expect("graph budget lock is never poisoned");
+            let ordinary = budget.census;
+            let shrunk_private = budget
+                .private_census
+                .minus(census)
+                .expect("a private hold's census is part of its device's private budget");
+            return budget
+                .charge(device, ordinary, shrunk_private)
+                .expect("a smaller census reserves nothing, so its charge is never refused");
+        }
         let (unheld, shrunk, freed) = {
             let mut budget = device.native.graph_budget.lock().expect("graph budget lock is never poisoned");
             let shrunk = budget.census.minus(census).expect("a hold's census is part of its device's budget");
+            let private_census = budget.private_census;
             let freed = budget
-                .charge(device, shrunk)
+                .charge(device, shrunk, private_census)
                 .expect("a smaller census reserves nothing, so its charge is never refused");
             budget.holds -= 1;
             (budget.holds == 0, shrunk, freed)
@@ -681,7 +874,7 @@ impl Drop for SlotGraphs {
 
 impl Drop for GraphHold {
     fn drop(&mut self) {
-        Self::unhold(&self.device, self.census);
+        Self::unhold(&self.device, self.census, self.private);
     }
 }
 
@@ -969,10 +1162,10 @@ pub struct NativePrepared {
     /// The entry's call schema and parameter shapes: all a formed
     /// implementation reads of its logical entry once formed, so the
     /// entry's lowered semantics (its arena and program) are not kept.
-    parameters: seismic_lang::entry::ParameterShapes,
+    parameters: Arc<seismic_lang::entry::ParameterShapes>,
     handoff: NativeHandoffKey,
-    invocation: InvocationContract,
-    implementation: NativeImplementation,
+    invocation: Arc<InvocationContract>,
+    implementation: Arc<OnDevice>,
     specialization: NativeSpecialization,
     /// Static dimensions: name, invocation symbol and fixed value.
     statics: Vec<(String, SymbolId, u64)>,
@@ -1001,7 +1194,7 @@ pub struct NativePrepared {
     /// conjunction. The call or graph that binds the buffers resolves each
     /// to its host-written word ([`condition_holds`]).
     conditions: Vec<Vec<(usize, u64, seismic_lang::checked::Encoded)>>,
-    results: Vec<NativeResult>,
+    results: Arc<[NativeResult]>,
     /// Scalar-result slots, of an entry with scalar results. Graph nodes
     /// publish no scalars, so only standalone calls write them.
     scalars: Option<ScalarSlots>,
@@ -1053,11 +1246,117 @@ pub(crate) struct NativeHandoff {
 /// Exact formation request within one device. Stable entry labels identify
 /// the unbound declaration, so they cannot distinguish element bindings.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum NativeAssetKey {
+    /// Static embedded bundle slice (`Cow::Borrowed`): immutable for process lifetime.
+    Static(usize, usize),
+    /// Dynamically constructed asset (`Cow::Owned`, e.g. unit tests).
+    Owned(String),
+}
+
+impl NativeAssetKey {
+    pub(crate) fn of(module: &CheckedModule, entry: EntryId, backend: BackendName) -> Option<Self> {
+        module.native_asset_cow(entry, backend).map(|cow| match cow {
+            std::borrow::Cow::Borrowed(text) => Self::Static(text.as_ptr() as usize, text.len()),
+            std::borrow::Cow::Owned(text) => Self::Owned(text.clone()),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LogicalEntryKey {
+    pub(crate) stable: seismic_lang::ids::StableEntryId,
+    pub(crate) bindings: ElementBindings,
+}
+
+/// Lowered entry and its compiled invocation/shape/result metadata, cached once
+/// per `(StableEntryId, ElementBindings)` on `DeviceInner` for the duration of
+/// model preparation and released by `DeviceInner::release_formation_cache`.
+pub(crate) struct CachedLogicalEntry {
+    pub(crate) logical: Arc<LogicalEntry>,
+    pub(crate) invocation: Arc<InvocationContract>,
+    pub(crate) parameters: Arc<seismic_lang::entry::ParameterShapes>,
+    pub(crate) results: Arc<[NativeResult]>,
+}
+
+impl CachedLogicalEntry {
+    fn from_logical(logical: Arc<LogicalEntry>) -> Self {
+        let invocation = Arc::new(InvocationContract::compile_entry(&logical));
+        let parameters = Arc::new(logical.parameter_shapes());
+        let results: Arc<[NativeResult]> = logical
+            .schema()
+            .results()
+            .iter()
+            .map(|result| match &result.kind {
+                ResultKind::Tensor {
+                    representation,
+                    axes,
+                } => NativeResult::Tensor {
+                    representation: *representation,
+                    axes: axes
+                        .iter()
+                        .map(|axis| logical.arena().compile_nat(*axis))
+                        .collect(),
+                },
+                ResultKind::Scalar(dtype) => NativeResult::Scalar(*dtype),
+                ResultKind::Index { .. } => NativeResult::Index,
+                ResultKind::Range { .. } => NativeResult::Range,
+            })
+            .collect::<Vec<_>>()
+            .into();
+        Self {
+            logical,
+            invocation,
+            parameters,
+            results,
+        }
+    }
+}
+
+/// Lower (or fetch cached) entry semantics and compiled invocation metadata for
+/// `(module, entry, bindings)` on `device`. Never holds the cache lock across
+/// lowering so parallel formation threads never serialize on one entry.
+pub(crate) fn cached_logical_entry(
+    device: &DeviceInner,
+    module: &CheckedModule,
+    entry: EntryId,
+    bindings: &ElementBindings,
+) -> Result<Arc<CachedLogicalEntry>, seismic_lang::checked::SourceError> {
+    let key = LogicalEntryKey {
+        stable: entry_info(module, entry).stable,
+        bindings: bindings.clone(),
+    };
+    if let Some(cached) = device
+        .logical_entries
+        .lock()
+        .expect("logical-entry cache lock is never poisoned")
+        .get(&key)
+    {
+        return Ok(Arc::clone(cached));
+    }
+    let logical = Arc::new(module.entry(entry, bindings)?);
+    let built = Arc::new(CachedLogicalEntry::from_logical(logical));
+    let mut cache = device
+        .logical_entries
+        .lock()
+        .expect("logical-entry cache lock is never poisoned");
+    Ok(Arc::clone(cache.entry(key).or_insert(built)))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ImplementationDigestKey {
+    pub(crate) stable: seismic_lang::ids::StableEntryId,
+    pub(crate) bindings: ElementBindings,
+    pub(crate) statics: NativeSpecialization,
+    pub(crate) asset: Option<NativeAssetKey>,
+    pub(crate) cpu_digest: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct NativeHandoffKey {
     subject: Arc<CheckedProgramSubject>,
     entry: usize,
     specialization: NativeSpecialization,
-    asset: Option<Arc<str>>,
+    asset: Option<NativeAssetKey>,
     cpu_digest: Option<&'static str>,
 }
 
@@ -1078,7 +1377,7 @@ impl NativeHandoffKey {
                 .position(|candidate| candidate.id == entry)
                 .expect("entry belongs to its module"),
             specialization: specialization.clone(),
-            asset: module.native_asset(entry, backend).map(|asset| Arc::from(asset.text)),
+            asset: NativeAssetKey::of(module, entry, backend),
             cpu_digest: if backend == BackendName::Cpu {
                 cpu.map(|kernels| kernels.digest)
             } else {
@@ -1351,12 +1650,13 @@ pub fn admission(
         });
     match formed {
         Ok(_) => NativeAdmission::Admitted,
-        Err(Refusal::Specialization(NativeSpecializationError::Evaluation(NativeEvalError::Unbound(read)))) => {
-            NativeAdmission::Unchecked(format!(
-                "`{name}`: its `{}` declaration reads `{read}`, which only a device binds",
-                backend.as_str()
-            ))
-        }
+        Err(Refusal::Specialization(
+            NativeSpecializationError::Unbound(read)
+            | NativeSpecializationError::Evaluation(NativeEvalError::Unbound(read)),
+        )) => NativeAdmission::Unchecked(format!(
+            "`{name}`: its `{}` declaration reads `{read}`, which only a device binds",
+            backend.as_str()
+        )),
         Err(refusal) => NativeAdmission::Refused(refusal.message(&name, backend)),
     }
 }
@@ -1420,6 +1720,15 @@ pub(crate) fn device_defaults(
         return implementation;
     };
     if !seismic_native_cpu::Tier::detected().is_some_and(|tier| tier.quantized_dots() > 0) {
+        for parameter in &mut implementation.params {
+            if parameter.role == NativeParameterRole::Declared
+                && parameter.form
+                && parameter.name == "INT8"
+                && parameter.values.contains(&0)
+            {
+                parameter.default = NativeDefault::Value(NativeNatExpr::Constant(0));
+            }
+        }
         return implementation;
     }
     let packed = bindings.iter().any(|(_, representation)| {
@@ -1443,6 +1752,42 @@ pub(crate) fn device_defaults(
     implementation
 }
 
+/// Cached device-offered implementation of `entry` at `bindings`
+/// ([`offered`]), cleared by `DeviceInner::release_formation_cache`.
+pub(crate) fn offered_cached(
+    device: &DeviceInner,
+    module: &CheckedModule,
+    entry: EntryId,
+    bindings: &ElementBindings,
+) -> Option<Arc<OnDevice>> {
+    let key = LogicalEntryKey {
+        stable: entry_info(module, entry).stable,
+        bindings: bindings.clone(),
+    };
+    if let Some(cached) = device
+        .offered_implementations
+        .lock()
+        .expect("offered-implementation cache lock is never poisoned")
+        .get(&key)
+    {
+        return cached.clone();
+    }
+    let built = module
+        .native_implementation_at(entry, backend_name(&device.kind), bindings)
+        .cloned()
+        .map(|implementation| {
+            Arc::new(on_device(
+                device,
+                device_defaults(device, implementation, bindings),
+            ))
+        });
+    let mut cache = device
+        .offered_implementations
+        .lock()
+        .expect("offered-implementation cache lock is never poisoned");
+    cache.entry(key).or_insert(built).clone()
+}
+
 /// `entry`'s implementation at `bindings` ([`CheckedModule::native_implementation_at`])
 /// as `device` offers it ([`device_defaults`], [`on_device`]): the
 /// declaration whose configurations preparation forms at these bindings,
@@ -1453,10 +1798,7 @@ pub fn offered(
     entry: EntryId,
     bindings: &ElementBindings,
 ) -> Option<OnDevice> {
-    module
-        .native_implementation_at(entry, backend_name(&device.kind), bindings)
-        .cloned()
-        .map(|implementation| on_device(device, device_defaults(device, implementation, bindings)))
+    offered_cached(device, module, entry, bindings).map(|implementation| (*implementation).clone())
 }
 
 /// Check a choice against the implementation as it exists on this device
@@ -1471,7 +1813,7 @@ pub fn specialization_valid(
     bindings: &ElementBindings,
     specialization: &NativeSpecialization,
 ) -> bool {
-    offered(device, module, entry, bindings)
+    offered_cached(device, module, entry, bindings)
         .is_some_and(|implementation| implementation.prepared(specialization.clone()).is_ok())
 }
 
@@ -1487,7 +1829,7 @@ pub fn default_specialization(
     bindings: &ElementBindings,
     statics: &NativeSpecialization,
 ) -> Option<NativeSpecialization> {
-    offered(device, module, entry, bindings)
+    offered_cached(device, module, entry, bindings)
         .and_then(|implementation| implementation.default_specialization(statics).ok())
 }
 
@@ -1502,7 +1844,7 @@ pub fn reference_specialization(
     bindings: &ElementBindings,
     statics: &NativeSpecialization,
 ) -> Option<NativeSpecialization> {
-    offered(device, module, entry, bindings)
+    offered_cached(device, module, entry, bindings)
         .and_then(|implementation| implementation.reference_specialization(statics).ok())
 }
 
@@ -1857,33 +2199,29 @@ fn rendered_programs(
             ))
         })
     };
-    let variants = (0..implementation.launches.len())
-        .map(|ordinal| {
-            vec![plan::LaunchVariant {
-                code: plan::code_values(implementation, specialization, ordinal),
-                group_size: implementation.static_group_size(specialization, ordinal),
-            }]
-        })
-        .collect::<Vec<_>>();
     let programs = |dialect: abi::Dialect, asset: seismic_lang::checked::NativeAsset<'_>| {
-        let sources = implementation_programs(
-            dialect,
-            logical,
-            bindings,
-            implementation,
-            specialization,
-            asset,
-            &variants,
-        );
         if implementation.launch_scoped() {
-            // One source per launch: the reachable launches' sources, each
-            // launch at its own.
+            // One source per reachable launch: never render unreachable
+            // launches' sources only to discard them.
             let mut kept = Vec::new();
-            let requests = sources
-                .into_iter()
+            let requests = (0..implementation.launches.len())
                 .zip(&reachable)
-                .map(|(source, &reachable)| {
+                .map(|(ordinal, &reachable)| {
                     reachable.then(|| {
+                        let variant = [plan::LaunchVariant {
+                            code: plan::code_values(implementation, specialization, ordinal),
+                            group_size: implementation.static_group_size(specialization, ordinal),
+                        }];
+                        let source = launch_program(
+                            dialect,
+                            logical,
+                            bindings,
+                            implementation,
+                            specialization,
+                            asset,
+                            ordinal,
+                            &variant,
+                        );
                         let request = (kept.len(), source.entries[0].clone());
                         kept.push(source);
                         request
@@ -1892,6 +2230,23 @@ fn rendered_programs(
                 .collect();
             (kept, requests)
         } else {
+            let variants = (0..implementation.launches.len())
+                .map(|ordinal| {
+                    vec![plan::LaunchVariant {
+                        code: plan::code_values(implementation, specialization, ordinal),
+                        group_size: implementation.static_group_size(specialization, ordinal),
+                    }]
+                })
+                .collect::<Vec<_>>();
+            let sources = implementation_programs(
+                dialect,
+                logical,
+                bindings,
+                implementation,
+                specialization,
+                asset,
+                &variants,
+            );
             whole(sources.into_iter().next().expect(
                 "`implementation_programs` renders a whole-entry implementation as one source",
             ))
@@ -1983,9 +2338,9 @@ fn launch_programs(
         OpenedKind::Cuda(opened) => cuda_dialect(opened),
         _ => return Ok(None),
     };
-    let logical = module
-        .entry(entry, bindings)
+    let cached = cached_logical_entry(device, module, entry, bindings)
         .map_err(PrepareError::Source)?;
+    let logical = &cached.logical;
     let asset = module.native_asset(entry, backend).ok_or_else(|| {
         preparation(format!(
             "native asset of `{}` is absent from the module",
@@ -2216,20 +2571,34 @@ impl NativePrepared {
         cpu: Option<&'static CpuNativeKernels>,
     ) -> Result<Arc<Self>, PrepareError> {
         let backend = backend_name(&device.kind);
-        let implementation = module
-            .native_implementation(entry, backend)
-            .cloned()
-            .ok_or_else(|| preparation(no_implementation(&entry_name(module, entry), backend)))?;
-        let logical = Arc::new(
-            module
-                .entry(entry, &bindings)
-                .map_err(PrepareError::Source)?,
-        );
-        Self::prepare_implementation(
+        let name = entry_name(module, entry);
+        let implementation = if matches!(device.kind, OpenedKind::Cpu(_)) {
+            if module.native_implementation(entry, backend).is_none() {
+                return Err(preparation(no_implementation(&name, backend)));
+            }
+            let bound = module
+                .native_implementation_at(entry, backend, &bindings)
+                .ok_or_else(|| preparation(Refusal::Elements.message(&name, backend)))?;
+            Arc::new(on_device(device, bound.clone()))
+        } else {
+            match offered_cached(device, module, entry, &bindings) {
+                Some(implementation) => implementation,
+                None => {
+                    return Err(if module.native_implementation(entry, backend).is_none() {
+                        preparation(no_implementation(&name, backend))
+                    } else {
+                        preparation(Refusal::Elements.message(&name, backend))
+                    });
+                }
+            }
+        };
+        let cached =
+            cached_logical_entry(device, module, entry, &bindings).map_err(PrepareError::Source)?;
+        Self::prepare_bound(
             device,
             module,
             entry,
-            &logical,
+            &cached,
             bindings,
             specialization,
             cpu,
@@ -2256,9 +2625,40 @@ impl NativePrepared {
         let backend = backend_name(&device.kind);
         let name = entry_name(module, entry);
         let refused = |refusal: Refusal| preparation(refusal.message(&name, backend));
-        let implementation = on_device(device, implementation)
-            .at_elements(&bindings)
-            .ok_or_else(|| refused(Refusal::Elements))?;
+        let implementation = Arc::new(
+            on_device(device, implementation)
+                .at_elements(&bindings)
+                .ok_or_else(|| refused(Refusal::Elements))?,
+        );
+        let cached = cached_logical_entry(device, module, entry, &bindings)
+            .unwrap_or_else(|_| Arc::new(CachedLogicalEntry::from_logical(Arc::clone(logical))));
+        Self::prepare_bound(
+            device,
+            module,
+            entry,
+            &cached,
+            bindings,
+            specialization,
+            cpu,
+            implementation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_bound(
+        device: &Arc<DeviceInner>,
+        module: &CheckedModule,
+        entry: EntryId,
+        cached: &Arc<CachedLogicalEntry>,
+        bindings: ElementBindings,
+        specialization: NativeSpecialization,
+        cpu: Option<&'static CpuNativeKernels>,
+        implementation: Arc<OnDevice>,
+    ) -> Result<Arc<Self>, PrepareError> {
+        let backend = backend_name(&device.kind);
+        let name = entry_name(module, entry);
+        let refused = |refusal: Refusal| preparation(refusal.message(&name, backend));
+        let logical = &cached.logical;
         let specialization = specialized(
             &implementation,
             backend,
@@ -2292,26 +2692,8 @@ impl NativePrepared {
                 (dimension.clone(), symbol, value)
             })
             .collect::<Vec<_>>();
-        let invocation = InvocationContract::compile_entry(&logical);
-        let results = schema
-            .results()
-            .iter()
-            .map(|result| match &result.kind {
-                ResultKind::Tensor {
-                    representation,
-                    axes,
-                } => NativeResult::Tensor {
-                    representation: *representation,
-                    axes: axes
-                        .iter()
-                        .map(|axis| logical.arena().compile_nat(*axis))
-                        .collect(),
-                },
-                ResultKind::Scalar(dtype) => NativeResult::Scalar(*dtype),
-                ResultKind::Index { .. } => NativeResult::Index,
-                ResultKind::Range { .. } => NativeResult::Range,
-            })
-            .collect::<Vec<_>>();
+        let invocation = Arc::clone(&cached.invocation);
+        let results = Arc::clone(&cached.results);
         let words = abi::native_word_count(schema, &implementation);
         let scalar_words = abi::scalar_word_count(schema);
         let rendered = || {
@@ -2478,10 +2860,10 @@ impl NativePrepared {
             name,
             device: device.kind.identity(),
             public_device: device.clone(),
-            parameters: logical.parameter_shapes(),
+            parameters: Arc::clone(&cached.parameters),
             handoff,
             invocation,
-            implementation: implementation.into_implementation(),
+            implementation,
             specialization,
             statics,
             canonical_parameters,
@@ -3148,6 +3530,7 @@ impl NativePrepared {
                 self.public_device.device_id(),
                 wait_fences,
                 &access,
+                self.clone(),
                 |queue, value, wait_events, record_event| {
                     cuda::launch_on_transfer(queue, value, wait_events, record_event, &list)
                 },
@@ -3470,7 +3853,7 @@ impl NativePrepared {
         let mut offset = 0usize;
         let mut tensors = call.results.iter().cloned();
         let mut decoded = Vec::with_capacity(self.results.len());
-        for result in &self.results {
+        for result in self.results.iter() {
             match result {
                 NativeResult::Tensor { .. } => decoded.push(DecodedValue::Tensor(
                     tensors.next().expect("native result tensor count changed"),
@@ -3827,6 +4210,27 @@ pub(crate) trait DispatchList {
     fn upload_mirror(&self, _call: usize) -> Option<(&Allocation, &Allocation, u64)> {
         None
     }
+    /// External CUDA operations (`DirectExternalOp`) placed at `boundary`,
+    /// before call `boundary` (`count()` after the last), in order.
+    fn cuda_external_ops(&self, _boundary: usize) -> &[seismic_cuda::DirectExternalOp] {
+        &[]
+    }
+    /// Whether any boundary carries external CUDA operations.
+    fn has_cuda_external_ops(&self) -> bool {
+        false
+    }
+    /// Private `GraphHold` census authorizing whole-sequence CUDA graph
+    /// recording when `has_cuda_external_ops()` is true (`None` = unauthorized,
+    /// must fall back to direct stream launch without borrowing unrelated
+    /// device graph budget).
+    fn whole_step_hold_budget(&self) -> Option<GraphCensus> {
+        None
+    }
+    /// Optional fault-injection hook for testing direct-fallback partial
+    /// enqueue: fail after issuing `n` CUDA external ops in direct mode.
+    fn fail_direct_after_external_ops(&self) -> Option<usize> {
+        None
+    }
     /// True view extent (`site_bytes`) and optional suballocation owner
     /// `(lease_identity, WeakDep)` (e.g. [`crate::pool::SlabHold`] for pooled
     /// views inside a shared `PoolBlock`) for each buffer bound by call
@@ -3886,6 +4290,39 @@ pub struct NativeSubmission {
     _lease: graph_replays::BindingLease,
 }
 
+impl NativeSubmission {
+    /// Wrap a directly launched CUDA `DirectSubmission` (e.g. from a cached
+    /// immutable [`graph::CompiledWholeStep`]) into a [`NativeSubmission`]
+    /// retaining `retained` until completion retires.
+    pub(super) fn from_cuda_direct(
+        submission: seismic_cuda::direct::DirectSubmission,
+        retained: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Self {
+        Self::from_cuda_direct_with_gates(submission, retained, Vec::new())
+    }
+
+    /// Variant of [`Self::from_cuda_direct`] carrying dynamically bound
+    /// `Wait` timeline gates checked for unsignalled release on completion.
+    pub(super) fn from_cuda_direct_with_gates(
+        submission: seismic_cuda::direct::DirectSubmission,
+        retained: Arc<dyn std::any::Any + Send + Sync>,
+        gates: Vec<(Arc<timeline::TimelineInner>, u64)>,
+    ) -> Self {
+        let mut lease = graph_replays::BindingLease::new();
+        lease.push(retained);
+        Self {
+            route: Arc::new(RouteSubmission::Committed(Committed::Cuda(submission))),
+            gates,
+            barriers: Vec::new(),
+            _lease: lease,
+        }
+    }
+
+    pub(super) fn completion(&self) -> Arc<dyn DeviceCompletion> {
+        self.route.clone()
+    }
+}
+
 impl Drop for NativeSubmission {
     /// A binding lease can be the last lease without being the allocation's
     /// last owner: the work retires before its leases and formed functions
@@ -3912,9 +4349,13 @@ impl NativeSubmission {
         matches!(&*self.route, RouteSubmission::Failed(_))
     }
 
-    /// Wait for completion and report the work's outcome.
-    pub(crate) fn wait(&self) -> Result<(), CallError> {
-        self.route.finish()?;
+    /// Wait for completion and report both the outcome and whether all
+    /// committed device work is proven drained (quiesced).
+    pub(crate) fn wait_outcome(&self) -> crate::api::CompletionOutcome {
+        match self.route.finish_outcome() {
+            crate::api::CompletionOutcome::Completed => {}
+            other => return other,
+        }
         // Work behind a gate its timeline's release opened read what the
         // host never put in place (`timeline`).
         if let Some(error) = self
@@ -3922,17 +4363,24 @@ impl NativeSubmission {
             .iter()
             .find_map(|(timeline, value)| timeline.released_unsignalled(*value))
         {
-            return Err(CallError::Execution(error));
+            return crate::api::CompletionOutcome::Undrained(CallError::Execution(error));
         }
         // A give-up is terminal: its word stays set, so every later launch
         // over the barrier gives up at once, and the device is lost to the
         // load, not a call to retry.
         if self.barriers.iter().any(ResidentBarrier::gave_up) {
-            return Err(CallError::Execution(ExecutionError::DeviceLost(
-                "a resident launch's threadgroups were not all on the device at once: its grid barrier gave up".into(),
-            )));
+            return crate::api::CompletionOutcome::Undrained(CallError::Execution(
+                ExecutionError::DeviceLost(
+                    "a resident launch's threadgroups were not all on the device at once: its grid barrier gave up".into(),
+                ),
+            ));
         }
-        Ok(())
+        crate::api::CompletionOutcome::Completed
+    }
+
+    /// Wait for completion and report the work's outcome.
+    pub(crate) fn wait(&self) -> Result<(), CallError> {
+        self.wait_outcome().into_result()
     }
 
     /// Device execution time of the completed submission.
@@ -4085,6 +4533,41 @@ fn submit_after_transfers_inner(
             lease.push(stamp.stamps.clone());
         }
     }
+    let first = list.dispatch(0, &mut Vec::new()).kernel;
+    // Flush any deferred absent-slab address-table repoints before acquiring
+    // allocation permits or submission order so no kernel can execute while a
+    // freed slot's table entry still holds a stale granule address.
+    first
+        .public_device
+        .pending_slab_repairs
+        .flush()
+        .map_err(CallError::Execution)?;
+    let queue = queue.on_compute(first.public_device.info().backend());
+    if queue == NativeQueue::Compute {
+        if let OpenedKind::Cuda(opened) = &first.public_device.kind {
+            // Yield outside allocation permits and `device.native.order` whenever
+            // a background CUDA memory operation (`changing_memory()`) is waiting
+            // or active, preserving writer priority without holding `native.order`
+            // (which `NativeQueue::Fill` / `submit_fill_copies` may need to answer
+            // an already-active host-gated flight).
+            if opened.service().has_changing_memory_pending()
+                && (list.has_timelines()
+                    || list.has_cuda_external_ops()
+                    || list.runs().is_some_and(|runs| {
+                        runs.iter().any(|run| {
+                            run.timelines.iter().any(|&(_, node)| {
+                                matches!(
+                                    node,
+                                    timeline::TimelineNode::Wait | timeline::TimelineNode::Park
+                                )
+                            })
+                        })
+                    }))
+            {
+                opened.service().wait_for_changing_memory();
+            }
+        }
+    }
     // Owns retirement until the submission takes it. Declared after `lease`
     // and before the submission's permits and order lock so that unwinding
     // releases permits before retiring work, and retires work before dropping
@@ -4100,7 +4583,6 @@ fn submit_after_transfers_inner(
         }
         permits.push(allocation.acquire_for_device(*write));
     }
-    let first = list.dispatch(0, &mut Vec::new()).kernel;
     for sync in after_transfers {
         sync.validate_for_device(&first.public_device)
             .map_err(CallError::Execution)?;
@@ -4113,7 +4595,6 @@ fn submit_after_transfers_inner(
         .order
         .lock()
         .expect("native submission order lock is never poisoned");
-    let queue = queue.on_compute(first.public_device.info().backend());
     // Each fence once: work touching several allocations another queue's
     // submission used waits for it once.
     let mut after: Vec<Arc<dyn DeviceCompletion>> = Vec::new();
@@ -4628,13 +5109,19 @@ fn encode(first: &NativePrepared, work: &Encoding<'_, impl DispatchList>) -> Res
             for sync in after_transfers {
                 if let Some((event, value)) = sync.metal_wait() {
                     batch
-                        .wait_event(event, value)
+                        .wait_device_event(event, value)
                         .map_err(CallError::Execution)
                         .map_err(EncodeFailure::uncommitted)?;
                 }
             }
             let mut typed = Vec::new();
+            let first_wait_boundary = (0..=list.count()).find(|&b| {
+                list.timelines(b)
+                    .iter()
+                    .any(|op| op.action == timeline::TimelineAction::Wait)
+            });
             let timelines = |batch: &mut seismic_metal::DirectBatch, boundary: usize| {
+                let mut boundary_has_signal = false;
                 for operation in list.timelines(boundary) {
                     let timeline::TimelineKind::Metal(timeline) = operation.timeline.kind() else {
                         unreachable!("a run binds timelines of its own device");
@@ -4644,9 +5131,22 @@ fn encode(first: &NativePrepared, work: &Encoding<'_, impl DispatchList>) -> Res
                             .wait_event(&timeline.gate, operation.value)
                             .map_err(CallError::Execution)?,
                         timeline::TimelineAction::Signal => {
-                            batch.signal_event(&timeline.reached, operation.value)
+                            boundary_has_signal = true;
+                            batch.signal_event(&timeline.reached, operation.value);
                         }
                     }
+                }
+                // On Apple Silicon Metal, `encodeSignalEvent` inside a command
+                // buffer is not delivered to the host until that command buffer
+                // finishes. When a batch signals the host strictly before its
+                // first host gate (e.g. `selection_notice` -> `Signal(notice)`
+                // followed by `Block 0` and `Wait(stored.gate)`), flush the
+                // command buffer now so the host wakes immediately and overlaps
+                // `Block 0` instead of stalling behind it.
+                if boundary_has_signal
+                    && first_wait_boundary.is_some_and(|wait_boundary| boundary < wait_boundary)
+                {
+                    batch.flush().map_err(CallError::Execution)?;
                 }
                 Ok::<(), CallError>(())
             };
@@ -4771,6 +5271,7 @@ fn encode(first: &NativePrepared, work: &Encoding<'_, impl DispatchList>) -> Res
             opened.service(),
             &first.public_device.native.cuda_replays,
             first.public_device.native.graph_budget(),
+            &first.public_device.native,
             work,
         ),
         #[cfg(not(target_os = "macos"))]
@@ -4969,7 +5470,7 @@ mod tests {
     #[test]
     #[ignore = "requires Metal device"]
     fn metal_preparation_rejects_implementations_beyond_the_buffer_table() {
-        let parameters = (0..29)
+        let parameters = (0..30)
             .map(|index| format!("x{index}: &tensor[N] f32"))
             .collect::<Vec<_>>()
             .join(", ");
@@ -5820,6 +6321,113 @@ mod graph_segments_tests {
         assert!(
             weak_dst_unfenced.upgrade().is_some(),
             "unfenced IssueAndCompletionFailed must quarantine destination allocation across owner drop"
+        );
+    }
+
+    #[test]
+    fn whole_step_graph_hold_debits_exclusively_across_live_reservations() {
+        use super::{GraphCensus, GraphHold};
+        let device = crate::devices::Devices::discover(&[])
+            .expect("discover devices")
+            .open_backend(seismic_lang::registry::BackendName::Cpu)
+            .expect("open CPU device");
+        let hold = Arc::new(
+            GraphHold::whole_step(&device, 64, 1).expect("reserve 1 whole-step graph"),
+        );
+        let full = hold.census();
+        assert_eq!(hold.debited_census(), GraphCensus::default());
+
+        // First live compile debits the full census of `hold`.
+        let first = hold
+            .try_reserve_whole_step(full)
+            .expect("first live compile reserves full hold census");
+        assert_eq!(hold.debited_census(), full);
+
+        // Second concurrent compile against the SAME hold MUST be refused while
+        // the first reservation is live (cannot over-borrow the full census).
+        assert!(
+            hold.try_reserve_whole_step(full).is_none(),
+            "second live compile must not over-borrow an already-debited GraphHold"
+        );
+        let one_launch = GraphCensus::graph(GraphCensus::launch(0)).unwrap();
+        assert!(
+            hold.try_reserve_whole_step(one_launch).is_none(),
+            "even a 1-launch graph must be refused when hold census is fully debited"
+        );
+
+        // Dropping the first reservation credits the hold back so a subsequent
+        // compile succeeds.
+        drop(first);
+        assert_eq!(hold.debited_census(), GraphCensus::default());
+        let second = hold
+            .try_reserve_whole_step(full)
+            .expect("compile succeeds once prior reservation is dropped");
+        assert_eq!(hold.debited_census(), full);
+        drop(second);
+        assert_eq!(hold.debited_census(), GraphCensus::default());
+    }
+
+    #[test]
+    fn formation_caches_reuse_logical_and_offered_entries_and_clear_on_release() {
+        use seismic_lang::checked::{check_source, SourceFile, SourceSet};
+        use seismic_lang::registry::BackendName;
+
+        let device = crate::devices::Devices::discover(&[])
+            .expect("discover devices")
+            .open_backend(BackendName::Cpu)
+            .expect("open CPU device");
+        let module = check_source(SourceSet::new(vec![SourceFile {
+            path: "cache_check.seismic".into(),
+            text: "\
+fn copy(x: &mut tensor[1] f32):
+    return
+
+native copy for cpu from \"copy.rs\":
+    launch copy_kernel:
+        threadgroups (1, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+"
+            .into(),
+        }]))
+        .expect("check module");
+        let entry = module.entry_named("copy").expect("copy entry");
+        let bindings = super::ElementBindings::default();
+
+        let first_logical =
+            super::cached_logical_entry(&device, &module, entry, &bindings).expect("lower entry");
+        let second_logical =
+            super::cached_logical_entry(&device, &module, entry, &bindings).expect("cached entry");
+        assert!(
+            Arc::ptr_eq(&first_logical, &second_logical),
+            "second cached_logical_entry call must reuse the same Arc"
+        );
+
+        let first_offered =
+            super::offered_cached(&device, &module, entry, &bindings).expect("offered impl");
+        let second_offered =
+            super::offered_cached(&device, &module, entry, &bindings).expect("cached offered impl");
+        assert!(
+            Arc::ptr_eq(&first_offered, &second_offered),
+            "second offered_cached call must reuse the same Arc"
+        );
+
+        let weak_logical = Arc::downgrade(&first_logical);
+        let weak_offered = Arc::downgrade(&first_offered);
+        drop(first_logical);
+        drop(second_logical);
+        drop(first_offered);
+        drop(second_offered);
+        assert!(weak_logical.upgrade().is_some(), "cache retains entry until release");
+        assert!(weak_offered.upgrade().is_some(), "cache retains offered impl until release");
+
+        device.release_formation_cache();
+        assert!(
+            weak_logical.upgrade().is_none(),
+            "release_formation_cache must drop cached logical entries"
+        );
+        assert!(
+            weak_offered.upgrade().is_none(),
+            "release_formation_cache must drop cached offered implementations"
         );
     }
 }

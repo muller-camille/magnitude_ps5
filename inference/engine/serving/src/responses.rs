@@ -13,21 +13,23 @@ use std::task::{Context, Poll};
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use futures_util::{SinkExt, Stream, StreamExt};
 use futures_util::stream::SplitSink;
 use magnitude_chat::output::{Completion, Output, OutputEvent, Progress, Termination};
 use magnitude_chat::request::{
-    AssistantTurn, Conversation, Entry, GenerationControls, OutputFormat, PromptCache,
-    ToolCall, ToolDefinition, ToolExchange, ToolResultPart, Tools, UserPart,
+    AssistantTurn, Conversation, Entry, OutputFormat, PromptCache, ToolCall, ToolDefinition,
+    ToolExchange, ToolResultPart, Tools, UserPart,
 };
 use magnitude_chat::schema::JsonSchema;
-use magnitude_chat::{ChatInput, EndOfGeneration, GenerationRequest, ReasoningIntent, ToolChoice};
+use magnitude_chat::{ChatInput, EndOfGeneration, ReasoningIntent, ToolChoice};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot};
@@ -40,12 +42,17 @@ use crate::chat::{
     progress_value,
 };
 use crate::error::{ApiError, ApiErrorBody, ErrorResponse, ServingError};
-use crate::sampling::{SamplingRequest, sampling};
+use crate::sampling::{PreparedGenerationRequest, SamplingRequest, validate_sampling};
 use crate::source::{GenerationEvent, GenerationStream, LoadProgress, ModelLoadProgress};
-use crate::{Serving, include_progress, media, unix_timestamp, with_request_id};
+use crate::{
+    STREAM_KEEPALIVE_INTERVAL, Serving, include_progress, is_shutdown, media, or_shutdown,
+    shutdown_triggered, unix_timestamp, until_shutdown, wire, with_request_id,
+};
 
 pub use schema::{
-    FunctionCallOutput, FunctionCallOutputPart, IncompleteDetails, ResponseContentPart,
+    FunctionCallOutput, FunctionCallOutputPart, IncompleteDetails, ResponseCompactionInput,
+    ResponseCompactionInputType, ResponseCompactionTrigger, ResponseCompactionTriggerType,
+    ResponseConfigurationUpdate, ResponseConfigurationUpdateType, ResponseContentPart,
     ResponseCreateRequest, ResponseError, ResponseFunctionCall, ResponseFunctionCallOutput,
     ResponseFunctionCallOutputType, ResponseFunctionCallType, ResponseFunctionChoice,
     ResponseFunctionTool, ResponseFunctionType, ResponseInput, ResponseInputMessage,
@@ -56,6 +63,30 @@ pub use schema::{
     ResponseTextFormat, ResponseTextFormatResult, ResponseTextResult, ResponseToolChoice,
     ResponseToolChoiceMode, ResponseUsage,
 };
+
+const LOCAL_COMPACTION_PREFIX: &str = "mag_cmp_v1:";
+
+const COMPACTION_SUMMARIZATION_PROMPT: &str = "\
+You are performing a context checkpoint compaction so the assistant can continue this session cleanly in a fresh context window. \
+Write a concise, information-dense handoff summary of the conversation so far. Preserve:\n\
+- The user's overarching goal, instructions, and preferences.\n\
+- Exact file paths, symbols, constants, identifiers, values, and code facts already discovered.\n\
+- Work completed, tool results, and key decisions made.\n\
+- Any remaining tasks or open questions.\n\
+Output only the handoff summary, without meta-commentary or tool calls.";
+
+fn encode_compaction_summary(summary: &str) -> String {
+    format!(
+        "{LOCAL_COMPACTION_PREFIX}{}",
+        BASE64_STANDARD.encode(summary.as_bytes())
+    )
+}
+
+fn decode_compaction_summary(encrypted_content: &str) -> Option<String> {
+    let payload = encrypted_content.strip_prefix(LOCAL_COMPACTION_PREFIX)?;
+    let bytes = BASE64_STANDARD.decode(payload).ok()?;
+    String::from_utf8(bytes).ok()
+}
 
 /// The Responses wire types, in a module of their own for the lint their
 /// derived schemas need.
@@ -69,20 +100,22 @@ mod schema {
 
     #[derive(Debug, Deserialize, ToSchema)]
     pub struct ResponseCreateRequest {
-        pub model: String,
+        #[serde(default)]
+        #[schema(nullable = false)]
+        pub model: Option<String>,
         pub input: ResponseInput,
         pub instructions: Option<String>,
         pub max_output_tokens: Option<u32>,
         pub temperature: Option<f32>,
         pub top_p: Option<f32>,
-        pub seed: Option<u32>,
+        pub seed: Option<i64>,
         pub tools: Option<Vec<ResponseTool>>,
         #[schema(value_type = Object, nullable = false)]
         pub tool_choice: Option<ResponseToolChoice>,
         pub parallel_tool_calls: Option<bool>,
         pub reasoning: Option<ResponseReasoning>,
         pub text: Option<ResponseText>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "wire::null_as_default")]
         pub stream: bool,
         pub store: Option<bool>,
         pub metadata: Option<Map<String, Value>>,
@@ -164,6 +197,10 @@ mod schema {
             call_id: String,
             name: String,
             arguments: String,
+        },
+        Compaction {
+            id: String,
+            encrypted_content: String,
         },
     }
 
@@ -249,9 +286,9 @@ mod schema {
         pub id: Option<String>,
         #[serde(default)]
         pub status: Option<String>,
-        #[serde(default, deserialize_with = "null_as_empty")]
+        #[serde(default, deserialize_with = "wire::null_as_default")]
         pub content: Vec<ResponseReasoningInputContent>,
-        #[serde(default, deserialize_with = "null_as_empty")]
+        #[serde(default, deserialize_with = "wire::null_as_default")]
         pub summary: Vec<ResponseReasoningInputContent>,
         #[serde(default)]
         pub encrypted_content: Option<String>,
@@ -312,6 +349,43 @@ mod schema {
     }
 
     #[derive(Debug, Deserialize, ToSchema)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ResponseCompactionInputType {
+        #[serde(alias = "compaction_summary")]
+        Compaction,
+    }
+
+    #[derive(Debug, Deserialize, ToSchema)]
+    pub struct ResponseCompactionInput {
+        pub r#type: ResponseCompactionInputType,
+        #[serde(default)]
+        pub id: Option<String>,
+        pub encrypted_content: String,
+    }
+
+    #[derive(Debug, Deserialize, ToSchema)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ResponseCompactionTriggerType {
+        CompactionTrigger,
+    }
+
+    #[derive(Debug, Deserialize, ToSchema)]
+    pub struct ResponseCompactionTrigger {
+        pub r#type: ResponseCompactionTriggerType,
+    }
+
+    #[derive(Debug, Deserialize, ToSchema)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ResponseConfigurationUpdateType {
+        ConfigurationUpdate,
+    }
+
+    #[derive(Debug, Deserialize, ToSchema)]
+    pub struct ResponseConfigurationUpdate {
+        pub r#type: ResponseConfigurationUpdateType,
+    }
+
+    #[derive(Debug, Deserialize, ToSchema)]
     #[serde(untagged)]
     pub enum FunctionCallOutput {
         Text(String),
@@ -349,7 +423,7 @@ mod schema {
         },
         OutputText {
             text: String,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "wire::null_as_default")]
             annotations: Vec<Value>,
         },
         InputImage {
@@ -362,7 +436,8 @@ mod schema {
         pub r#type: ResponseFunctionType,
         pub name: String,
         pub description: Option<String>,
-        pub parameters: Map<String, Value>,
+        #[serde(default)]
+        pub parameters: Option<Value>,
         pub strict: Option<bool>,
     }
 
@@ -401,18 +476,20 @@ mod schema {
 
     #[derive(Debug, Deserialize, ToSchema)]
     pub struct ResponseText {
+        #[serde(default, deserialize_with = "wire::null_as_default")]
         pub format: ResponseTextFormat,
     }
 
-    #[derive(Debug, Deserialize, ToSchema)]
+    #[derive(Debug, Default, Deserialize, ToSchema)]
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum ResponseTextFormat {
+        #[default]
         Text,
         JsonObject,
         JsonSchema {
             name: String,
             schema: Map<String, Value>,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "wire::null_as_default")]
             strict: bool,
         },
     }
@@ -478,12 +555,50 @@ pub(crate) fn function_call_item(
     }
 }
 
+pub(crate) fn compaction_item(id: String, summary: &str) -> ResponseOutputItem {
+    ResponseOutputItem::Compaction {
+        id,
+        encrypted_content: encode_compaction_summary(summary),
+    }
+}
+
 fn arguments(call: &ToolCall) -> String {
     serde_json::to_string(&call.arguments).expect("a JSON object serializes")
 }
 
 fn response_suffix(id: &str) -> &str {
     id.strip_prefix("resp_").unwrap_or(id)
+}
+
+enum CompactionOutcome<'a> {
+    Completed { summary: &'a str },
+    IncompleteMaxOutputTokens,
+    EmptySummary,
+}
+
+/// Single-owner conclusion policy for `compaction_trigger` responses, shared by
+/// non-streaming [`from_result`] and streaming [`StreamProjector::finish`].
+///
+/// - `Termination::OutputLimit` is always incomplete (whether truncated mid-summary or
+///   inside reasoning) and must never emit a `compaction` item.
+/// - Reasoning (`<think>`) is never substituted for missing summary text.
+/// - A natural stop with no non-whitespace summary text is a server failure rather than
+///   an empty `"mag_cmp_v1:"` compaction item.
+fn conclude_compaction<'a>(
+    text: Option<&'a str>,
+    completion: &Completion,
+) -> CompactionOutcome<'a> {
+    if completion.termination == Termination::OutputLimit {
+        return CompactionOutcome::IncompleteMaxOutputTokens;
+    }
+    match text.filter(|text| !text.trim().is_empty()) {
+        Some(summary) => CompactionOutcome::Completed { summary },
+        None => CompactionOutcome::EmptySummary,
+    }
+}
+
+fn empty_compaction_summary_error() -> ApiError {
+    ApiError::server("compaction produced no summary text").with_code("empty_compaction_summary")
 }
 
 pub fn from_result(
@@ -493,35 +608,46 @@ pub fn from_result(
     projection: &ResponseProjection,
     output: &Output,
     completion: &Completion,
-) -> ResponseObject {
+) -> Result<ResponseObject, ApiError> {
     let suffix = response_suffix(id);
     let mut items = Vec::new();
-    if let Some(reasoning) = &output.reasoning {
-        items.push(reasoning_item(
-            format!("rs_{suffix}"),
-            "completed",
-            Some(reasoning.clone()),
-        ));
-    }
-    if let Some(text) = &output.text {
-        items.push(message_item(
-            format!("msg_{suffix}"),
-            "completed",
-            Some(text.clone()),
-        ));
-    }
-    items.extend(output.tool_calls.iter().map(|call| {
-        function_call_item(
-            format!("fc_{}", call.id),
-            "completed",
-            call.id.clone(),
-            call.name.clone(),
-            arguments(call),
-        )
-    }));
-    let incomplete = completion.termination == Termination::OutputLimit;
+    let incomplete = if projection.compaction {
+        match conclude_compaction(output.text.as_deref(), completion) {
+            CompactionOutcome::Completed { summary } => {
+                items.push(compaction_item(format!("cmp_{suffix}"), summary));
+                false
+            }
+            CompactionOutcome::IncompleteMaxOutputTokens => true,
+            CompactionOutcome::EmptySummary => return Err(empty_compaction_summary_error()),
+        }
+    } else {
+        if let Some(reasoning) = &output.reasoning {
+            items.push(reasoning_item(
+                format!("rs_{suffix}"),
+                "completed",
+                Some(reasoning.clone()),
+            ));
+        }
+        if let Some(text) = &output.text {
+            items.push(message_item(
+                format!("msg_{suffix}"),
+                "completed",
+                Some(text.clone()),
+            ));
+        }
+        items.extend(output.tool_calls.iter().map(|call| {
+            function_call_item(
+                format!("fc_{}", call.id),
+                "completed",
+                call.id.clone(),
+                call.name.clone(),
+                arguments(call),
+            )
+        }));
+        completion.termination == Termination::OutputLimit
+    };
     let usage = completion.usage;
-    ResponseObject {
+    Ok(ResponseObject {
         id: id.to_owned(),
         object: "response",
         created_at,
@@ -559,7 +685,7 @@ pub fn from_result(
             total_tokens: usage.input_tokens.saturating_add(usage.output_tokens),
         },
         metadata: projection.metadata.clone(),
-    }
+    })
 }
 
 /// Request fields echoed on every response object.
@@ -579,6 +705,7 @@ pub struct ResponseProjection {
     top_p: Option<f32>,
     truncation: String,
     metadata: Map<String, Value>,
+    compaction: bool,
 }
 
 macro_rules! json_object {
@@ -629,6 +756,7 @@ pub(crate) struct StreamProjector {
     tool_calls: Vec<ProjectedToolCall>,
     projection: ResponseProjection,
     concluded: oneshot::Sender<Vec<Value>>,
+    last_sent: tokio::time::Instant,
 }
 
 /// The stream consumer is gone; the generation is dropped (cancelled).
@@ -656,7 +784,12 @@ impl StreamProjector {
             tool_calls: Vec::new(),
             projection,
             concluded,
+            last_sent: tokio::time::Instant::now(),
         }
+    }
+
+    pub(crate) fn set_model(&mut self, model: String) {
+        self.model = model;
     }
 
     fn next_output_index(&mut self) -> usize {
@@ -684,15 +817,21 @@ impl StreamProjector {
     }
 
     async fn send(
-        &self,
+        &mut self,
         event_type: &'static str,
         mut data: Map<String, Value>,
     ) -> Result<(), Disconnected> {
         data.insert("type".into(), Value::String(event_type.into()));
-        self.sender.send(data).await.map_err(|_| Disconnected)
+        self.sender.send(data).await.map_err(|_| Disconnected)?;
+        self.last_sent = tokio::time::Instant::now();
+        Ok(())
     }
 
-    async fn created(&self) -> Result<(), Disconnected> {
+    async fn silent(&self) {
+        tokio::time::sleep_until(self.last_sent + STREAM_KEEPALIVE_INTERVAL).await;
+    }
+
+    async fn created(&mut self) -> Result<(), Disconnected> {
         self.send(
             "response.created",
             json_object! { "response": self.base("in_progress", Value::Array(Vec::new())) },
@@ -700,7 +839,7 @@ impl StreamProjector {
         .await
     }
 
-    async fn in_progress(&self) -> Result<(), Disconnected> {
+    async fn in_progress(&mut self) -> Result<(), Disconnected> {
         self.send(
             "response.in_progress",
             json_object! { "response": self.base("in_progress", Value::Array(Vec::new())) },
@@ -708,7 +847,7 @@ impl StreamProjector {
         .await
     }
 
-    async fn progress(&self, progress: Progress) -> Result<(), Disconnected> {
+    async fn progress(&mut self, progress: Progress) -> Result<(), Disconnected> {
         self.send(
             "response.magnitude_progress",
             json_object! { "response_id": self.id, "progress": progress_value(progress) },
@@ -717,6 +856,25 @@ impl StreamProjector {
     }
 
     async fn observe(&mut self, event: OutputEvent) -> Result<(), ProjectionError> {
+        if self.projection.compaction {
+            match event {
+                OutputEvent::TextDelta(text) => match &mut self.message {
+                    Some(message) => message.text.push_str(&text),
+                    None => {
+                        self.message = Some(ProjectedText {
+                            output_index: 0,
+                            text,
+                        });
+                    }
+                },
+                OutputEvent::Started
+                | OutputEvent::ReasoningDelta(_)
+                | OutputEvent::ToolCallStarted { .. }
+                | OutputEvent::ToolInputDelta { .. }
+                | OutputEvent::ToolCallFinished { .. } => {}
+            }
+            return Ok(());
+        }
         match event {
             OutputEvent::Started => {}
             OutputEvent::ToolCallFinished { index } => {
@@ -843,6 +1001,52 @@ impl StreamProjector {
     /// call the output limit cut off concludes `incomplete` and, as in a
     /// complete response, is not part of `output`.
     async fn finish(mut self, completion: &Completion) -> Result<(), Disconnected> {
+        if self.projection.compaction {
+            let text = self.message.take().map(|m| m.text);
+            self.reasoning = None;
+            match conclude_compaction(text.as_deref(), completion) {
+                CompactionOutcome::Completed { summary } => {
+                    let item =
+                        serde_json::to_value(compaction_item(self.compaction_id(), summary))
+                            .expect("compaction output item is serializable");
+                    self.send(
+                        "response.output_item.added",
+                        json_object! { "output_index": 0, "item": item },
+                    )
+                    .await?;
+                    self.send(
+                        "response.output_item.done",
+                        json_object! { "output_index": 0, "item": item },
+                    )
+                    .await?;
+                    let items = vec![item];
+                    let mut completed = self.base("completed", Value::Array(items.clone()));
+                    completed["usage"] = usage_value(completion);
+                    self.send(
+                        "response.completed",
+                        json_object! { "response": completed },
+                    )
+                    .await?;
+                    let _ = self.concluded.send(items);
+                }
+                CompactionOutcome::IncompleteMaxOutputTokens => {
+                    let mut incomplete = self.base("incomplete", Value::Array(Vec::new()));
+                    incomplete["incomplete_details"] =
+                        serde_json::json!({ "reason": "max_output_tokens" });
+                    incomplete["usage"] = usage_value(completion);
+                    self.send(
+                        "response.incomplete",
+                        json_object! { "response": incomplete },
+                    )
+                    .await?;
+                }
+                CompactionOutcome::EmptySummary => {
+                    let error = empty_compaction_summary_error();
+                    self.fail(&error.body).await;
+                }
+            }
+            return Ok(());
+        }
         let tool_calls = std::mem::take(&mut self.tool_calls);
         let mut projected = Vec::with_capacity(
             usize::from(self.reasoning.is_some())
@@ -988,7 +1192,7 @@ impl StreamProjector {
         Ok(())
     }
 
-    async fn fail(&self, error: &ApiErrorBody) {
+    async fn fail(&mut self, error: &ApiErrorBody) {
         let mut response = self.base("failed", Value::Array(Vec::new()));
         response["error"] = serde_json::to_value(error).expect("error body serializes");
         let _ = self
@@ -998,6 +1202,10 @@ impl StreamProjector {
 
     fn reasoning_id(&self) -> String {
         format!("rs_{}", response_suffix(&self.id))
+    }
+
+    fn compaction_id(&self) -> String {
+        format!("cmp_{}", response_suffix(&self.id))
     }
 }
 
@@ -1076,16 +1284,9 @@ pub enum ResponseInputItem {
     Reasoning(ResponseReasoningInput),
     FunctionCall(ResponseFunctionCall),
     FunctionCallOutput(ResponseFunctionCallOutput),
-}
-
-/// A replayed list that a client re-serialized as `null` (Codex does for the
-/// reasoning fields we omit) is empty.
-fn null_as_empty<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+    Compaction(ResponseCompactionInput),
+    CompactionTrigger(ResponseCompactionTrigger),
+    ConfigurationUpdate(ResponseConfigurationUpdate),
 }
 
 impl PartialSchema for ResponseInputItem {
@@ -1095,6 +1296,9 @@ impl PartialSchema for ResponseInputItem {
             .item(Ref::from_schema_name(ResponseReasoningInput::name()))
             .item(Ref::from_schema_name(ResponseFunctionCall::name()))
             .item(Ref::from_schema_name(ResponseFunctionCallOutput::name()))
+            .item(Ref::from_schema_name(ResponseCompactionInput::name()))
+            .item(Ref::from_schema_name(ResponseCompactionTrigger::name()))
+            .item(Ref::from_schema_name(ResponseConfigurationUpdate::name()))
             .into()
     }
 }
@@ -1117,6 +1321,18 @@ impl ToSchema for ResponseInputItem {
                 ResponseFunctionCallOutput::name(),
                 ResponseFunctionCallOutput::schema(),
             ),
+            (
+                ResponseCompactionInput::name(),
+                ResponseCompactionInput::schema(),
+            ),
+            (
+                ResponseCompactionTrigger::name(),
+                ResponseCompactionTrigger::schema(),
+            ),
+            (
+                ResponseConfigurationUpdate::name(),
+                ResponseConfigurationUpdate::schema(),
+            ),
         ] {
             schemas.push((name.into_owned(), schema));
         }
@@ -1124,6 +1340,9 @@ impl ToSchema for ResponseInputItem {
         ResponseReasoningInput::schemas(schemas);
         ResponseFunctionCall::schemas(schemas);
         ResponseFunctionCallOutput::schemas(schemas);
+        ResponseCompactionInput::schemas(schemas);
+        ResponseCompactionTrigger::schemas(schemas);
+        ResponseConfigurationUpdate::schemas(schemas);
     }
 }
 
@@ -1164,8 +1383,8 @@ impl ToSchema for ResponseTool {
 }
 
 pub struct AdaptedResponseRequest {
-    pub model: String,
-    pub request: GenerationRequest,
+    pub model: Option<String>,
+    pub request: PreparedGenerationRequest,
     pub projection: ResponseProjection,
 }
 
@@ -1174,10 +1393,8 @@ fn invalid(error: magnitude_chat::ChatError) -> ApiError {
 }
 
 pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, ApiError> {
-    let projection = response_projection(&request);
-    if request.model.is_empty() {
-        return Err(ApiError::invalid("model is required"));
-    }
+    let mut projection = response_projection(&request);
+    let model = crate::source::normalize_model(request.model);
     if request.store == Some(true) {
         return Err(ApiError::invalid(
             "store is not supported by this local runtime",
@@ -1196,15 +1413,27 @@ pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, A
         return Err(ApiError::invalid("automatic truncation is not supported"));
     }
     let partition = crate::chat::cache_salt(request.cache_salt)?;
-    let conversation = context(request.instructions, request.input)?;
+    let (conversation, compaction) = context(request.instructions, request.input)?;
+    projection.compaction = compaction;
     let mut definitions = Vec::new();
     for tool in request.tools.unwrap_or_default() {
         match tool {
-            ResponseTool::Function(function) => definitions.push(ToolDefinition {
-                name: function.name,
-                description: function.description,
-                parameters: JsonSchema::new(function.parameters).map_err(invalid)?,
-            }),
+            ResponseTool::Function(function) => {
+                let parameters = match function.parameters {
+                    None | Some(Value::Null) => Map::new(),
+                    Some(Value::Object(parameters)) => parameters,
+                    Some(_) => {
+                        return Err(ApiError::invalid(
+                            "tool function parameters must be a JSON Schema object",
+                        ));
+                    }
+                };
+                definitions.push(ToolDefinition {
+                    name: function.name,
+                    description: function.description,
+                    parameters: JsonSchema::new(parameters).map_err(invalid)?,
+                });
+            }
             // Opaque declarations are projection-only. The one guard: a
             // function-typed declaration that failed strict parsing must stay
             // a request error, never a silent demotion to non-executable.
@@ -1225,26 +1454,37 @@ pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, A
             ToolChoice::Named(name)
         }
     };
-    let tools = Tools::new(
-        definitions,
-        choice,
-        request.parallel_tool_calls.unwrap_or(true),
-    )
-    .map_err(invalid)?;
+    // Compaction requests must summarize conversation history in plain text,
+    // never invoke tools. Dropping tool declarations also frees prompt tokens
+    // when compaction fires near the context window limit.
+    let tools = if compaction {
+        Tools::new(Vec::new(), ToolChoice::None, false).map_err(invalid)?
+    } else {
+        Tools::new(
+            definitions,
+            choice,
+            request.parallel_tool_calls.unwrap_or(true),
+        )
+        .map_err(invalid)?
+    };
     let reasoning = match request.reasoning.and_then(|value| value.effort) {
         Some(effort) => ReasoningIntent::Effort {
             effort: effort.normalize()?.into(),
         },
         None => ReasoningIntent::ModelDefault,
     };
-    let output = match request.text.map(|value| value.format) {
-        None | Some(ResponseTextFormat::Text) => OutputFormat::Text,
-        Some(ResponseTextFormat::JsonObject) => OutputFormat::JsonObject,
-        // Output is constrained best effort whether or not it is strict.
-        Some(ResponseTextFormat::JsonSchema { name, schema, .. }) => OutputFormat::JsonSchema {
-            name,
-            schema: JsonSchema::new(schema).map_err(invalid)?,
-        },
+    let output = if compaction {
+        OutputFormat::Text
+    } else {
+        match request.text.map(|value| value.format) {
+            None | Some(ResponseTextFormat::Text) => OutputFormat::Text,
+            Some(ResponseTextFormat::JsonObject) => OutputFormat::JsonObject,
+            // Output is constrained best effort whether or not it is strict.
+            Some(ResponseTextFormat::JsonSchema { name, schema, .. }) => OutputFormat::JsonSchema {
+                name,
+                schema: JsonSchema::new(schema).map_err(invalid)?,
+            },
+        }
     };
     let max_output_tokens = request
         .max_output_tokens
@@ -1253,15 +1493,15 @@ pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, A
                 .ok_or_else(|| ApiError::invalid("max_output_tokens must be positive"))
         })
         .transpose()?;
-    let sampling = sampling(SamplingRequest {
+    let sampling = validate_sampling(SamplingRequest {
         temperature: request.temperature,
         top_p: request.top_p,
         seed: request.seed,
         ..SamplingRequest::default()
     })?;
     Ok(AdaptedResponseRequest {
-        model: request.model,
-        request: GenerationRequest {
+        model,
+        request: PreparedGenerationRequest {
             input: ChatInput {
                 conversation,
                 tools,
@@ -1269,14 +1509,13 @@ pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, A
                 output,
                 template_arguments: Map::new(),
             },
-            controls: GenerationControls {
-                max_output_tokens,
-                sampling,
-                stops: Vec::new(),
-                end_of_generation: EndOfGeneration::Stop,
-                reasoning_budget: None,
-                prompt_cache: PromptCache::Allowed { partition },
-            },
+            max_output_tokens,
+            sampling,
+            stops: Vec::new(),
+            end_of_generation: EndOfGeneration::Stop,
+            reasoning_budget: None,
+            suppressed_tokens: BTreeSet::new(),
+            prompt_cache: PromptCache::Allowed { partition },
         },
         projection,
     })
@@ -1353,6 +1592,7 @@ fn response_projection(request: &ResponseCreateRequest) -> ResponseProjection {
             .clone()
             .unwrap_or_else(|| "disabled".into()),
         metadata: request.metadata.clone().unwrap_or_default(),
+        compaction: false,
     }
 }
 
@@ -1361,7 +1601,10 @@ fn joined(parts: &mut Vec<String>) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-fn context(instructions: Option<String>, input: ResponseInput) -> Result<Conversation, ApiError> {
+fn context(
+    instructions: Option<String>,
+    input: ResponseInput,
+) -> Result<(Conversation, bool), ApiError> {
     let mut system = instructions
         .into_iter()
         .filter(|value| !value.is_empty())
@@ -1377,6 +1620,7 @@ fn context(instructions: Option<String>, input: ResponseInput) -> Result<Convers
         })],
         ResponseInput::Items(items) => items,
     };
+    let mut compaction = false;
     let mut entries = Vec::new();
     let mut pending_reasoning = Vec::new();
     let mut index = 0;
@@ -1384,14 +1628,20 @@ fn context(instructions: Option<String>, input: ResponseInput) -> Result<Convers
         match &items[index] {
             ResponseInputItem::Message(ResponseInputMessage { role, content, .. }) => match role {
                 ResponseRole::System | ResponseRole::Developer => {
-                    if !entries.is_empty() || !pending_reasoning.is_empty() {
-                        return Err(ApiError::invalid(
-                            "system and developer messages must precede conversation entries",
-                        ));
-                    }
                     let text = text_content(content)?;
                     if !text.is_empty() {
-                        system.push(text);
+                        if entries.is_empty() && pending_reasoning.is_empty() {
+                            system.push(text);
+                        } else {
+                            if !pending_reasoning.is_empty() {
+                                entries.push(Entry::Assistant(AssistantTurn {
+                                    reasoning: joined(&mut pending_reasoning),
+                                    text: None,
+                                    tool_calls: Vec::new(),
+                                }));
+                            }
+                            entries.push(Entry::User(vec![UserPart::Text(text)]));
+                        }
                     }
                 }
                 ResponseRole::User => {
@@ -1419,6 +1669,26 @@ fn context(instructions: Option<String>, input: ResponseInput) -> Result<Convers
                     pending_reasoning.push(text);
                 }
             }
+            ResponseInputItem::Compaction(item) => {
+                if let Some(summary) = decode_compaction_summary(&item.encrypted_content)
+                    && !summary.trim().is_empty()
+                {
+                    if !pending_reasoning.is_empty() {
+                        entries.push(Entry::Assistant(AssistantTurn {
+                            reasoning: joined(&mut pending_reasoning),
+                            text: None,
+                            tool_calls: Vec::new(),
+                        }));
+                    }
+                    entries.push(Entry::User(vec![UserPart::Text(format!(
+                        "<conversation_summary>\n{summary}\n</conversation_summary>"
+                    ))]));
+                }
+            }
+            ResponseInputItem::CompactionTrigger(_) => {
+                compaction = true;
+            }
+            ResponseInputItem::ConfigurationUpdate(_) => {}
             ResponseInputItem::FunctionCall(_) => {
                 let mut calls = Vec::new();
                 let mut call_ids = BTreeSet::new();
@@ -1429,12 +1699,7 @@ fn context(instructions: Option<String>, input: ResponseInput) -> Result<Convers
                     ..
                 })) = items.get(index)
                 {
-                    let arguments =
-                        serde_json::from_str::<Map<String, Value>>(arguments).map_err(|error| {
-                            ApiError::invalid(format!(
-                                "function_call arguments must be a JSON object: {error}",
-                            ))
-                        })?;
+                    let arguments = crate::chat::replayed_arguments(arguments);
                     crate::chat::require_non_empty(call_id, "function_call call_id")?;
                     crate::chat::require_non_empty(name, "function_call name")?;
                     if !call_ids.insert(call_id.as_str()) {
@@ -1507,11 +1772,18 @@ fn context(instructions: Option<String>, input: ResponseInput) -> Result<Convers
             tool_calls: Vec::new(),
         }));
     }
+    if compaction {
+        entries.push(Entry::User(vec![UserPart::Text(
+            COMPACTION_SUMMARIZATION_PROMPT.to_owned(),
+        )]));
+    }
     let system = (!system.is_empty()).then(|| system.join("\n"));
     if entries.is_empty() {
         return Err(ApiError::invalid("input must not be empty"));
     }
-    Conversation::new(system, entries).map_err(invalid)
+    Conversation::new(system, entries)
+        .map(|conversation| (conversation, compaction))
+        .map_err(invalid)
 }
 
 fn reasoning_input_text(reasoning: &ResponseReasoningInput) -> String {
@@ -1627,8 +1899,9 @@ pub async fn responses(
     headers: HeaderMap,
     payload: Result<Json<ResponseCreateRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(request) = payload.map_err(|error| ApiError::invalid(error.body_text()))?;
+    let Json(request) = payload.map_err(ApiError::from_json_rejection)?;
     if request.stream {
+        let sse_shutdown = state.shutdown();
         let stream = start_response_stream(state, &headers, request).await?;
         let request_id = stream.id;
         let receiver = stream.events.map(|value| {
@@ -1639,7 +1912,7 @@ pub async fn responses(
                 .to_owned();
             Ok::<_, Infallible>(Event::default().event(event_type).data(value.to_string()))
         });
-        let response = Sse::new(receiver)
+        let response = Sse::new(until_shutdown(receiver, sse_shutdown))
             .keep_alive(KeepAlive::default())
             .into_response();
         return Ok(with_request_id(response, &request_id));
@@ -1647,22 +1920,30 @@ pub async fn responses(
     let adapted = adapt(request)?;
     let id = state.next_id("resp_icn_");
     let created_at = unix_timestamp();
-    let invocation = state
-        .models
-        .invoke(&adapted.model, None)
-        .await
-        .map_err(|error| ApiError::from(error).with_param("model"))?;
-    let (output, completion) = collect(invocation.generate(adapted.request))
-        .await
-        .map_err(|error| ApiError::from(error).with_param("input"))?;
+    let bound = or_shutdown(
+        state.shutdown(),
+        state.models.invoke(adapted.model.as_deref(), None),
+    )
+    .await?
+    .map_err(|error| ApiError::from(error).with_param("model"))?;
+    let (output, completion) = or_shutdown(
+        state.shutdown(),
+        collect(
+            bound
+                .invocation
+                .generate(adapted.request.into_generation_request(bound.sampling_defaults)),
+        ),
+    )
+    .await?
+    .map_err(|error| ApiError::from(error).with_param("input"))?;
     let response = Json(from_result(
         &id,
         created_at,
-        &adapted.model,
+        &bound.model,
         &adapted.projection,
         &output,
         &completion,
-    ))
+    )?)
     .into_response();
     Ok(with_request_id(response, &id))
 }
@@ -1728,54 +2009,75 @@ pub(crate) async fn start_response_stream(
     let include_progress = include_progress(headers);
     let (sender, events) = mpsc::channel::<Map<String, Value>>(32);
     let (concluded_sender, concluded) = oneshot::channel();
-    let projector = StreamProjector::new(
-        id.clone(),
-        created_at,
-        adapted.model.clone(),
-        sender.clone(),
-        adapted.projection,
-        concluded_sender,
-    );
     let response = ResponseStream {
         id: id.clone(),
         events: ResponseEvents::new(events),
         concluded,
     };
     if include_progress {
+        if state.is_shutting_down() {
+            return Err(ApiError::shutting_down());
+        }
+        let mut projector = StreamProjector::new(
+            id.clone(),
+            created_at,
+            adapted.model.clone().unwrap_or_else(|| "default".to_owned()),
+            sender.clone(),
+            adapted.projection,
+            concluded_sender,
+        );
         let progress_id = id.clone();
         let progress: LoadProgress = Arc::new(move |load| {
             send_loading_progress(&sender, &progress_id, load);
         });
+        let mut shutdown = state.shutdown();
         tokio::spawn(async move {
             if projector.created().await.is_err() {
                 return;
             }
-            let invocation = tokio::select! {
-                result = state.models.invoke(&adapted.model, Some(progress)) => result,
-                _ = projector.sender.closed() => return,
+            let bound = tokio::select! {
+                biased;
+                () = shutdown_triggered(&mut shutdown) => return,
+                result = state.models.invoke(adapted.model.as_deref(), Some(progress)) => result,
+                () = projector.sender.closed() => return,
             };
-            match invocation {
-                Ok(invocation) => {
-                    let stream = invocation.generate(adapted.request);
-                    project(stream, Vec::new(), projector, true).await;
+            match bound {
+                Ok(bound) => {
+                    projector.set_model(bound.model);
+                    let stream = bound
+                        .invocation
+                        .generate(adapted.request.into_generation_request(bound.sampling_defaults));
+                    project(stream, Vec::new(), projector, true, shutdown).await;
                 }
                 Err(error) => projector.fail(&ApiError::from(error).body).await,
             }
         });
         return Ok(response);
     }
-    let invocation = state
-        .models
-        .invoke(&adapted.model, None)
-        .await
-        .map_err(|error| ApiError::from(error).with_param("model"))?;
-    let mut stream = invocation.generate(adapted.request);
-    let (_, before) = admitted(&mut stream)
-        .await
+    let bound = or_shutdown(
+        state.shutdown(),
+        state.models.invoke(adapted.model.as_deref(), None),
+    )
+    .await?
+    .map_err(|error| ApiError::from(error).with_param("model"))?;
+    let mut projector = StreamProjector::new(
+        id.clone(),
+        created_at,
+        bound.model,
+        sender,
+        adapted.projection,
+        concluded_sender,
+    );
+    let mut stream = bound
+        .invocation
+        .generate(adapted.request.into_generation_request(bound.sampling_defaults));
+    let (_, before) = or_shutdown(state.shutdown(), admitted(&mut stream))
+        .await?
         .map_err(|error| ApiError::from(error).with_param("input"))?;
+    let shutdown = state.shutdown();
     tokio::spawn(async move {
         if projector.created().await.is_ok() {
-            project(stream, before, projector, false).await;
+            project(stream, before, projector, false, shutdown).await;
         }
     });
     Ok(response)
@@ -1786,6 +2088,7 @@ async fn project(
     before: Vec<GenerationEvent>,
     mut projector: StreamProjector,
     include_progress: bool,
+    mut shutdown: Option<tokio::sync::watch::Receiver<bool>>,
 ) {
     if projector.in_progress().await.is_err() {
         return;
@@ -1795,6 +2098,14 @@ async fn project(
         let event = match pending.next() {
             Some(event) => Some(event),
             None => tokio::select! {
+                biased;
+                () = shutdown_triggered(&mut shutdown) => return,
+                () = projector.silent() => {
+                    if projector.in_progress().await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
                 event = stream.next() => event,
                 () = projector.sender.closed() => return,
             },
@@ -1827,12 +2138,20 @@ async fn project(
     }
 }
 
-pub async fn responses_websocket(
+pub(crate) async fn responses_websocket(
     State(state): State<Serving>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
+    Extension(claimable): Extension<crate::ClaimablePermit>,
 ) -> Response {
-    upgrade.on_upgrade(move |socket| serve_responses_websocket(socket, state, headers))
+    // Claim the admission permit for the socket's lifetime. The 101 upgrade
+    // response body ends immediately; without this, the middleware's body
+    // hold would drop the permit and WebSocket traffic would bypass the cap.
+    let permit = claimable.take();
+    upgrade.on_upgrade(move |socket| async move {
+        let _permit = permit;
+        serve_responses_websocket(socket, state, headers).await;
+    })
 }
 
 async fn send_websocket_value(socket: &mut SplitSink<WebSocket, Message>, value: Value) -> bool {
@@ -1932,7 +2251,26 @@ impl WebsocketHistory {
     }
 
     /// Record a concluded response: its logical input, then its output items.
+    /// A compaction response replaces the connection's prior logical history
+    /// with its compaction output so follow-up turns do not replay the
+    /// pre-compaction history or re-fire `compaction_trigger`.
     pub(crate) fn record(&mut self, id: String, mut input: Vec<Value>, output: Vec<Value>) {
+        if output
+            .iter()
+            .any(|item| item.get("type").and_then(Value::as_str) == Some("compaction"))
+        {
+            self.latest = Some((id, output));
+            return;
+        }
+        // Defense-in-depth: never leave an unresolved `compaction_trigger` in `self.latest`
+        // if the response did not produce a `compaction` item.
+        if input
+            .iter()
+            .any(|item| item.get("type").and_then(Value::as_str) == Some("compaction_trigger"))
+        {
+            self.latest = None;
+            return;
+        }
         input.extend(output);
         self.latest = Some((id, input));
     }
@@ -1976,6 +2314,19 @@ fn warmup_events(id: &str) -> [Value; 2] {
     ]
 }
 
+const WEBSOCKET_SHUTDOWN_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+async fn close_websocket_for_shutdown(writer: &mut SplitSink<WebSocket, Message>) {
+    let _ = tokio::time::timeout(
+        WEBSOCKET_SHUTDOWN_CLOSE_TIMEOUT,
+        writer.send(Message::Close(Some(CloseFrame {
+            code: close_code::AWAY,
+            reason: "server shutting down".into(),
+        }))),
+    )
+    .await;
+}
+
 /// Process one turn at a time against its predecessor. Read control frames even
 /// during model acquisition, admission and backpressured output.
 async fn serve_responses_websocket(socket: WebSocket, state: Serving, headers: HeaderMap) {
@@ -1990,18 +2341,36 @@ async fn serve_responses_websocket(socket: WebSocket, state: Serving, headers: H
         }));
     let mut history = WebsocketHistory::default();
     let mut queued = QueuedTurns::default();
+    let mut shutdown = state.shutdown();
     loop {
         let data = match queued.pop() {
-            Some(data) => data,
-            None => match input.next().await {
-                Some(data) => data,
-                None => return,
+            Some(data) => {
+                if is_shutdown(&shutdown) {
+                    close_websocket_for_shutdown(&mut writer).await;
+                    return;
+                }
+                data
+            }
+            None => tokio::select! {
+                biased;
+                () = shutdown_triggered(&mut shutdown) => {
+                    close_websocket_for_shutdown(&mut writer).await;
+                    return;
+                }
+                next = input.next() => match next {
+                    Some(data) => data,
+                    None => return,
+                },
             },
         };
         let turn = websocket_turn(&mut writer, &state, &headers, &mut history, data);
-        match queued.serve(turn, &mut input).await {
+        match queued.serve(turn, &mut input, &mut shutdown).await {
             TurnEnd::Finished(true) => {}
             TurnEnd::Finished(false) | TurnEnd::Disconnected => return,
+            TurnEnd::Shutdown => {
+                close_websocket_for_shutdown(&mut writer).await;
+                return;
+            }
             TurnEnd::QueueFull => {
                 let _ = writer.send(Message::Close(Some(CloseFrame {
                     code: close_code::SIZE,
@@ -2022,6 +2391,7 @@ struct QueuedTurns {
 enum TurnEnd {
     Finished(bool),
     Disconnected,
+    Shutdown,
     QueueFull,
 }
 
@@ -2040,10 +2410,13 @@ impl QueuedTurns {
         &mut self,
         turn: impl Future<Output = bool>,
         input: &mut (impl Stream<Item = Bytes> + Unpin),
+        shutdown: &mut Option<tokio::sync::watch::Receiver<bool>>,
     ) -> TurnEnd {
         tokio::pin!(turn);
         loop {
             tokio::select! {
+                biased;
+                () = shutdown_triggered(shutdown) => return TurnEnd::Shutdown,
                 finished = &mut turn => return TurnEnd::Finished(finished),
                 frame = input.next() => match frame {
                     None => return TurnEnd::Disconnected,
@@ -2138,7 +2511,10 @@ mod websocket_tests {
         let second = Bytes::from_static(b"second");
         let mut input = futures_util::stream::iter([first.clone(), second.clone()]);
         let mut queued = QueuedTurns::default();
-        assert!(matches!(queued.serve(turn, &mut input).await, TurnEnd::Disconnected));
+        assert!(matches!(
+            queued.serve(turn, &mut input, &mut None).await,
+            TurnEnd::Disconnected
+        ));
         assert!(retired.await.is_err());
         assert_eq!(queued.pop(), Some(first));
         assert_eq!(queued.pop(), Some(second));
@@ -2146,11 +2522,38 @@ mod websocket_tests {
     }
 
     #[tokio::test]
+    async fn websocket_shutdown_drops_the_turn_even_with_queued_requests() {
+        let (live, retired) = oneshot::channel::<()>();
+        let turn = async move {
+            let _live = live;
+            std::future::pending::<bool>().await
+        };
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let mut shutdown = Some(shutdown_rx);
+        let first = Bytes::from_static(b"first");
+        let mut input = futures_util::stream::once(ready(first)).chain(futures_util::stream::pending());
+        let mut queued = QueuedTurns::default();
+        let trigger = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            shutdown_tx.send_replace(true);
+        });
+        assert!(matches!(
+            queued.serve(turn, &mut input, &mut shutdown).await,
+            TurnEnd::Shutdown
+        ));
+        trigger.await.unwrap();
+        assert!(retired.await.is_err());
+    }
+
+    #[tokio::test]
     async fn websocket_queued_frames_share_the_request_byte_limit() {
         let frame = Bytes::from(vec![0; crate::MAX_HTTP_BODY_BYTES / 2]);
         let mut input = futures_util::stream::iter([frame.clone(), frame.clone()]);
         let mut queued = QueuedTurns::default();
-        assert!(matches!(queued.serve(std::future::pending(), &mut input).await, TurnEnd::QueueFull));
+        assert!(matches!(
+            queued.serve(std::future::pending(), &mut input, &mut None).await,
+            TurnEnd::QueueFull
+        ));
         assert_eq!(queued.pop(), Some(frame));
         assert!(queued.pop().is_none());
         assert!(QueuedTurns::charge(&Bytes::new()) > 0);
@@ -2464,7 +2867,8 @@ mod websocket_tests {
         ] {
             assert_eq!(response_suffix(id), expected_suffix);
 
-            let response = from_result(id, 0, "local-model", &projection, &output, &completion);
+            let response = from_result(id, 0, "local-model", &projection, &output, &completion)
+                .expect("non-compaction response succeeds");
             assert_eq!(response.output.len(), 2);
             let serialized = serde_json::to_value(&response.output).unwrap();
             assert_eq!(serialized[0]["id"], format!("rs_{expected_suffix}"));
@@ -2483,5 +2887,462 @@ mod websocket_tests {
             assert_eq!(projector.message_id, format!("msg_{expected_suffix}"));
             assert_eq!(projector.reasoning_id(), format!("rs_{expected_suffix}"));
         }
+    }
+
+    #[tokio::test]
+    async fn compaction_trigger_emits_compaction_item_and_replays_cleanly() {
+        use magnitude_chat::output::{GenerationTimings, TokenUsage};
+
+        let request: ResponseCreateRequest = serde_json::from_value(serde_json::json!({
+            "model": "local-model",
+            "instructions": "Be helpful.",
+            "tools": [tool()],
+            "tool_choice": "required",
+            "text": { "format": { "type": "json_object" } },
+            "input": [
+                { "role": "user", "content": "STAGE_NAME is ALPHA_42" },
+                { "role": "assistant", "content": "Noted ALPHA_42." },
+                { "role": "developer", "content": "<environment_context>cwd=/repo</environment_context>" },
+                { "type": "configuration_update", "model": "local-model" },
+                { "type": "compaction_trigger" }
+            ]
+        }))
+        .unwrap();
+
+        let adapted = adapt(request).unwrap_or_else(|error| panic!("{}", error.body.message));
+        assert!(adapted.projection.compaction);
+        assert!(adapted.request.input.tools.definitions().is_empty());
+        assert_eq!(adapted.request.input.tools.choice(), &ToolChoice::None);
+        assert_eq!(adapted.request.input.output, OutputFormat::Text);
+        // user + assistant + mid-conversation developer + appended compaction prompt
+        assert_eq!(adapted.request.input.conversation.entries().len(), 4);
+
+        let output = Output {
+            reasoning: Some("thinking".into()),
+            text: Some("Session summary: STAGE_NAME is ALPHA_42.".into()),
+            tool_calls: Vec::new(),
+        };
+        let completion = Completion {
+            usage: TokenUsage::default(),
+            termination: Termination::Natural,
+            timings: GenerationTimings::default(),
+        };
+
+        // Non-streaming emits exactly one compaction item.
+        let response = from_result(
+            "resp_icn_99",
+            0,
+            "local-model",
+            &adapted.projection,
+            &output,
+            &completion,
+        )
+        .expect("normal compaction succeeds");
+        assert_eq!(response.status, "completed");
+        assert_eq!(response.output.len(), 1);
+        let emitted = serde_json::to_value(&response.output[0]).unwrap();
+        assert_eq!(emitted["type"], "compaction");
+        assert_eq!(emitted["id"], "cmp_icn_99");
+        let encrypted = emitted["encrypted_content"].as_str().unwrap();
+        assert!(encrypted.starts_with(LOCAL_COMPACTION_PREFIX));
+
+        // Streaming suppresses text/reasoning deltas and emits added -> done -> completed.
+        let (tx, rx) = mpsc::channel(16);
+        let (concluded_tx, concluded_rx) = oneshot::channel();
+        let mut projector = StreamProjector::new(
+            "resp_icn_99".into(),
+            0,
+            "local-model".into(),
+            tx,
+            adapted.projection.clone(),
+            concluded_tx,
+        );
+        assert!(projector.created().await.is_ok());
+        assert!(projector.in_progress().await.is_ok());
+        assert!(
+            projector
+                .observe(OutputEvent::ReasoningDelta("thinking".into()))
+                .await
+                .is_ok()
+        );
+        assert!(
+            projector
+                .observe(OutputEvent::TextDelta(
+                    "Session summary: STAGE_NAME is ALPHA_42.".into(),
+                ))
+                .await
+                .is_ok()
+        );
+        assert!(projector.finish(&completion).await.is_ok());
+        let concluded = concluded_rx.await.unwrap();
+        assert_eq!(concluded.len(), 1);
+        assert_eq!(concluded[0]["type"], "compaction");
+
+        let mut events = ResponseEvents::new(rx);
+        let mut event_types = Vec::new();
+        while let Some(event) = events.recv().await {
+            event_types.push(event["type"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(
+            event_types,
+            [
+                "response.created",
+                "response.in_progress",
+                "response.output_item.added",
+                "response.output_item.done",
+                "response.completed",
+            ]
+        );
+
+        // Replay closure: local compaction item + foreign opaque compaction item.
+        let replay: ResponseCreateRequest = serde_json::from_value(serde_json::json!({
+            "model": "local-model",
+            "input": [
+                emitted,
+                { "type": "compaction_summary", "encrypted_content": "foreign_opaque_ciphertext" },
+                { "role": "user", "content": "What was STAGE_NAME?" }
+            ]
+        }))
+        .unwrap();
+        let replayed = adapt(replay).unwrap_or_else(|error| panic!("{}", error.body.message));
+        assert!(!replayed.projection.compaction);
+        let entries = replayed.request.input.conversation.entries();
+        assert_eq!(entries.len(), 2);
+        let Entry::User(parts) = &entries[0] else {
+            panic!("replayed compaction item must become a user summary entry");
+        };
+        assert!(matches!(
+            parts.as_slice(),
+            [UserPart::Text(text)]
+                if text.contains("<conversation_summary>")
+                    && text.contains("STAGE_NAME is ALPHA_42")
+        ));
+
+        // WebSocket history resets to the compaction output so follow-ups do not re-trigger.
+        let mut history = WebsocketHistory::default();
+        history.record(
+            "resp_icn_99".into(),
+            vec![
+                serde_json::json!({ "role": "user", "content": "old turn" }),
+                serde_json::json!({ "type": "compaction_trigger" }),
+            ],
+            concluded,
+        );
+        let next = history
+            .resolve(serde_json::json!({
+                "type": "response.create",
+                "model": "local-model",
+                "previous_response_id": "resp_icn_99",
+                "input": [{ "role": "user", "content": "continue" }]
+            }))
+            .unwrap();
+        assert_eq!(next.input.len(), 2);
+        assert_eq!(next.input[0]["type"], "compaction");
+        assert_eq!(next.input[1]["role"], "user");
+    }
+
+    fn compaction_projection() -> ResponseProjection {
+        let request: ResponseCreateRequest = serde_json::from_value(serde_json::json!({
+            "model": "local-model",
+            "max_output_tokens": 32,
+            "input": [
+                { "role": "user", "content": "Remember token OMEGA_9." },
+                { "type": "compaction_trigger" }
+            ]
+        }))
+        .unwrap();
+        let adapted = adapt(request).unwrap_or_else(|error| panic!("{}", error.body.message));
+        assert!(adapted.projection.compaction);
+        adapted.projection
+    }
+
+    #[tokio::test]
+    async fn compaction_output_limit_mid_summary_returns_incomplete_with_empty_output() {
+        use magnitude_chat::output::{GenerationTimings, TokenUsage};
+
+        let projection = compaction_projection();
+        let completion = Completion {
+            usage: TokenUsage {
+                input_tokens: 120,
+                cached_input_tokens: 40,
+                output_tokens: 32,
+                reasoning_output_tokens: 12,
+            },
+            termination: Termination::OutputLimit,
+            timings: GenerationTimings::default(),
+        };
+        let output = Output {
+            reasoning: Some("thinking".into()),
+            text: Some("Partial summary cut off mid-sent".into()),
+            tool_calls: Vec::new(),
+        };
+
+        // Non-streaming: incomplete, empty output, accurate usage, no compaction item.
+        let response = from_result(
+            "resp_icn_trunc",
+            0,
+            "local-model",
+            &projection,
+            &output,
+            &completion,
+        )
+        .expect("output limit returns incomplete response object");
+        assert_eq!(response.status, "incomplete");
+        assert_eq!(
+            response.incomplete_details.as_ref().map(|d| d.reason),
+            Some("max_output_tokens")
+        );
+        assert!(response.output.is_empty());
+        assert_eq!(response.usage.input_tokens, 120);
+        assert_eq!(response.usage.output_tokens, 32);
+        assert_eq!(response.usage.output_tokens_details.reasoning_tokens, 12);
+
+        // Streaming: response.incomplete, empty output, no compaction item, concluded dropped.
+        let (tx, rx) = mpsc::channel(16);
+        let (concluded_tx, concluded_rx) = oneshot::channel();
+        let mut projector = StreamProjector::new(
+            "resp_icn_trunc".into(),
+            0,
+            "local-model".into(),
+            tx,
+            projection,
+            concluded_tx,
+        );
+        assert!(projector.created().await.is_ok());
+        assert!(projector.in_progress().await.is_ok());
+        assert!(
+            projector
+                .observe(OutputEvent::TextDelta("Partial summary cut off mid-sent".into()))
+                .await
+                .is_ok()
+        );
+        assert!(projector.finish(&completion).await.is_ok());
+        assert!(
+            concluded_rx.await.is_err(),
+            "incomplete compaction must drop concluded sender"
+        );
+
+        let mut events = ResponseEvents::new(rx);
+        let mut collected = Vec::new();
+        while let Some(event) = events.recv().await {
+            collected.push(event);
+        }
+        let types: Vec<&str> = collected
+            .iter()
+            .map(|e| e["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            types,
+            ["response.created", "response.in_progress", "response.incomplete"]
+        );
+        let last = collected.last().unwrap();
+        assert_eq!(last["response"]["status"], "incomplete");
+        assert_eq!(
+            last["response"]["incomplete_details"]["reason"],
+            "max_output_tokens"
+        );
+        assert_eq!(last["response"]["output"], serde_json::json!([]));
+        assert_eq!(last["response"]["usage"]["output_tokens"], 32);
+    }
+
+    #[tokio::test]
+    async fn compaction_output_limit_inside_think_never_leaks_cot() {
+        use magnitude_chat::output::{GenerationTimings, TokenUsage};
+
+        let projection = compaction_projection();
+        let secret_cot = "INTERNAL_CHAIN_OF_THOUGHT_SECRET_42";
+        let completion = Completion {
+            usage: TokenUsage {
+                input_tokens: 100,
+                cached_input_tokens: 0,
+                output_tokens: 32,
+                reasoning_output_tokens: 32,
+            },
+            termination: Termination::OutputLimit,
+            timings: GenerationTimings::default(),
+        };
+        let output = Output {
+            reasoning: Some(secret_cot.into()),
+            text: None,
+            tool_calls: Vec::new(),
+        };
+
+        let response = from_result(
+            "resp_icn_cot",
+            0,
+            "local-model",
+            &projection,
+            &output,
+            &completion,
+        )
+        .expect("output limit inside think returns incomplete response object");
+        assert_eq!(response.status, "incomplete");
+        assert_eq!(
+            response.incomplete_details.as_ref().map(|d| d.reason),
+            Some("max_output_tokens")
+        );
+        assert!(response.output.is_empty());
+        let wire = serde_json::to_string(&response).unwrap();
+        assert!(!wire.contains(secret_cot));
+        assert!(!wire.contains(LOCAL_COMPACTION_PREFIX));
+
+        let (tx, rx) = mpsc::channel(16);
+        let (concluded_tx, concluded_rx) = oneshot::channel();
+        let mut projector = StreamProjector::new(
+            "resp_icn_cot".into(),
+            0,
+            "local-model".into(),
+            tx,
+            projection,
+            concluded_tx,
+        );
+        assert!(projector.created().await.is_ok());
+        assert!(projector.in_progress().await.is_ok());
+        assert!(
+            projector
+                .observe(OutputEvent::ReasoningDelta(secret_cot.into()))
+                .await
+                .is_ok()
+        );
+        assert!(projector.finish(&completion).await.is_ok());
+        assert!(concluded_rx.await.is_err());
+
+        let mut events = ResponseEvents::new(rx);
+        let mut collected = Vec::new();
+        while let Some(event) = events.recv().await {
+            let serialized = event.to_string();
+            assert!(!serialized.contains(secret_cot));
+            assert!(!serialized.contains(LOCAL_COMPACTION_PREFIX));
+            collected.push(event);
+        }
+        assert_eq!(collected.last().unwrap()["type"], "response.incomplete");
+        assert_eq!(
+            collected.last().unwrap()["response"]["output"],
+            serde_json::json!([])
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_natural_without_summary_text_fails_with_empty_compaction_summary() {
+        use magnitude_chat::output::{GenerationTimings, TokenUsage};
+
+        let projection = compaction_projection();
+        let completion = Completion {
+            usage: TokenUsage::default(),
+            termination: Termination::Natural,
+            timings: GenerationTimings::default(),
+        };
+
+        for (label, text, reasoning) in [
+            ("reasoning_only", None, Some("private thoughts".to_owned())),
+            ("whitespace_only", Some("  \n\t ".to_owned()), Some("private thoughts".to_owned())),
+            ("completely_empty", None, None),
+        ] {
+            let output = Output {
+                reasoning: reasoning.clone(),
+                text: text.clone(),
+                tool_calls: Vec::new(),
+            };
+            let err = from_result(
+                "resp_icn_empty",
+                0,
+                "local-model",
+                &projection,
+                &output,
+                &completion,
+            )
+            .expect_err(&format!("{label}: must fail instead of emitting empty compaction"));
+            assert_eq!(err.status.as_u16(), 500, "{label}");
+            assert_eq!(err.body.code, "empty_compaction_summary", "{label}");
+
+            let (tx, rx) = mpsc::channel(16);
+            let (concluded_tx, concluded_rx) = oneshot::channel();
+            let mut projector = StreamProjector::new(
+                "resp_icn_empty".into(),
+                0,
+                "local-model".into(),
+                tx,
+                projection.clone(),
+                concluded_tx,
+            );
+            assert!(projector.created().await.is_ok());
+            assert!(projector.in_progress().await.is_ok());
+            if let Some(r) = reasoning {
+                assert!(projector.observe(OutputEvent::ReasoningDelta(r)).await.is_ok());
+            }
+            if let Some(t) = text {
+                assert!(projector.observe(OutputEvent::TextDelta(t)).await.is_ok());
+            }
+            assert!(projector.finish(&completion).await.is_ok());
+            assert!(
+                concluded_rx.await.is_err(),
+                "{label}: failed compaction must drop concluded sender"
+            );
+
+            let mut events = ResponseEvents::new(rx);
+            let mut collected = Vec::new();
+            while let Some(event) = events.recv().await {
+                assert!(!event.to_string().contains(LOCAL_COMPACTION_PREFIX));
+                collected.push(event);
+            }
+            let last = collected.last().unwrap();
+            assert_eq!(last["type"], "response.failed", "{label}");
+            assert_eq!(last["response"]["status"], "failed", "{label}");
+            assert_eq!(
+                last["response"]["error"]["code"], "empty_compaction_summary",
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn websocket_history_stays_uncorrupted_after_incomplete_compaction() {
+        let mut history = WebsocketHistory::default();
+        let initial = history
+            .resolve(serde_json::json!({
+                "type": "response.create",
+                "model": "local-model",
+                "input": [{ "role": "user", "content": "hello" }]
+            }))
+            .unwrap();
+        history.record(
+            "resp-1".to_owned(),
+            initial.input,
+            vec![serde_json::json!({
+                "type": "message",
+                "id": "msg_1",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "hi", "annotations": [] }]
+            })],
+        );
+
+        // Simulated incomplete compaction on WS: `concluded` channel closes -> evict("resp-1").
+        let compact = history
+            .resolve(serde_json::json!({
+                "type": "response.create",
+                "model": "local-model",
+                "previous_response_id": "resp-1",
+                "input": [{ "type": "compaction_trigger" }]
+            }))
+            .unwrap();
+        assert_eq!(compact.previous.as_deref(), Some("resp-1"));
+        history.evict(compact.previous.as_deref());
+        assert!(history.latest.is_none());
+
+        // Defense-in-depth: even if `record()` is called with a `compaction_trigger` input and
+        // non-compaction output (e.g. `generate: false` warmup), `self.latest` never retains an
+        // unresolved `compaction_trigger`.
+        history.record("resp-2".to_owned(), compact.input, Vec::new());
+        assert!(history.latest.is_none());
+        let Err(err) = history.resolve(serde_json::json!({
+            "type": "response.create",
+            "model": "local-model",
+            "previous_response_id": "resp-2",
+            "input": [{ "role": "user", "content": "follow up" }]
+        })) else {
+            panic!("unresolved compaction_trigger must never be recorded as reusable history");
+        };
+        assert_eq!(err.body.code, "previous_response_not_found");
     }
 }

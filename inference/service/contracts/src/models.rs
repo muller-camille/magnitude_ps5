@@ -16,7 +16,9 @@ pub use schema::{
     AddedModel, AssessmentEnvironmentId, AttachedDrafter, AttachedDrafterState, CandidateDrafter,
     CandidateFile, CandidateInspection, CandidateInspectionEvent, CandidateInspectionPhase,
     CandidateInspectionProgress, CandidateInspectionRequest, CandidateSource, CandidateVersion,
-    CandidateVersionProgress, ColdExperts, DrafterAttachment, DrafterCandidate,
+    CandidateVersionProgress, ColdExperts, ContextAttachment, ContextCandidatesRequest,
+    ContextCandidatesResponse, ContextChoice, ContextDrafterEffect, ContextRungPreview,
+    DrafterAttachment, DrafterCandidate,
     DrafterCandidatesRequest, DrafterCandidatesResponse, DrafterCategory, DrafterChoice,
     DrafterLineage, DrafterPruning, DrafterReference, DrafterVerdict, DrafterWithheldReason,
     EffectiveModel,
@@ -26,7 +28,7 @@ pub use schema::{
     LocalModelFile, LocalModelHash, LocalModelLabel, LocalModelOrigin, LocalModelPart,
     LocalModelRemoval, LocalModelState, LocalModelsConfiguration, LocalModelsResponse,
     MeasurementPhase, MeasurementProgress, MeasurementState, MemoryAssessment, MemoryBreakdown,
-    MemoryShortage, ModelAssessment, ModelAssessmentDomainSnapshot, ModelAssessmentEntry,
+    MemoryShortage, MemoryShortageDomain, ModelAssessment, ModelAssessmentDomainSnapshot, ModelAssessmentEntry,
     ModelAssessmentEntryState, ModelAssessmentId, ModelAssessmentProfile, ModelAssessmentSubject,
     ModelAssessmentsSnapshot, ModelBundleInput, ModelCandidate, ModelCapabilities, ModelDeveloper,
     ModelDownload, ModelDownloadId, ModelDownloadState, ModelDownloadsResponse, ModelFailure,
@@ -34,16 +36,18 @@ pub use schema::{
     ModelFingerprint, ModelId, ModelInstallation, ModelInstallationOwnership, ModelInstance,
     ModelInstanceAllocation, ModelInstanceFailure, ModelInstanceId, ModelInstanceLifecycle,
     ModelInstanceMemoryDomain, ModelInstancesInvalidation, ModelInstancesSnapshot, ModelLoadDevice,
-    ModelLoadPlan, ModelLoadStage, ModelMetadata, ModelOptimizationProgress,
+    ModelLoadPlan, ModelLoadStage, ModelMeshPlacement, ModelMetadata, ModelOptimizationProgress,
     ModelOptimizationStage, ModelPackage, ModelPackageId, ModelPackageInstallationOrigin,
     ModelPackageOperand, ModelPackageProperties, ModelPackageSource, ModelParameterization,
     ModelPerformance, ModelPlacement, ModelReasoningCapabilities, ModelReleaseDate,
     ModelReleaseReason, ModelResidency, ModelRoot, ModelRootKind, ModelServingConfiguration,
     ModelStoppingAllocation, ModelStreamingStatus, PackageValidation, PerformanceEvidence,
     ProjectorVerdict, PromptGroupPlaces, ReadyModel, ResolvedModelInstallation,
-    ServableModelBundle, ServingProfile, SpeculativeDraftSource, SpeculativeDraftSourceInput,
+    SamplingAttachment, SamplingParameters, ServableModelBundle, ServingProfile,
+    SpeculativeDraftSource, SpeculativeDraftSourceInput,
     SpeculativeMethod, StartModelDownloadRequest, StartModelDownloadResponse, StreamedBank,
     StreamingHostStatus, StreamingResize, StreamingTableStatus, StreamingTierStatus,
+    TightFitContext,
     UnrecognizedUnsupportedReason, UnsupportedLocalModel, WeightTypeCount,
 };
 
@@ -296,6 +300,19 @@ mod schema {
         },
     }
 
+    /// Which memory domain could not admit a model load.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum MemoryShortageDomain {
+        /// Dedicated GPU memory (VRAM).
+        GpuMemory,
+        /// Host system RAM (or unified memory).
+        SystemMemory,
+        /// Local storage volume.
+        Storage,
+    }
+
     /// Why a model that fits the machine could not be given its memory.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,6 +325,9 @@ mod schema {
         Blocked {
             required_bytes: u64,
             available_bytes: u64,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            domain: Option<MemoryShortageDomain>,
         },
     }
 
@@ -328,8 +348,15 @@ mod schema {
         },
         Ready {
             allocation: ModelInstanceAllocation,
-            /// The device the worker opened and serves on.
+            /// The primary device the worker opened and serves on (rank 0 for multi-GPU).
             device: ModelLoadDevice,
+            /// All active devices the worker opened and serves on, in rank order.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            devices: Vec<ModelLoadDevice>,
+            /// Multi-GPU placement summary when assessed or loaded on a multi-GPU host.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            mesh: Option<ModelMeshPlacement>,
         },
         #[serde(rename_all = "camelCase")]
         Stopping {
@@ -1071,14 +1098,10 @@ mod schema {
         /// The model does not fit this computer with its automatic drafter (or does not fit
         /// plain).
         DoesNotFit,
-        /// Measured decode-speed estimates show the drafter does not improve decode speed enough
-        /// on this machine to justify its memory, download, or context-tier cost.
-        NotFasterOnThisMachine,
     }
 
     /// One drafter a model may use. `automatic` says whether automatic choice may take it: the engine
-    /// binds it, the user didn't enter it, with it the model still fits when it fits without one, and
-    /// when measured decode speeds are available it meaningfully speeds up decoding on this machine.
+    /// binds it, the user didn't enter it, and with it the model still fits when it fits without one.
     /// `withheld_reason` names why an eligible bound candidate was not marked `automatic`.
     /// The first automatic candidate, in order, is the preselected drafter.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -1146,6 +1169,118 @@ mod schema {
         pub drafter: DrafterChoice,
     }
 
+    /// A model's configured serving context: automatic (largest fitting rung at or above 32K) or a
+    /// fixed rung on the model's context ladder.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum ContextChoice {
+        #[default]
+        Auto,
+        Fixed {
+            tokens: u32,
+        },
+    }
+
+    impl ContextChoice {
+        pub fn is_auto(&self) -> bool {
+            matches!(self, Self::Auto)
+        }
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ContextAttachment {
+        pub model_id: ModelId,
+        pub context: ContextChoice,
+    }
+
+    /// Per-model default sampling parameters applied by local inference APIs when a request omits them.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct SamplingParameters {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub temperature: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub top_p: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub top_k: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub min_p: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub repetition_penalty: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub presence_penalty: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub frequency_penalty: Option<f32>,
+    }
+
+    impl SamplingParameters {
+        /// Validate every present field against the engine's sampling bounds.
+        pub fn validate(&self) -> Result<(), &'static str> {
+            let finite_in = |value: f32, range: std::ops::RangeInclusive<f32>| {
+                value.is_finite() && range.contains(&value)
+            };
+            if let Some(temperature) = self.temperature
+                && !finite_in(temperature, 0.0..=2.0)
+            {
+                return Err("temperature must be finite and between 0 and 2");
+            }
+            if let Some(top_p) = self.top_p
+                && (!finite_in(top_p, 0.0..=1.0) || top_p == 0.0)
+            {
+                return Err("top_p must be finite, greater than 0 and at most 1");
+            }
+            if let Some(top_k) = self.top_k
+                && top_k > 1 << 24
+            {
+                return Err("top_k exceeds the supported range");
+            }
+            if let Some(min_p) = self.min_p
+                && !finite_in(min_p, 0.0..=1.0)
+            {
+                return Err("min_p must be finite and between 0 and 1");
+            }
+            if let Some(repetition_penalty) = self.repetition_penalty
+                && (!repetition_penalty.is_finite() || repetition_penalty <= 0.0)
+            {
+                return Err("repetition_penalty must be finite and positive");
+            }
+            if let Some(presence_penalty) = self.presence_penalty
+                && !finite_in(presence_penalty, -2.0..=2.0)
+            {
+                return Err(
+                    "presence_penalty and frequency_penalty must be finite and between -2 and 2",
+                );
+            }
+            if let Some(frequency_penalty) = self.frequency_penalty
+                && !finite_in(frequency_penalty, -2.0..=2.0)
+            {
+                return Err(
+                    "presence_penalty and frequency_penalty must be finite and between -2 and 2",
+                );
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct SamplingAttachment {
+        pub model_id: ModelId,
+        pub sampling: SamplingParameters,
+    }
+
     /// A model on this computer (added via Magnitude or found in an external location).
     /// `drafter_pending`: its drafter choice is automatic and its automatic drafter isn't worked out
     /// yet, so it has no drafter for now rather than none. `drafter_withheld`: its drafter choice is
@@ -1191,6 +1326,8 @@ mod schema {
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
         pub license: Option<String>,
         pub profile: ServingProfile,
+        #[serde(default)]
+        pub context_choice: ContextChoice,
         pub state: LocalModelState,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
@@ -1289,13 +1426,17 @@ mod schema {
     /// The whole local-models configuration ACN owns and hands to ICN, at spawn and after every
     /// change. Applying it is idempotent.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     pub struct LocalModelsConfiguration {
         pub roots: Vec<ModelRoot>,
         pub added: Vec<AddedModel>,
         pub hidden: Vec<ModelId>,
         pub drafters: Vec<DrafterAttachment>,
+        #[serde(default)]
+        pub contexts: Vec<ContextAttachment>,
+        #[serde(default)]
+        pub sampling: Vec<SamplingAttachment>,
     }
 
     /// Files not yet added: a Hugging Face repository at a commit, or a local directory.
@@ -1342,6 +1483,8 @@ mod schema {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
         pub drafter: Option<CandidateDrafter>,
+        #[serde(default, skip_serializing_if = "ContextChoice::is_auto")]
+        pub context: ContextChoice,
     }
 
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -1485,6 +1628,63 @@ mod schema {
     }
 
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum ContextCandidatesRequest {
+        Candidate {
+            candidate: ModelCandidate,
+        },
+        #[serde(rename_all = "camelCase")]
+        Model {
+            model_id: ModelId,
+        },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum ContextDrafterEffect {
+        Unlocks { method: SpeculativeMethod },
+        Withholds { method: SpeculativeMethod },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ContextRungPreview {
+        pub tokens: u32,
+        pub is_native: bool,
+        pub fits: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub shortfall_bytes: Option<u64>,
+        pub memory_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub placement: Option<ModelPlacement>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub residency: Option<ModelResidency>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub drafter_effect: Option<ContextDrafterEffect>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ContextCandidatesResponse {
+        pub native_limit: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub auto_rung: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub auto_shortfall_bytes: Option<u64>,
+        pub rungs: Vec<ContextRungPreview>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
     pub enum ModelOptimizationStage {
@@ -1548,6 +1748,8 @@ mod schema {
     pub struct ModelAssessmentProfile {
         pub profile: ServingProfile,
         pub performance_context_tokens: Vec<u32>,
+        #[serde(default, skip_serializing_if = "ContextChoice::is_auto")]
+        pub context_choice: ContextChoice,
     }
 
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -1585,14 +1787,37 @@ mod schema {
     /// rows of tables read by row (an embedding) that host RAM has no room to cache beside the model,
     /// which each token looks up a few rows of on disk. What it holds beside its weights is its memory
     /// breakdown's.
+    /// Multi-GPU placement details for an assessed or loaded model.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelMeshPlacement {
+        pub gpu_count: u32,
+        #[serde(default)]
+        pub devices: Vec<crate::HardwareDeviceId>,
+        #[serde(default)]
+        pub split_percents: Vec<u8>,
+        #[serde(default)]
+        pub gpu_split_bytes: Vec<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub interconnect: Option<crate::HardwareInterconnect>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub single_gpu_reason: Option<String>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     pub struct ModelPlacement {
         pub device_bytes: u64,
         pub host_bytes: u64,
         pub disk_bytes: u64,
         pub lookup_disk_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub mesh: Option<ModelMeshPlacement>,
     }
 
     /// An estimated decode speed at one context depth, in tokens per second per conversation, from
@@ -1719,6 +1944,17 @@ mod schema {
         Failed { retry_at: u64 },
     }
 
+    /// The highest context rung below 32K at which an otherwise `DoesNotFit` model still fits.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct TightFitContext {
+        pub tokens: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub estimated_tokens_per_second: Option<f64>,
+    }
+
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[serde(tag = "_tag", rename_all = "PascalCase")]
@@ -1750,6 +1986,9 @@ mod schema {
             deficit_bytes: u64,
             projector: ProjectorVerdict,
             drafter: DrafterVerdict,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            tight_fit_context: Option<TightFitContext>,
         },
         /// The engine cannot execute a custom model, with every reason it found. A catalog model is
         /// never unsupported: the pool drops a catalog target the engine cannot execute as a release
@@ -1777,6 +2016,8 @@ mod schema {
             fingerprint: Option<ModelFingerprint>,
             #[serde(default)]
             drafter_withheld: bool,
+            #[serde(default)]
+            context_choice: ContextChoice,
             #[serde(default, skip_serializing_if = "Option::is_none")]
             #[cfg_attr(feature = "openapi", schema(nullable = false))]
             drafter_withheld_reason: Option<DrafterWithheldReason>,
@@ -1916,6 +2157,8 @@ mod schema {
         /// dedicated VRAM). It excludes future context growth, which is claimed as history grows.
         pub required_memory_bytes: u64,
         pub device: ModelLoadDevice,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub devices: Vec<ModelLoadDevice>,
     }
 
     /// The execution device a model load uses.
@@ -3134,6 +3377,10 @@ pub trait ModelCandidates: Send + Sync + 'static {
         &self,
         request: DrafterCandidatesRequest,
     ) -> BoxFuture<'_, Result<DrafterCandidatesResponse, InventoryError>>;
+    fn contexts(
+        &self,
+        request: ContextCandidatesRequest,
+    ) -> BoxFuture<'_, Result<ContextCandidatesResponse, InventoryError>>;
     fn assess_candidate(
         &self,
         candidate: ModelCandidate,
@@ -3378,6 +3625,12 @@ mod custom_model_wire_tests {
                         }
                     }
                 }
+            ],
+            "sampling": [
+                {
+                    "modelId": "hf:owner/repo/model-Q4_K_M.gguf",
+                    "sampling": { "temperature": 0.7, "repetitionPenalty": 1.15 }
+                }
             ]
         }))
         .expect("deserialize configuration");
@@ -3386,6 +3639,13 @@ mod custom_model_wire_tests {
             configuration.added[0].model_id().as_str(),
             "hf:owner/repo/model-Q4_K_M.gguf"
         );
+        assert_eq!(configuration.sampling.len(), 1);
+        assert_eq!(configuration.sampling[0].sampling.temperature, Some(0.7));
+        assert_eq!(
+            configuration.sampling[0].sampling.repetition_penalty,
+            Some(1.15)
+        );
+        assert!(configuration.sampling[0].sampling.validate().is_ok());
         let encoded = serde_json::to_value(&configuration).expect("serialize");
         assert_eq!(
             serde_json::from_value::<LocalModelsConfiguration>(encoded).expect("round trip"),
@@ -3454,10 +3714,6 @@ mod custom_model_wire_tests {
             serde_json::to_value(DrafterWithheldReason::DoesNotFit).expect("serialize"),
             json!("DoesNotFit")
         );
-        assert_eq!(
-            serde_json::to_value(DrafterWithheldReason::NotFasterOnThisMachine).expect("serialize"),
-            json!("NotFasterOnThisMachine")
-        );
         let candidate = DrafterCandidate {
             category: DrafterCategory::CuratedDrafter,
             reference: DrafterReference::Embedded,
@@ -3470,12 +3726,12 @@ mod custom_model_wire_tests {
                 memory_bytes: 790_000_000,
             },
             automatic: false,
-            withheld_reason: Some(DrafterWithheldReason::NotFasterOnThisMachine),
+            withheld_reason: Some(DrafterWithheldReason::DoesNotFit),
             on_this_computer: false,
             method: Some(SpeculativeMethod::DFlash2),
         };
         let encoded = serde_json::to_value(&candidate).expect("serialize candidate");
-        assert_eq!(encoded["withheldReason"], "NotFasterOnThisMachine");
+        assert_eq!(encoded["withheldReason"], "DoesNotFit");
         assert_eq!(
             serde_json::from_value::<DrafterCandidate>(encoded).expect("round trip"),
             candidate

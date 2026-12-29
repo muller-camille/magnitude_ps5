@@ -471,11 +471,10 @@ impl Former {
             ),
             (Self::Cuda { release, .. }, Configuration::Cuda { architecture }) => (
                 "cuda",
-                seismic_cuda::toolchain::material(&seismic_cuda::nvrtc::Formation {
-                    release: *release,
+                seismic_cuda::toolchain::material(&seismic_cuda::nvrtc::Formation::cubin(
+                    *release,
                     architecture,
-                    options: seismic_cuda::nvrtc::COMPILE_OPTIONS,
-                }),
+                )),
             ),
             #[cfg(target_os = "macos")]
             (
@@ -950,8 +949,8 @@ impl<'m> Subject<'m> {
             .expect("a subject's entry has a native implementation")
     }
 
-    /// [`NativeImplementation::search_statics`] of `implementation`, once per
-    /// `fixed`.
+    /// [`NativeImplementation::search_statics`] of `implementation` on the
+    /// backend's floor, once per `fixed`.
     fn statics(
         &self,
         implementation: &'m NativeImplementation,
@@ -969,8 +968,9 @@ impl<'m> Subject<'m> {
             .entry((Bound::of(implementation), key))
             .or_insert_with(|| {
                 implementation
+                    .at_device(&seismic_lang::device::BackendFloor(implementation.backend))
                     .search_statics(fixed)
-                    .expect("an implementation at bindings reads no element")
+                    .expect("an implementation at bindings on a device reads no element")
             })
             .clone()
     }
@@ -2175,6 +2175,8 @@ fn form_values(
     let mut settled = vec![false; values.len()];
     let mut failed = vec![false; values.len()];
     let mut rows: Vec<(usize, Row)> = Vec::new();
+    let on_device =
+        implementation.at_device(&seismic_lang::device::BackendFloor(implementation.backend));
     for (index, form) in values.iter().enumerate() {
         let specialization = search
             .kept
@@ -2182,17 +2184,13 @@ fn form_values(
             .chain(rows.iter().map(|(_, row)| row))
             .map(|row| &row.specialization)
             .find(|specialization| {
-                holds(specialization, *form)
-                    && implementation
-                        .at_device(&seismic_lang::device::BackendFloor(implementation.backend))
-                        .validate(specialization)
-                        .is_ok()
+                holds(specialization, *form) && on_device.validate(specialization).is_ok()
             })
             .cloned()
             .or_else(|| {
-                implementation
+                on_device
                     .search_form(form.0, form.1, form.2)
-                    .expect("an implementation at bindings reads no element")
+                    .expect("an implementation at bindings on a device reads no element")
             });
         let Some(specialization) = specialization else {
             continue;
@@ -2561,13 +2559,53 @@ pub fn form_requests(
     requests: &[Request],
     progress: &Progress,
 ) -> Vec<Result<(), RequestFailure>> {
+    let configurations: Vec<Configuration> = match toolchain.former.base() {
+        Configuration::Vulkan(facts) => [false, true]
+            .into_iter()
+            .map(|maximal_reconvergence| {
+                Configuration::Vulkan(seismic_vulkan::FormationTarget {
+                    maximal_reconvergence,
+                    ..facts
+                })
+            })
+            .collect(),
+        base => vec![base],
+    };
+    form_requests_on(module, toolchain, forming, requests, &configurations, progress)
+}
+
+/// Like [`form_requests`], but forms each request across every base device
+/// configuration of `toolchain` (on Vulkan: Wave32/Wave64, `MATRIX=0/1`,
+/// `MAXIMAL_RECONVERGENCE=0/1`).
+pub fn form_requests_on_bases(
+    module: &CheckedModule,
+    toolchain: &Toolchain,
+    forming: &dyn Forming,
+    requests: &[Request],
+    progress: &Progress,
+) -> Vec<Result<(), RequestFailure>> {
+    let configurations = toolchain.former.bases();
+    form_requests_on(module, toolchain, forming, requests, &configurations, progress)
+}
+
+/// Like [`form_requests`], forming each request across the explicit
+/// `configurations` (e.g. a non-floor Vulkan [`seismic_vulkan::FormationTarget`]
+/// such as Wave64 without `shaderFloat16`).
+pub fn form_requests_on(
+    module: &CheckedModule,
+    toolchain: &Toolchain,
+    forming: &dyn Forming,
+    requests: &[Request],
+    configurations: &[Configuration],
+    progress: &Progress,
+) -> Vec<Result<(), RequestFailure>> {
     let forms = Forms {
         former: &toolchain.former,
         forming,
     };
     progress.begin(requests.len());
     in_parallel(requests, |request| {
-        let formed = form_request(module, forms, request);
+        let formed = form_request(module, forms, request, configurations);
         progress.advance();
         formed
     })
@@ -2577,6 +2615,7 @@ fn form_request(
     module: &CheckedModule,
     forms: Forms<'_>,
     request: &Request,
+    configurations: &[Configuration],
 ) -> Result<(), RequestFailure> {
     let info = module
         .entries()
@@ -2591,19 +2630,7 @@ fn form_request(
         &request.statics,
     )
     .map_err(|error| RequestFailure::Inadmissible(error.to_string()))?;
-    let configurations: Vec<Configuration> = match forms.former.base() {
-        Configuration::Vulkan(facts) => [false, true]
-            .into_iter()
-            .map(|maximal_reconvergence| {
-                Configuration::Vulkan(seismic_vulkan::FormationTarget {
-                    maximal_reconvergence,
-                    ..facts
-                })
-            })
-            .collect(),
-        base => vec![base],
-    };
-    for configuration in configurations {
+    for &configuration in configurations {
         let row = Row {
             bindings: request.bindings.clone(),
             specialization: specialization.clone(),

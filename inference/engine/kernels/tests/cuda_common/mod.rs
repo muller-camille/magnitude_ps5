@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 
 use magnitude_kernels::dense_expand;
-use seismic::{BackendName, Device, Element, Layout, NativeSpecialization, OperandRecipe, Tensor};
+use seismic::{BackendName, Device, Element, Layout, NativeSpecialization, Tensor};
 use seismic_lang::registry::bf16_round;
 
 /// The CUDA device, opened as every native test opens its devices
@@ -281,6 +281,7 @@ pub const DENSE_PAIR_GEMM: usize = 4;
 pub struct Mapping {
     pub ksplit: u64,
     pub int8: u64,
+    pub k64: u64,
     pub rotate: u64,
     pub residency: u64,
     pub split: u64,
@@ -293,6 +294,7 @@ impl Mapping {
     pub fn params(self, spec: seismic::NativeSpecialization) -> seismic::NativeSpecialization {
         spec.with_param("KSPLIT", self.ksplit)
             .with_param("INT8", self.int8)
+            .with_param("K64", self.k64)
     }
     /// Shared producer/GEMV/small-GEMM/large-GEMM schedule: arithmetic
     /// representation is independent of the row tile chosen by the schedule,
@@ -302,6 +304,7 @@ impl Mapping {
         spec: seismic::NativeSpecialization,
     ) -> seismic::NativeSpecialization {
         spec.with_param("INT8", self.int8)
+            .with_param("K64", self.k64)
             .with_param("OPERAND", 0)
             .with_param("KSPLIT", self.ksplit)
             .with_param("STAGING", 0)
@@ -321,6 +324,36 @@ impl Mapping {
             .with_param("STAGING", self.staging)
             .with_launch_param(1, "RESIDENCY", self.residency)
     }
+    /// [`Mapping::single_params`] resolving the `RESIDENCY` (GEMV) and `ROTATE`
+    /// (large GEMM) launch ordinals from `entry` on `device`, so entries with
+    /// extra staging launches (such as `attention_output_rht_stage`) never drift
+    /// out of sync with hardcoded launch indices.
+    pub fn single_params_for<E: seismic::Entry>(
+        self,
+        device: &Device,
+        entry: &seismic::BoundEntry<E>,
+        spec: seismic::NativeSpecialization,
+    ) -> seismic::NativeSpecialization {
+        let offered = entry
+            .offered(device)
+            .unwrap()
+            .expect("the entry has a native implementation at its elements");
+        let ordinal = |param: &str| {
+            offered
+                .launches
+                .iter()
+                .position(|launch| launch.params.iter().any(|p| p.name == param))
+                .unwrap_or_else(|| panic!("{} has no launch declaring parameter `{param}`", E::NAME))
+        };
+        spec.with_param("INT8", self.int8)
+            .with_param("K64", self.k64)
+            .with_param("OPERAND", 0)
+            .with_param("KSPLIT", self.ksplit)
+            .with_param("SPLIT", self.split)
+            .with_param("STAGING", self.staging)
+            .with_launch_param(ordinal("RESIDENCY"), "RESIDENCY", self.residency)
+            .with_launch_param(ordinal("ROTATE"), "ROTATE", self.rotate)
+    }
     /// [`Mapping::single_params`] of the dense pair (`dense_up`,
     /// `dense_output`), whose GEMV launches share one entry-wide KSPLIT.
     pub fn dense_pair_params(
@@ -328,6 +361,7 @@ impl Mapping {
         spec: seismic::NativeSpecialization,
     ) -> seismic::NativeSpecialization {
         spec.with_param("INT8", self.int8)
+            .with_param("K64", self.k64)
             .with_param("OPERAND", 0)
             .with_param("KSPLIT", self.ksplit)
             .with_param("SPLIT", self.split)
@@ -337,7 +371,9 @@ impl Mapping {
     }
     /// Readout head GEMVs read the entry-wide KSPLIT, its GEMM owns ROTATE.
     pub fn head_params(self, spec: seismic::NativeSpecialization) -> seismic::NativeSpecialization {
-        spec.with_param("OPERAND", 0)
+        spec.with_param("INT8", self.int8)
+            .with_param("K64", self.k64)
+            .with_param("OPERAND", 0)
             .with_param("KSPLIT", self.ksplit)
             .with_param("SPLIT", self.split)
             .with_param("STAGING", self.staging)
@@ -352,32 +388,35 @@ impl Mapping {
 }
 
 /// GEMV mappings: the 16-bit decode path (INT8 applies only to the GEMM band,
-/// M > 16, matching `routed.seismic`), at two K splits.
+/// M > 16, matching `routed.seismic`), at two K splits. `split` is 1 so small-K
+/// single-weight entries (`K < 512`, which refuse `SPLIT = 2`) admit them.
 pub const GEMV_MAPPINGS: [Mapping; 2] = [
     Mapping {
         ksplit: 4,
         int8: 0,
+        k64: 0,
         rotate: 2,
         residency: 1,
-        split: 2,
+        split: 1,
         staging: 0,
     },
     Mapping {
         ksplit: 2,
         int8: 0,
+        k64: 0,
         rotate: 2,
         residency: 2,
-        split: 2,
+        split: 1,
         staging: 1,
     },
 ];
-/// GEMM mappings: both operand paths (the large band ignores INT8) and every
-/// loader rotation of the large band (which ignores INT8 and keeps the
-/// arithmetic).
-pub const GEMM_MAPPINGS: [Mapping; 5] = [
+/// GEMM mappings: both operand paths (32-wide and 64-wide INT8) and every
+/// loader rotation of the large band.
+pub const GEMM_MAPPINGS: [Mapping; 6] = [
     Mapping {
         ksplit: 4,
         int8: 0,
+        k64: 0,
         rotate: 2,
         residency: 1,
         split: 2,
@@ -386,6 +425,16 @@ pub const GEMM_MAPPINGS: [Mapping; 5] = [
     Mapping {
         ksplit: 4,
         int8: 1,
+        k64: 0,
+        rotate: 2,
+        residency: 1,
+        split: 2,
+        staging: 1,
+    },
+    Mapping {
+        ksplit: 4,
+        int8: 1,
+        k64: 1,
         rotate: 2,
         residency: 1,
         split: 2,
@@ -394,6 +443,7 @@ pub const GEMM_MAPPINGS: [Mapping; 5] = [
     Mapping {
         ksplit: 4,
         int8: 0,
+        k64: 0,
         rotate: 1,
         residency: 1,
         split: 2,
@@ -402,6 +452,7 @@ pub const GEMM_MAPPINGS: [Mapping; 5] = [
     Mapping {
         ksplit: 4,
         int8: 0,
+        k64: 0,
         rotate: 4,
         residency: 1,
         split: 2,
@@ -411,6 +462,7 @@ pub const GEMM_MAPPINGS: [Mapping; 5] = [
     Mapping {
         ksplit: 4,
         int8: 0,
+        k64: 0,
         rotate: 2,
         residency: 1,
         split: 1,
@@ -442,7 +494,8 @@ pub fn expansion(
                     .with_static("F", f as u64)
                     .with_static("GS", 0)
                     .with_static("US", 0)
-                    .with_static("LB", 0),
+                    .with_static("LB", 0)
+                    .with_static("RHT", 0),
             )
         },
     )
@@ -469,21 +522,31 @@ pub fn admitted(entry: &str, mappings: &[Mapping], admits: impl Fn(Mapping) -> b
     mapped::admitted(entry, mappings.iter().copied(), |mapping| admits(*mapping))
 }
 
-/// INT8 quantization of rows of `k` as the INT8 path forms them, per 32
-/// values by the rule every backend shares (`int8_rule`). Returns the
-/// dequantized rows and each value's half quantization step (d / 2).
-pub fn quantize(x: &[f32], k: usize) -> (Vec<f32>, Vec<f64>) {
+/// INT8 quantization of rows of `k` as the INT8 path forms them, per `group_size`
+/// (32 for `K64 = 0`, 64 for `K64 = 1`) values by the rule every backend shares
+/// (`seismic_native_cpu::quant::quantize_group`). Returns the dequantized rows
+/// and each value's half quantization step (d / 2).
+pub fn quantize_with_group(x: &[f32], k: usize, group_size: usize) -> (Vec<f32>, Vec<f64>) {
     let mut values = vec![0.0; x.len()];
     let mut half_steps = vec![0.0; x.len()];
-    for group in (0..x.len()).step_by(int8_rule::GROUP) {
-        debug_assert_eq!(group % k % int8_rule::GROUP, 0);
-        let (d, codes) = int8_rule::cpu(x[group..group + int8_rule::GROUP].try_into().unwrap());
+    let mut codes = vec![0i8; group_size];
+    for group in (0..x.len()).step_by(group_size) {
+        debug_assert_eq!(group % k % group_size, 0);
+        let d = seismic_native_cpu::quant::quantize_group::<seismic_native_cpu::quant::F32Grid>(
+            &x[group..group + group_size],
+            &mut codes,
+        );
         for (i, code) in codes.iter().enumerate() {
             values[group + i] = d * f32::from(*code);
             half_steps[group + i] = f64::from(d) / 2.0;
         }
     }
     (values, half_steps)
+}
+
+/// INT8 quantization of rows of `k` per 32 values (`K64 = 0`).
+pub fn quantize(x: &[f32], k: usize) -> (Vec<f32>, Vec<f64>) {
+    quantize_with_group(x, k, int8_rule::GROUP)
 }
 
 /// sum_k |w[n, k]| * slack[m, k]: the bound of a projection whose inputs may
@@ -502,20 +565,25 @@ pub fn slack_bound(slack: &[f64], w: &[f64], m: usize, n: usize, k: usize) -> Ve
 
 /// The activation rows (x holds rows of `k`) a mapping's operand path
 /// multiplies over weights of `format` (`None`: dense), and the slack of
-/// each: the recipe's rows of NVFP4 weights (`nvfp4_rows`), exact, which
+/// each: the recipe's rows for weights with a non-`Rounded` operand recipe
+/// (`Nvfp4Rows`, `Nvfp4FourOverSixMae`, `Mxfp8Rows`), exact, which
 /// activation quantization never re-forms; half a quantization step on the
-/// INT8 path, where a tie resolved differently before quantization moves a
-/// value by up to one step; else the rows as they are, exact.
+/// INT8 path (32-wide for `K64 = 0`, 64-wide for `K64 = 1`), where a tie
+/// resolved differently before quantization moves a value by up to one step;
+/// else the rows as they are, exact.
 pub fn operand_rows(
     x: &[f32],
     k: usize,
     mapping: Mapping,
     format: Option<Format>,
 ) -> (Vec<f32>, Vec<f64>) {
-    if format.is_some_and(|format| format.operands == OperandRecipe::Nvfp4Rows) {
-        (nvfp4_rows(x, k), vec![0.0; x.len()])
+    if let Some(recipe) = format
+        .map(|format| format.operands)
+        .filter(|recipe| recipe.transforms_rows())
+    {
+        (operands::recipe_rows(x, k, recipe), vec![0.0; x.len()])
     } else if mapping.quantizes() {
-        quantize(x, k)
+        quantize_with_group(x, k, if mapping.k64 == 1 { 64 } else { int8_rule::GROUP })
     } else {
         (x.to_vec(), vec![0.0; x.len()])
     }
@@ -523,5 +591,4 @@ pub fn operand_rows(
 
 #[path = "../operands/mod.rs"]
 mod operands;
-pub use operands::nvfp4_rows;
 

@@ -2,7 +2,7 @@
 //! footprint credited against it at each reading so that growth is never
 //! read as others' (§3.1).
 
-use super::admission::{AdmitPolicy, Short};
+use super::admission::{AdmitBudget, AdmitPolicy, Short};
 use super::changes::Claiming;
 use super::claims::Claim;
 use super::state::{EntryId, State};
@@ -70,8 +70,11 @@ impl Ledger {
             at: None,
             kind,
             bytes,
+            recurrent_bytes: 0,
             exact_alloc: None,
+            prefix_transfer: (0, 0),
             of: |_| true,
+            budget: AdmitBudget::Store,
             within_boundary: true,
             allow_guarantee: false,
         })?;
@@ -81,6 +84,11 @@ impl Ledger {
 }
 
 impl Grant {
+    /// Bytes currently held by this grant's claim.
+    pub(crate) fn held(&self) -> u64 {
+        self.claim.bytes()
+    }
+
     /// Name the process whose footprint the grant is credited by, from now
     /// (a measurement job's once it is started, this one for a search),
     /// until the grant is released: a measurement job's grant is released

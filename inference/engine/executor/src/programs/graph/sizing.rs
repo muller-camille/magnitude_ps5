@@ -1546,7 +1546,7 @@ pub(crate) struct SizingDraft {
     ports: Vec<SizingPort>,
     nodes: Vec<SizingNode>,
     exports: Vec<WorkflowResultRef>,
-    stores: Vec<(WorkflowResultRef, u32)>,
+    stores: Vec<(WorkflowResultRef, u32, u64)>,
     carries: Vec<OperandCarrySpec>,
     timelines: Vec<(usize, TimelineNode)>,
     timeline_conditions: Vec<(usize, (u32, u64, LaunchEncoding))>,
@@ -1556,23 +1556,32 @@ pub(crate) struct SizingDraft {
 fn contract_error(
     entry: &'static str,
     backend: BackendName,
+    elements: &[(&str, Element)],
     statics: &[&'static str],
     dims: &[(&str, u64)],
     error: ContractError,
 ) -> GraphError {
     match error {
-        ContractError::DomainViolation => GraphError::KernelDomain(KernelDomainViolation {
-            entry,
-            backend,
-            statics: statics
+        ContractError::DomainViolation => {
+            let mut bound_statics: Vec<(String, u64)> = statics
                 .iter()
                 .filter_map(|&name| {
                     dims.iter()
                         .find(|(candidate, _)| *candidate == name)
                         .map(|(_, value)| (name.to_owned(), *value))
                 })
-                .collect(),
-        }),
+                .collect();
+            bound_statics.sort_by(|a, b| a.0.cmp(&b.0));
+            GraphError::KernelDomain(Box::new(KernelDomainViolation {
+                entry,
+                backend,
+                elements: elements
+                    .iter()
+                    .map(|(name, element)| ((*name).to_owned(), element.name().to_owned()))
+                    .collect(),
+                statics: bound_statics,
+            }))
+        }
         ContractError::MissingConditionWord { word, index } => GraphError::Invalid(format!(
             "`{entry}`: launch condition reads `{word}[{index}]`, which was not supplied"
         )),
@@ -1765,7 +1774,7 @@ fn cached_param_spec<E: EntryContract>(
             })
         },
     )
-    .map_err(|error| contract_error(E::NAME, backend, &[], dims, error))
+    .map_err(|error| contract_error(E::NAME, backend, elements, &[], dims, error))
 }
 
 impl SizingDraft {
@@ -1856,9 +1865,9 @@ impl SizingDraft {
                     &heap_dims
                 };
                 let shape = E::contract_node_shape(self.backend)
-                    .map_err(|error| contract_error(E::NAME, self.backend, &[], dims, error))?;
+                    .map_err(|error| contract_error(E::NAME, self.backend, elements, &[], dims, error))?;
                 let scratch_meta = E::contract_scratch_meta(self.backend)
-                    .map_err(|error| contract_error(E::NAME, self.backend, shape.statics, dims, error))?;
+                    .map_err(|error| contract_error(E::NAME, self.backend, elements, shape.statics, dims, error))?;
                 let encoded = E::encode_workflow(args);
                 let activation = elements
                     .iter()
@@ -2005,12 +2014,14 @@ impl SizingDraft {
                         share: node.share,
                     })
                     .collect();
+                let storage_stores: Vec<(WorkflowResultRef, u32)> =
+                    self.stores.iter().map(|&(r, p, _)| (r, p)).collect();
                 CompiledStoragePlan::of(
                     &template_ports,
                     &template_nodes,
                     &links,
                     &self.exports,
-                    &self.stores,
+                    &storage_stores,
                 )
             },
         );
@@ -2156,10 +2167,10 @@ impl SizingDraft {
 
         let expected_exports: Vec<(u32, u32)> =
             self.exports.iter().map(|r| (r.node, r.result)).collect();
-        let expected_stores: Vec<(u32, u32, u32)> = self
+        let expected_stores: Vec<(u32, u32, u32, u64)> = self
             .stores
             .iter()
-            .map(|(r, p)| (r.node, r.result, *p))
+            .map(|&(r, p, offset)| (r.node, r.result, p, offset))
             .collect();
 
         Ok(SizingGroup {
@@ -2240,7 +2251,7 @@ fn eval_concrete_node(
                 }) {
                     return found
                         .clone()
-                        .map_err(|error| contract_error(entry_name, backend, shape.statics, dims, error));
+                        .map_err(|error| contract_error(entry_name, backend, elements, shape.statics, dims, error));
                 }
             }
         }
@@ -2291,7 +2302,7 @@ fn eval_concrete_node(
             };
             match cached_configs {
                 Some(found) => found
-                    .map_err(|error| contract_error(entry_name, backend, shape.statics, dims, error))?,
+                    .map_err(|error| contract_error(entry_name, backend, elements, shape.statics, dims, error))?,
                 None => {
                     let computed = eval_with_device(backend, |dev| {
                         eval_configs(backend, Some(dev), elements, dims)
@@ -2312,7 +2323,7 @@ fn eval_concrete_node(
                         }
                     }
                     computed
-                        .map_err(|error| contract_error(entry_name, backend, shape.statics, dims, error))?
+                        .map_err(|error| contract_error(entry_name, backend, elements, shape.statics, dims, error))?
                 }
             }
         };
@@ -2338,7 +2349,7 @@ fn eval_concrete_node(
                 );
             }
         }
-        evaluated.map_err(|error| contract_error(entry_name, backend, shape.statics, dims, error))
+        evaluated.map_err(|error| contract_error(entry_name, backend, elements, shape.statics, dims, error))
     })?;
     let results: Vec<Option<u64>> = shape
         .result_ranks
@@ -2365,7 +2376,7 @@ fn eval_concrete_node(
                     eval_launch_configs(backend, Some(dev), elements, dims)
                 })
                 .map_err(|error| {
-                    contract_error(entry_name, backend, shape.statics, dims, error)
+                    contract_error(entry_name, backend, elements, shape.statics, dims, error)
                 })?;
                 slot.insert(computed)
             }
@@ -2376,7 +2387,7 @@ fn eval_concrete_node(
                 let mask = eval_with_device(backend, |dev| {
                     eval_launch_mask(backend, Some(dev), elements, dims, config)
                 })
-                .map_err(|error| contract_error(entry_name, backend, shape.statics, dims, error))?;
+                .map_err(|error| contract_error(entry_name, backend, elements, shape.statics, dims, error))?;
                 launch_mask |= mask;
             }
             launch_mask
@@ -2386,7 +2397,7 @@ fn eval_concrete_node(
                 let count = eval_with_device(backend, |dev| {
                     eval_launch_mask(backend, Some(dev), elements, dims, config)
                 })
-                .map_err(|error| contract_error(entry_name, backend, shape.statics, dims, error))?;
+                .map_err(|error| contract_error(entry_name, backend, elements, shape.statics, dims, error))?;
                 max_launches = max_launches.max(count);
             }
             if max_launches > 0 {
@@ -2423,7 +2434,7 @@ pub(crate) struct SizingGroup {
     expected_ports: Vec<(bool, bool)>,
     expected_nodes: Vec<ExpectedNode>,
     expected_exports: Vec<(u32, u32)>,
-    expected_stores: Vec<(u32, u32, u32)>,
+    expected_stores: Vec<(u32, u32, u32, u64)>,
     launch_configs_cache: HashMap<
         (usize, Vec<(String, Element)>, Vec<u64>),
         Vec<Vec<u64>>,
@@ -2649,7 +2660,7 @@ impl SizingBoundsDraft {
             &heap_dims
         };
         let shape = E::contract_node_shape(self.group.backend)
-            .map_err(|error| contract_error(E::NAME, self.group.backend, &[], dims, error))?;
+            .map_err(|error| contract_error(E::NAME, self.group.backend, elements, &[], dims, error))?;
         let (node_results, node_scratch_bytes, active_launches) = eval_concrete_node(
             self.group.backend,
             E::NAME,
@@ -2715,6 +2726,20 @@ impl GraphDraft for SizingBoundsDraft {
             .canonical_byte_len(&values)
             .map_err(|error| GraphError::Invalid(error.to_string()))?;
         self.record_port(byte_len, false, false)
+    }
+
+    fn local<D: Clone>(&mut self, element: Element, extents: &[D]) -> Result<NativePort, GraphError>
+    where
+        Dim: From<D>,
+    {
+        let values: Vec<u64> = extents
+            .iter()
+            .map(|extent| Dim::from(extent.clone()).fixed())
+            .collect();
+        let byte_len = element
+            .canonical_byte_len(&values)
+            .map_err(|error| GraphError::Invalid(error.to_string()))?;
+        self.record_port(byte_len, true, false)
     }
 
     fn local_for<'a, E: EntryContract + 'a>(
@@ -2798,10 +2823,19 @@ impl GraphDraft for SizingBoundsDraft {
     }
 
     fn store(&mut self, result: &WorkflowTensor, port: &NativePort) -> Result<(), GraphError> {
+        self.store_slice(result, port, 0)
+    }
+
+    fn store_slice(
+        &mut self,
+        result: &WorkflowTensor,
+        port: &NativePort,
+        leading_offset: u64,
+    ) -> Result<(), GraphError> {
         let r = result.raw_ref();
-        let triple = (r.node, r.result, port.ordinal());
+        let tuple = (r.node, r.result, port.ordinal(), leading_offset);
         let expected = self.group.expected_stores.get(self.next_store).copied();
-        if expected != Some(triple) {
+        if expected != Some(tuple) {
             return Err(GraphError::Invalid(
                 "concrete class store diverged within certified group".to_owned(),
             ));
@@ -2945,6 +2979,16 @@ impl GraphDraft for SizingGroupDraft {
         }
     }
 
+    fn local<D: Clone>(&mut self, element: Element, extents: &[D]) -> Result<NativePort, GraphError>
+    where
+        Dim: From<D>,
+    {
+        match self {
+            Self::Full(d) => d.local(element, extents),
+            Self::Bounds(d) => d.local(element, extents),
+        }
+    }
+
     fn weight_port<D: Clone>(&mut self, element: Element, extents: &[D]) -> Result<NativePort, GraphError>
     where
         Dim: From<D>,
@@ -3036,6 +3080,18 @@ impl GraphDraft for SizingGroupDraft {
         match self {
             Self::Full(d) => d.store(result, port),
             Self::Bounds(d) => d.store(result, port),
+        }
+    }
+
+    fn store_slice(
+        &mut self,
+        result: &WorkflowTensor,
+        port: &NativePort,
+        leading_offset: u64,
+    ) -> Result<(), GraphError> {
+        match self {
+            Self::Full(d) => d.store_slice(result, port, leading_offset),
+            Self::Bounds(d) => d.store_slice(result, port, leading_offset),
         }
     }
 
@@ -3172,6 +3228,21 @@ impl GraphDraft for AxisProbeDraft {
         Ok(NativePort::from_raw(self.identity, ord))
     }
 
+    fn local<D: Clone>(&mut self, element: Element, extents: &[D]) -> Result<NativePort, GraphError>
+    where
+        Dim: From<D>,
+    {
+        self.hasher.write_u8(b'l');
+        element.hash(&mut self.hasher);
+        self.hasher.write_usize(extents.len());
+        for ext in extents {
+            self.hasher.write_u64(Dim::from(ext.clone()).fixed());
+        }
+        let ord = self.ports;
+        self.ports += 1;
+        Ok(NativePort::from_raw(self.identity, ord))
+    }
+
     fn local_for<'a, E: EntryContract + 'a>(
         &mut self,
         _entry: Self::Binding<'a, E>,
@@ -3239,7 +3310,7 @@ impl GraphDraft for AxisProbeDraft {
             self.hasher.write_u64(d.clone().into().fixed());
         }
         let shape = E::contract_node_shape(self.backend)
-            .map_err(|error| contract_error(E::NAME, self.backend, &[], &[], error))?;
+            .map_err(|error| contract_error(E::NAME, self.backend, &[], &[], &[], error))?;
         let ord = self.nodes;
         self.nodes += 1;
         let pending = PendingWorkflowResults::new(
@@ -3273,6 +3344,17 @@ impl GraphDraft for AxisProbeDraft {
     }
 
     fn store(&mut self, _result: &WorkflowTensor, _port: &NativePort) -> Result<(), GraphError> {
+        Ok(())
+    }
+
+    fn store_slice(
+        &mut self,
+        _result: &WorkflowTensor,
+        _port: &NativePort,
+        leading_offset: u64,
+    ) -> Result<(), GraphError> {
+        self.hasher.write_u8(b'S');
+        self.hasher.write_u64(leading_offset);
         Ok(())
     }
 
@@ -3387,6 +3469,27 @@ impl GraphDraft for SizingDraft {
         }))
     }
 
+    fn local<D: Clone>(&mut self, element: Element, extents: &[D]) -> Result<NativePort, GraphError>
+    where
+        Dim: From<D>,
+    {
+        let values: Vec<u64> = extents
+            .iter()
+            .map(|extent| Dim::from(extent.clone()).fixed())
+            .collect();
+        let byte_len = element
+            .canonical_byte_len(&values)
+            .map_err(|error| GraphError::Invalid(error.to_string()))?;
+        Ok(self.push_port(SizingPort {
+            element,
+            extents: values,
+            byte_len,
+            local: true,
+            owned_input: false,
+            is_weight: false,
+        }))
+    }
+
     fn weight_port<D: Clone>(&mut self, element: Element, extents: &[D]) -> Result<NativePort, GraphError>
     where
         Dim: From<D>,
@@ -3476,7 +3579,18 @@ impl GraphDraft for SizingDraft {
     }
 
     fn store(&mut self, result: &WorkflowTensor, port: &NativePort) -> Result<(), GraphError> {
-        self.stores.push((result.raw_ref(), port.ordinal()));
+        self.stores.push((result.raw_ref(), port.ordinal(), 0));
+        Ok(())
+    }
+
+    fn store_slice(
+        &mut self,
+        result: &WorkflowTensor,
+        port: &NativePort,
+        leading_offset: u64,
+    ) -> Result<(), GraphError> {
+        self.stores
+            .push((result.raw_ref(), port.ordinal(), leading_offset));
         Ok(())
     }
 

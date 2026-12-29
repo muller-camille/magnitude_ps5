@@ -1616,17 +1616,21 @@ fn situ_activation_in_dense_expand_parity() {
         if device.backend() != BackendName::Cpu {
             for (name, val) in [
                 ("H", h as u64),
+                ("PT", 1),
+                ("NM", h as u64),
                 ("F", f as u64),
                 ("GS", 0),
                 ("US", 0),
-                ("GB", 0),
-                ("UB", 0),
                 ("LB", lb),
+                ("RHT", 0),
             ] {
                 spec = spec.with_static(name, val);
             }
+            if device.backend() == BackendName::Metal {
+                spec = spec.with_static("GB", 0).with_static("UB", 0);
+            }
         } else {
-            spec = spec.with_static("GS", 0).with_static("US", 0);
+            spec = spec.with_static("GS", 0).with_static("US", 0).with_static("RHT", 0);
         }
         let kernel = declared::prepared(
             &device,
@@ -1662,6 +1666,7 @@ fn situ_activation_in_dense_expand_parity() {
                 gate_bound: &empty_f32,
                 up_bound: &empty_f32,
                 glu_limit: &glu_limit,
+                rht: &i32_tensor(&device, &[0, 0], &[]),
             })
             .unwrap()
             .value;
@@ -2095,7 +2100,8 @@ fn project_segments_parity() {
                     .with_static("K", k as u64)
                     .with_static("N", n as u64)
                     .with_static("WS", ws)
-                    .with_static("WB", 0);
+                    .with_static("WB", 0)
+                    .with_static("RHT", 0);
                 let row_k = declared::prepared(
                     &device,
                     &project_rows::native_entry_with(project_rows::Elements {
@@ -2114,6 +2120,7 @@ fn project_segments_parity() {
                             weight: w,
                             weight_scale: s,
                             weight_bound: &empty_b,
+                            rht: &i32_tensor(&device, &[0, 0], &[]),
                         },
                     )
                     .unwrap()
@@ -3368,6 +3375,7 @@ fn cuda_dense_bf16_int8_imma_prefill() {
             .with_static("N", n as u64)
             .with_static("WS", 0)
             .with_static("WB", 0)
+            .with_static("RHT", 0)
             .with_param("INT8", 0);
         let row_spec_s8 = row_spec_ref.clone().with_param("INT8", 1);
 
@@ -3391,11 +3399,13 @@ fn cuda_dense_bf16_int8_imma_prefill() {
                 }
             }
             let x_t = bf16_tensor(&device, &[m as u64, k as u64], &x_vals);
+            let no_rht = i32_tensor(&device, &[0, 0], &[]);
             let make_args = || project_rows::Args {
                 source: &x_t,
                 weight: &w_t,
                 weight_scale: &empty_f,
                 weight_bound: &empty_f,
+                rht: &no_rht,
             };
             let ref_out = read_f32(&row_k_ref.call(&charges, make_args()).unwrap().value);
             let s8_out = read_f32(&row_k_s8.call(&charges, make_args()).unwrap().value);
@@ -4104,7 +4114,8 @@ fn metal_wave14_block_attn_res_winners_parity() {
                 .with_static("K", k)
                 .with_static("N", n)
                 .with_static("WS", 0)
-                .with_static("WB", 0);
+                .with_static("WB", 0)
+                .with_static("RHT", 0);
             let ref_spec = imp.default_specialization(&base_statics).unwrap();
             let mut cand_spec = ref_spec.clone();
             for &(pname, pval) in &overrides {
@@ -4123,6 +4134,7 @@ fn metal_wave14_block_attn_res_winners_parity() {
                 &[g * n, k],
                 &pattern((g * n * k) as usize, 313, 0.5),
             );
+            let no_rht = i32_tensor(&device, &[0, 0], &[]);
             let ref_out = k_ref
                 .call(
                     &charges,
@@ -4131,6 +4143,7 @@ fn metal_wave14_block_attn_res_winners_parity() {
                         weight: &w_t,
                         weight_scale: &empty_f32,
                         weight_bound: &empty_f32,
+                        rht: &no_rht,
                     },
                 )
                 .unwrap()
@@ -4148,6 +4161,7 @@ fn metal_wave14_block_attn_res_winners_parity() {
                             weight: &w_t,
                             weight_scale: &empty_f32,
                             weight_bound: &empty_f32,
+                            rht: &no_rht,
                         },
                     )
                     .unwrap()
@@ -4353,7 +4367,8 @@ fn cuda_operand1_f16_acc_mma_parity() {
                 .with_static("G", 1)
                 .with_static("K", k)
                 .with_static("N", n)
-                .with_static("WS", 0);
+                .with_static("WS", 0)
+                .with_static("RHT", 0);
             let ref_spec = imp.default_specialization(&base_statics).unwrap().with_param("OPERAND", 0);
             let cand_spec = imp.default_specialization(&base_statics).unwrap().with_param("OPERAND", 1);
             let k_ref = entry.prepare(&device, &ref_spec).unwrap();
@@ -4361,6 +4376,7 @@ fn cuda_operand1_f16_acc_mma_parity() {
 
             let src_t = bf16_tensor(&device, &[m as u64, k], &pattern(m * k as usize, 401, x_scale));
             let w_t = bf16_tensor(&device, &[n, k], &pattern((n * k) as usize, 403, w_scale));
+            let no_rht = i32_tensor(&device, &[0, 0], &[]);
             let ref_vals = read_bf16_or_f32(
                 &k_ref
                     .call(&charges, project_rows::Args {
@@ -4368,6 +4384,7 @@ fn cuda_operand1_f16_acc_mma_parity() {
                         weight: &w_t,
                         weight_scale: &empty_f32,
                         weight_bound: &empty_f32,
+                        rht: &no_rht,
                     })
                     .unwrap()
                     .value,
@@ -4379,6 +4396,7 @@ fn cuda_operand1_f16_acc_mma_parity() {
                         weight: &w_t,
                         weight_scale: &empty_f32,
                         weight_bound: &empty_f32,
+                        rht: &no_rht,
                     })
                     .unwrap()
                     .value,
@@ -4489,7 +4507,8 @@ fn cuda_operand1_f16_acc_mma_parity() {
                 .with_static("G", 1)
                 .with_static("K", k)
                 .with_static("N", n)
-                .with_static("WS", 0);
+                .with_static("WS", 0)
+                .with_static("RHT", 0);
             let ref_spec = imp
                 .default_specialization(&base_statics)
                 .unwrap()
@@ -4516,6 +4535,7 @@ fn cuda_operand1_f16_acc_mma_parity() {
             }
             let src_t = bf16_tensor(&device, &[m as u64, k], &src_vals);
             let w_t = bf16_tensor(&device, &[n, k], &w_vals);
+            let no_rht = i32_tensor(&device, &[0, 0], &[]);
             let ref_vals = read_bf16_or_f32(
                 &k_ref
                     .call(&charges, project_rows::Args {
@@ -4523,6 +4543,7 @@ fn cuda_operand1_f16_acc_mma_parity() {
                         weight: &w_t,
                         weight_scale: &empty_f32,
                         weight_bound: &empty_f32,
+                        rht: &no_rht,
                     })
                     .unwrap()
                     .value,
@@ -4534,6 +4555,7 @@ fn cuda_operand1_f16_acc_mma_parity() {
                         weight: &w_t,
                         weight_scale: &empty_f32,
                         weight_bound: &empty_f32,
+                        rht: &no_rht,
                     })
                     .unwrap()
                     .value,
@@ -5130,6 +5152,316 @@ fn block_attn_res_mix_multi_query_and_norm_parity() {
                     2e-2,
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn attention_rel_bias_vulkan_all_bases_form() {
+    use seismic::coverage::{form_requests_on_bases, InProcess, Progress, Toolchain};
+    use seismic::{BackendName, Element, Entry as _, KernelRequest};
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let requests: Vec<KernelRequest> = [Element::f32(), Element::bf16(), Element::f16()]
+        .into_iter()
+        .map(|a| KernelRequest {
+            backend: BackendName::Vulkan,
+            entry: attention_rel_bias::Entry::NAME,
+            elements: [("A".to_owned(), a)].into_iter().collect(),
+            statics: Default::default(),
+        })
+        .collect();
+    let results = form_requests_on_bases(&module, &toolchain, &InProcess, &requests, &Progress::default());
+    for (req, res) in requests.iter().zip(results) {
+        res.unwrap_or_else(|e| panic!("failed to form Vulkan bases for {:?}: {e}", req.elements));
+    }
+    println!("attention_rel_bias Vulkan all base profiles formed cleanly for F32, BF16, F16");
+}
+
+#[test]
+fn attention_rel_bias_edge_widths_and_spread_parity() {
+    for device in devices() {
+        let charges = Charges::tally(&device);
+        let kernel_bf16 = declared::prepared(
+            &device,
+            &attention_rel_bias::native_entry_with(attention_rel_bias::Elements {
+                A: Element::bf16(),
+            }),
+            &NativeSpecialization::new(),
+        )
+        .unwrap();
+
+        // Case 1 & 2: W=64 (flash path < 128) and W=192 (generic fallback > 128) for both decode (M=1) and prefill (M=33).
+        // Case 3: W=128 BF16 with precomputed rel_bias (DR=0, EXT=16) on prefill (M=33).
+        for &(m, w, ext, dr, re) in &[
+            (1usize, 64usize, 0usize, 16usize, 64usize),
+            (33, 64, 0, 16, 64),
+            (33, 96, 0, 16, 64),
+            (1, 192, 0, 16, 64),
+            (33, 192, 0, 16, 64),
+            (33, 128, 16, 0, 0),
+        ] {
+            let (kv, g, sk, u) = (2usize, 3usize, 1usize, w);
+            let q_heads = kv * g;
+            let hist_len = 20usize;
+            let slab_rows = 16u64;
+            let t_cap = (hist_len + m + 16).next_multiple_of(slab_rows as usize);
+            let scale = 1.0f32 / (w as f32).sqrt();
+
+            let query: Vec<f32> = pattern(m * q_heads * w, 401, 0.6).into_iter().map(bf16_round).collect();
+            let gate: Vec<f32> = pattern(m * q_heads * u, 409, 0.9).into_iter().map(bf16_round).collect();
+            let key: Vec<f32> = pattern(m * kv * w, 419, 0.6).into_iter().map(bf16_round).collect();
+            let value: Vec<f32> = pattern(m * kv * w, 421, 0.6).into_iter().map(bf16_round).collect();
+            let rel_bias = pattern(m * q_heads * ext, 431, 0.4);
+            let rel_query: Vec<f32> = pattern(m * q_heads * dr, 433, 0.4).into_iter().map(bf16_round).collect();
+            let rel_proj: Vec<f32> = pattern(re * dr, 439, 0.3).into_iter().map(bf16_round).collect();
+            let sinks = pattern(sk * q_heads, 443, 0.8);
+            let mut h_key = vec![0.0f32; t_cap * kv * w];
+            let mut h_val = vec![0.0f32; t_cap * kv * w];
+            let hk_init: Vec<f32> = pattern(hist_len * kv * w, 449, 0.6).into_iter().map(bf16_round).collect();
+            let hv_init: Vec<f32> = pattern(hist_len * kv * w, 457, 0.6).into_iter().map(bf16_round).collect();
+            h_key[..hist_len * kv * w].copy_from_slice(&hk_init);
+            h_val[..hist_len * kv * w].copy_from_slice(&hv_init);
+
+            let mut visible = vec![0i32; m * 2];
+            let mut fresh = vec![0i32; m * 2];
+            let mut destinations = vec![0i32; m];
+            for row in 0..m {
+                visible[row * 2] = 0;
+                visible[row * 2 + 1] = hist_len as i32;
+                fresh[row * 2] = 0;
+                fresh[row * 2 + 1] = (row + 1) as i32;
+                destinations[row] = (hist_len + row) as i32;
+            }
+
+            let mut expected = vec![0.0f32; m * q_heads * w];
+            for row in 0..m {
+                let total_keys = hist_len + row + 1;
+                for kv_h in 0..kv {
+                    for head in 0..g {
+                        let qh = kv_h * g + head;
+                        let q_sl = &query[(row * q_heads + qh) * w..(row * q_heads + qh + 1) * w];
+                        let mut scores = vec![0.0f64; total_keys];
+                        let mut max_s = f64::NEG_INFINITY;
+                        for o in 0..total_keys {
+                            let k_sl = if o < hist_len {
+                                &h_key[(o * kv + kv_h) * w..(o * kv + kv_h + 1) * w]
+                            } else {
+                                let t_i = o - hist_len;
+                                &key[(t_i * kv + kv_h) * w..(t_i * kv + kv_h + 1) * w]
+                            };
+                            let dot: f64 = q_sl.iter().zip(k_sl).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
+                            let d = (total_keys - 1) - o;
+                            let mut s = dot * f64::from(scale);
+                            if dr > 0 && d < re {
+                                let rq_sl = &rel_query[(row * q_heads + qh) * dr..(row * q_heads + qh + 1) * dr];
+                                let rb: f64 = rq_sl.iter().zip(&rel_proj[d * dr..(d + 1) * dr])
+                                    .map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
+                                s += rb;
+                            } else if ext > 0 && d < ext {
+                                s += f64::from(rel_bias[(row * q_heads + qh) * ext + d]);
+                            }
+                            if s > max_s { max_s = s; }
+                            scores[o] = s;
+                        }
+                        let mut denom = 0.0f64;
+                        let mut acc = vec![0.0f64; w];
+                        for o in 0..total_keys {
+                            let p = (scores[o] - max_s).exp();
+                            denom += p;
+                            let v_sl = if o < hist_len {
+                                &h_val[(o * kv + kv_h) * w..(o * kv + kv_h + 1) * w]
+                            } else {
+                                let t_i = o - hist_len;
+                                &value[(t_i * kv + kv_h) * w..(t_i * kv + kv_h + 1) * w]
+                            };
+                            for c in 0..w { acc[c] += p * f64::from(v_sl[c]); }
+                        }
+                        denom += (f64::from(sinks[qh]) - max_s).exp();
+                        let denom = denom.max(1e-30);
+                        let g_sl = &gate[(row * q_heads + qh) * u..(row * q_heads + qh + 1) * u];
+                        for c in 0..w {
+                            let att = acc[c] / denom;
+                            let gv = f64::from(g_sl[c]);
+                            expected[(row * q_heads + qh) * w + c] = (att / (1.0 + (-gv).exp())) as f32;
+                        }
+                    }
+                }
+            }
+
+            let q_t = bf16_tensor(&device, &[m as u64, q_heads as u64, w as u64], &query);
+            let g_t = bf16_tensor(&device, &[m as u64, q_heads as u64, u as u64], &gate);
+            let k_t = bf16_tensor(&device, &[m as u64, kv as u64, w as u64], &key);
+            let v_t = bf16_tensor(&device, &[m as u64, kv as u64, w as u64], &value);
+            let rb_t = f32_tensor(&device, &[m as u64, q_heads as u64, ext as u64], &rel_bias);
+            let rq_t = bf16_tensor(&device, &[m as u64, q_heads as u64, dr as u64], &rel_query);
+            let rp_t = bf16_tensor(&device, &[re as u64, dr as u64], &rel_proj);
+            let sk_t = f32_tensor(&device, &[sk as u64, q_heads as u64], &sinks);
+            let vis_t = i32_tensor(&device, &[m as u64, 1, 2], &visible);
+            let fr_t = i32_tensor(&device, &[m as u64, 2], &fresh);
+            let dst_t = i32_tensor(&device, &[m as u64], &destinations);
+            let (_slabs, mut arenas) = slab_arenas(
+                &device,
+                t_cap,
+                slab_rows,
+                &[
+                    Arena { element: Element::bf16(), bank_shape: vec![kv as u64, w as u64], values: &h_key },
+                    Arena { element: Element::bf16(), bank_shape: vec![kv as u64, w as u64], values: &h_val },
+                ],
+                false,
+            );
+            let mut hk_slab = arenas.remove(0);
+            let mut hv_slab = arenas.remove(0);
+
+            let out = kernel_bf16
+                .call(&charges, attention_rel_bias::Args {
+                    query: &q_t, gate: &g_t, key: &k_t, value: &v_t,
+                    rel_bias: &rb_t, rel_query: &rq_t, rel_proj: &rp_t, sinks: &sk_t,
+                    visible: &vis_t, fresh: &fr_t, destinations: &dst_t,
+                    history_key: &mut hk_slab, history_value: &mut hv_slab,
+                    scale, gate_function: 0, slab_rows: slab_rows as u32,
+                })
+                .unwrap()
+                .value;
+            let got = read_bf16(&out);
+            assert_close(
+                &format!("edge_width({:?}, M={m}, W={w}, EXT={ext}, DR={dr})", device.backend()),
+                &got,
+                &expected,
+                2e-2,
+                2e-2,
+            );
+        }
+
+        // Case 4: Wide distance spread (n_d > 64) in BF16 verify (M=4, row 0 sees [0..200), row 1 sees [0..32))
+        // exercising the general DR=16 fallback when a tile's distance span exceeds 64.
+        {
+            let (m, kv, g, w, dr, re) = (4usize, 2usize, 3usize, 128usize, 16usize, 256usize);
+            let q_heads = kv * g;
+            let slab_rows = 64u64;
+            let t_cap = 256usize;
+            let scale = 1.0f32 / (w as f32).sqrt();
+            let query: Vec<f32> = pattern(m * q_heads * w, 461, 0.6).into_iter().map(bf16_round).collect();
+            let gate: Vec<f32> = pattern(m * q_heads * w, 463, 0.9).into_iter().map(bf16_round).collect();
+            let key: Vec<f32> = pattern(m * kv * w, 467, 0.6).into_iter().map(bf16_round).collect();
+            let value: Vec<f32> = pattern(m * kv * w, 479, 0.6).into_iter().map(bf16_round).collect();
+            let rel_query: Vec<f32> = pattern(m * q_heads * dr, 487, 0.4).into_iter().map(bf16_round).collect();
+            let rel_proj: Vec<f32> = pattern(re * dr, 491, 0.3).into_iter().map(bf16_round).collect();
+            let sinks = pattern(m * q_heads, 499, 0.8);
+            let mut h_key = vec![0.0f32; t_cap * kv * w];
+            let mut h_val = vec![0.0f32; t_cap * kv * w];
+            let hk_init: Vec<f32> = pattern(200 * kv * w, 503, 0.6).into_iter().map(bf16_round).collect();
+            let hv_init: Vec<f32> = pattern(200 * kv * w, 509, 0.6).into_iter().map(bf16_round).collect();
+            h_key[..200 * kv * w].copy_from_slice(&hk_init);
+            h_val[..200 * kv * w].copy_from_slice(&hv_init);
+
+            let row_vis = [(0usize, 200usize), (0, 32), (0, 120), (0, 180)];
+            let mut visible = vec![0i32; m * 2];
+            let mut fresh = vec![0i32; m * 2];
+            let mut destinations = vec![0i32; m];
+            for row in 0..m {
+                visible[row * 2] = row_vis[row].0 as i32;
+                visible[row * 2 + 1] = row_vis[row].1 as i32;
+                fresh[row * 2] = 0;
+                fresh[row * 2 + 1] = (row + 1) as i32;
+                destinations[row] = (200 + row) as i32;
+            }
+            let mut expected = vec![0.0f32; m * q_heads * w];
+            for row in 0..m {
+                let hist_len = row_vis[row].1 - row_vis[row].0;
+                let total_keys = hist_len + row + 1;
+                for kv_h in 0..kv {
+                    for head in 0..g {
+                        let qh = kv_h * g + head;
+                        let q_sl = &query[(row * q_heads + qh) * w..(row * q_heads + qh + 1) * w];
+                        let rq_sl = &rel_query[(row * q_heads + qh) * dr..(row * q_heads + qh + 1) * dr];
+                        let mut scores = vec![0.0f64; total_keys];
+                        let mut max_s = f64::NEG_INFINITY;
+                        for o in 0..total_keys {
+                            let k_sl = if o < hist_len {
+                                &h_key[(o * kv + kv_h) * w..(o * kv + kv_h + 1) * w]
+                            } else {
+                                let t_i = o - hist_len;
+                                &key[(t_i * kv + kv_h) * w..(t_i * kv + kv_h + 1) * w]
+                            };
+                            let dot: f64 = q_sl.iter().zip(k_sl).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
+                            let d = (total_keys - 1) - o;
+                            let mut s = dot * f64::from(scale);
+                            if d < re {
+                                let rb: f64 = rq_sl.iter().zip(&rel_proj[d * dr..(d + 1) * dr])
+                                    .map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
+                                s += rb;
+                            }
+                            if s > max_s { max_s = s; }
+                            scores[o] = s;
+                        }
+                        let mut denom = 0.0f64;
+                        let mut acc = vec![0.0f64; w];
+                        for o in 0..total_keys {
+                            let p = (scores[o] - max_s).exp();
+                            denom += p;
+                            let v_sl = if o < hist_len {
+                                &h_val[(o * kv + kv_h) * w..(o * kv + kv_h + 1) * w]
+                            } else {
+                                let t_i = o - hist_len;
+                                &value[(t_i * kv + kv_h) * w..(t_i * kv + kv_h + 1) * w]
+                            };
+                            for c in 0..w { acc[c] += p * f64::from(v_sl[c]); }
+                        }
+                        denom += (f64::from(sinks[row * q_heads + qh]) - max_s).exp();
+                        let denom = denom.max(1e-30);
+                        let g_sl = &gate[(row * q_heads + qh) * w..(row * q_heads + qh + 1) * w];
+                        for c in 0..w {
+                            let att = acc[c] / denom;
+                            let gv = f64::from(g_sl[c]);
+                            expected[(row * q_heads + qh) * w + c] = (att / (1.0 + (-gv).exp())) as f32;
+                        }
+                    }
+                }
+            }
+            let q_t = bf16_tensor(&device, &[m as u64, q_heads as u64, w as u64], &query);
+            let g_t = bf16_tensor(&device, &[m as u64, q_heads as u64, w as u64], &gate);
+            let k_t = bf16_tensor(&device, &[m as u64, kv as u64, w as u64], &key);
+            let v_t = bf16_tensor(&device, &[m as u64, kv as u64, w as u64], &value);
+            let rb_t = f32_tensor(&device, &[m as u64, q_heads as u64, 0], &[]);
+            let rq_t = bf16_tensor(&device, &[m as u64, q_heads as u64, dr as u64], &rel_query);
+            let rp_t = bf16_tensor(&device, &[re as u64, dr as u64], &rel_proj);
+            let sk_t = f32_tensor(&device, &[m as u64, q_heads as u64], &sinks);
+            let vis_t = i32_tensor(&device, &[m as u64, 1, 2], &visible);
+            let fr_t = i32_tensor(&device, &[m as u64, 2], &fresh);
+            let dst_t = i32_tensor(&device, &[m as u64], &destinations);
+            let (_slabs, mut arenas) = slab_arenas(
+                &device,
+                t_cap,
+                slab_rows,
+                &[
+                    Arena { element: Element::bf16(), bank_shape: vec![kv as u64, w as u64], values: &h_key },
+                    Arena { element: Element::bf16(), bank_shape: vec![kv as u64, w as u64], values: &h_val },
+                ],
+                false,
+            );
+            let mut hk_slab = arenas.remove(0);
+            let mut hv_slab = arenas.remove(0);
+
+            let out = kernel_bf16
+                .call(&charges, attention_rel_bias::Args {
+                    query: &q_t, gate: &g_t, key: &k_t, value: &v_t,
+                    rel_bias: &rb_t, rel_query: &rq_t, rel_proj: &rp_t, sinks: &sk_t,
+                    visible: &vis_t, fresh: &fr_t, destinations: &dst_t,
+                    history_key: &mut hk_slab, history_value: &mut hv_slab,
+                    scale, gate_function: 0, slab_rows: slab_rows as u32,
+                })
+                .unwrap()
+                .value;
+            let got = read_bf16(&out);
+            assert_close(
+                &format!("wide_spread_nd_gt_64({:?})", device.backend()),
+                &got,
+                &expected,
+                2e-2,
+                2e-2,
+            );
         }
     }
 }

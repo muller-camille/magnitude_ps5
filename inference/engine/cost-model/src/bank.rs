@@ -110,6 +110,11 @@ impl Prior {
         })
     }
 
+    /// Expected prefill tokens per prompt in this workload prior.
+    pub fn prefill_tokens(&self) -> u64 {
+        self.prefill_tokens
+    }
+
     /// Expected decode steps per prompt in this workload prior.
     pub fn decode_steps(&self) -> u64 {
         self.decode_steps
@@ -446,6 +451,21 @@ impl BankPrices {
     /// The model store's read line.
     pub fn read(&self) -> ReadLine {
         self.read
+    }
+
+    /// Seconds to reload `evicted_bytes` of resident bank slots displaced by a
+    /// prompt pass's working set: along the measured host-tier DMA line when
+    /// `from_host_tier` is true, else along the model store's read line.
+    pub fn refill_seconds(&self, evicted_bytes: u64, from_host_tier: bool) -> f64 {
+        if evicted_bytes == 0 {
+            return 0.0;
+        }
+        let line = if from_host_tier {
+            self.tier_dma.unwrap_or(self.read)
+        } else {
+            self.read
+        };
+        line.seconds(evicted_bytes)
     }
 
     /// The free records the model store's path needs for moves of `bytes`

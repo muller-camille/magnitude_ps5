@@ -34,6 +34,8 @@ members = [
   "engine/families/deepseek41",
   "engine/families/glm5next",
   "engine/families/inkling2",
+  "engine/families/ergo",
+  "engine/families/nemochonk",
   "engine/families/registry",
   "engine/templates",
   "engine/serving",
@@ -66,6 +68,7 @@ members = [
   "seismic/threads",
   "seismic/threads-tokio",
   "seismic/runtime",
+  "seismic/collectives",
   "seismic/measure",
   "seismic/topology",
   "seismic/io",
@@ -105,6 +108,7 @@ default-members = [
   "seismic/compiler",
   "seismic/memory",
   "seismic/runtime",
+  "seismic/collectives",
   "seismic/measure",
   "seismic/topology",
   "seismic/io",
@@ -164,11 +168,13 @@ seismic-memory = { path = "seismic/memory" }
 seismic-threads = { path = "seismic/threads" }
 seismic-threads-tokio = { path = "seismic/threads-tokio" }
 seismic-runtime = { path = "seismic/runtime" }
+seismic-collectives = { path = "seismic/collectives" }
 seismic = { path = "seismic/api" }
 seismic-build = { path = "seismic/build" }
 magnitude-service-contracts = { path = "service/contracts" }
 magnitude-service-utils = { path = "service/utils" }
 magnitude-service-models = { path = "service/models" }
+magnitude-family-nemochonk = { path = "engine/families/nemochonk" }
 anyhow = "1.0.100"
 async-trait = "0.1.92"
 axum = "0.8.9"
@@ -230,23 +236,46 @@ opt-level = 3
 opt-level = 3
 
 # Model headers are hashed and parsed on every Hugging Face and local-model path; unoptimized
-# hashing makes development builds several times slower there than release builds.
+# hashing and gzip compression make development builds and catalog bundle encoding several times
+# slower than release builds. `flate2` delegates compression to `zlib-rs` / `miniz_oxide` + `crc32fast`.
 [profile.dev.package.sha2]
 opt-level = 3
 
 [profile.dev.package.flate2]
 opt-level = 3
 
+[profile.dev.package.zlib-rs]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3
+
 [profile.release]
 debug = 1
 
-# CPU SIMD kernel crates contain tens of thousands of lines of generated intrinsics whose
-# debuginfo bloats .rlib files and triggers severe LLVM CodeView overhead on Windows.
-# Keep symbol names (.symtab) and stack unwinding (.eh_frame) without per-line debug tables.
+# Generated kernel dispatch wrappers, CPU SIMD kernel crates, and the largest engine/runtime crates
+# generate massive debuginfo that bloats .rlib files past CI's sccache cap, slows release compiles,
+# and triggers severe LLVM CodeView overhead on Windows. Keep symbol names (.symtab) and stack
+# unwinding (.eh_frame) without per-line debug tables.
+[profile.release.package.magnitude-kernels]
+debug = 0
+
+[profile.release.package.magnitude-kernels-contracts]
+debug = 0
+
 [profile.release.package.magnitude-kernels-cpu]
 debug = 0
 
 [profile.release.package.seismic-native-cpu]
+debug = 0
+
+[profile.release.package.seismic-runtime]
+debug = 0
+
+[profile.release.package.magnitude-executor]
 debug = 0
 
 # Optimize build scripts, proc-macros, and build-dependencies (seismic-build, postcard, sha2, etc.)

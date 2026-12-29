@@ -10,10 +10,12 @@ magnitude-artifacts = { path = "../artifacts" }
 magnitude-batching = { path = "../batching" }
 magnitude-cost-model = { path = "../cost-model" }
 magnitude-family-contracts = { path = "../families/contracts" }
+magnitude-ggml.workspace = true
 magnitude-kernels = { path = "../kernels" }
 magnitude-line-kernels = { path = "../line-kernels", optional = true }
 magnitude-state = { path = "../state" }
 seismic.workspace = true
+seismic-collectives.workspace = true
 seismic-io.workspace = true
 seismic-threads.workspace = true
 serde.workspace = true

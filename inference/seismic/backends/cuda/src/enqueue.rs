@@ -4,7 +4,7 @@
 //! (`unsafe` as it is), returning its result code; an optional call returns
 //! none where the driver lacks it.
 
-use libloading::Library;
+use seismic_native_target::library::LoadedLibrary;
 use std::ffi::{c_int, c_uchar, c_uint, c_void};
 
 type Handle = *mut c_void;
@@ -31,6 +31,7 @@ pub(crate) struct Enqueue {
     upload_async: unsafe extern "system" fn(u64, *const c_void, usize, Handle) -> ResultCode,
     download_async: unsafe extern "system" fn(*mut c_void, u64, usize, Handle) -> ResultCode,
     memcpy_device_async: unsafe extern "system" fn(u64, u64, usize, Handle) -> ResultCode,
+    memcpy_peer_async: unsafe extern "system" fn(u64, Handle, u64, Handle, usize, Handle) -> ResultCode,
     memset_d8_async: unsafe extern "system" fn(u64, c_uchar, usize, Handle) -> ResultCode,
     memset_d16_async: unsafe extern "system" fn(u64, u16, usize, Handle) -> ResultCode,
     memset_d32_async: unsafe extern "system" fn(u64, c_uint, usize, Handle) -> ResultCode,
@@ -47,8 +48,8 @@ pub(crate) struct Enqueue {
 impl Enqueue {
     /// The enqueue calls of `library` (the loaded driver), its optional
     /// ones where it has them.
-    pub(crate) fn load(library: &Library) -> Result<Self, String> {
-        unsafe fn required<T: Copy>(library: &Library, symbol: &str) -> Result<T, String> {
+    pub(crate) fn load(library: &LoadedLibrary) -> Result<Self, String> {
+        unsafe fn required<T: Copy>(library: &LoadedLibrary, symbol: &str) -> Result<T, String> {
             unsafe {
                 library
                     .get::<T>(format!("{symbol}\0").as_bytes())
@@ -56,7 +57,7 @@ impl Enqueue {
                     .map_err(|error| format!("CUDA driver symbol {symbol}: {error}"))
             }
         }
-        unsafe fn optional<T: Copy>(library: &Library, symbol: &str) -> Option<T> {
+        unsafe fn optional<T: Copy>(library: &LoadedLibrary, symbol: &str) -> Option<T> {
             unsafe { library.get::<T>(format!("{symbol}\0").as_bytes()).ok().map(|symbol| *symbol) }
         }
         unsafe {
@@ -66,6 +67,7 @@ impl Enqueue {
                 upload_async: required(library, "cuMemcpyHtoDAsync_v2")?,
                 download_async: required(library, "cuMemcpyDtoHAsync_v2")?,
                 memcpy_device_async: required(library, "cuMemcpyDtoDAsync_v2")?,
+                memcpy_peer_async: required(library, "cuMemcpyPeerAsync")?,
                 memset_d8_async: required(library, "cuMemsetD8Async")?,
                 memset_d16_async: required(library, "cuMemsetD16Async")?,
                 memset_d32_async: required(library, "cuMemsetD32Async")?,
@@ -82,6 +84,11 @@ impl Enqueue {
     /// Whether the driver has stream memory operations (driver API 11.7).
     pub(crate) fn stream_values(&self) -> bool {
         self.stream_wait_value_32.is_some() && self.stream_write_value_32.is_some()
+    }
+
+    /// Whether the driver exposes `cuGraphLaunch`.
+    pub(crate) fn has_graph_launch(&self) -> bool {
+        self.graph_launch.is_some()
     }
 
     /// `cuLaunchKernel`, or `cuLaunchCooperativeKernel` where `cooperative`.
@@ -108,6 +115,19 @@ impl Enqueue {
     }
     pub unsafe fn memcpy_device_async(&self, destination: u64, source: u64, bytes: usize, stream: Handle) -> ResultCode {
         unsafe { (self.memcpy_device_async)(destination, source, bytes, stream) }
+    }
+    pub unsafe fn memcpy_peer_async(
+        &self,
+        dst_device: u64,
+        dst_context: Handle,
+        src_device: u64,
+        src_context: Handle,
+        bytes: usize,
+        stream: Handle,
+    ) -> ResultCode {
+        unsafe {
+            (self.memcpy_peer_async)(dst_device, dst_context, src_device, src_context, bytes, stream)
+        }
     }
     pub unsafe fn memset_d8_async(&self, destination: u64, value: c_uchar, count: usize, stream: Handle) -> ResultCode {
         unsafe { (self.memset_d8_async)(destination, value, count, stream) }

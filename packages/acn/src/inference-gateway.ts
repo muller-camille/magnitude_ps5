@@ -27,10 +27,13 @@ const BYTE_DESCRIBING_HEADERS = [
 
 export const LOCAL_ANTHROPIC_MODEL_PREFIX = "anthropic-local/"
 export const LOCAL_CODEX_MODEL_PREFIX = "magnitude-local/"
+export const LOCAL_HERMES_MODEL_PREFIX = "magnitude-local/"
 export const MAX_ANTHROPIC_ROUTING_BODY_BYTES = 32 * 1024 * 1024
 export const MAX_CODEX_ROUTING_BODY_BYTES = 128 * 1024 * 1024
+export const MAX_HERMES_ROUTING_BODY_BYTES = 128 * 1024 * 1024
 export const CLAUDE_CODE_PROXY_PREFIX = "/inference/anthropic/proxies/claude-code"
 export const CODEX_PROXY_PREFIX = "/inference/v1/proxies/codex"
+export const HERMES_PROXY_PREFIX = "/inference/v1/proxies/hermes"
 
 let gatewayRequestId = 0
 
@@ -84,6 +87,15 @@ export class AnthropicGateway extends Context.Tag("@magnitudedev/acn/AnthropicGa
 
 export class CodexGateway extends Context.Tag("@magnitudedev/acn/CodexGateway")<
   CodexGateway,
+  {
+    readonly route: (
+      source: Request,
+    ) => Effect.Effect<Response, InferenceGatewayFailed>
+  }
+>() {}
+
+export class HermesGateway extends Context.Tag("@magnitudedev/acn/HermesGateway")<
+  HermesGateway,
   {
     readonly route: (
       source: Request,
@@ -296,27 +308,34 @@ const classifyRoutingBytes = (
   }
 }
 
-const classifyRoutingBody = async (source: Request): Promise<RoutingBodyResult> => {
-  const bytes = await readBoundedBody(source, MAX_ANTHROPIC_ROUTING_BODY_BYTES)
-  if (bytes === undefined) {
-    return invalidAnthropic("Request body exceeds the 32 MB routing limit", 413)
-  }
-  return classifyRoutingBytes(bytes, invalidAnthropic)
-}
-
 const rewrittenLocalBody = (body: RoutingBody, canonicalModel: string): Uint8Array =>
   new TextEncoder().encode(
     `${body.source.slice(0, body.modelValueStart)}${JSON.stringify(canonicalModel)}${body.source.slice(body.modelValueEnd)}`,
   )
 
+const LOCAL_COMPACTION_PREFIX = "mag_cmp_v1:"
+
 const localResponseItemId = (value: unknown): value is string =>
-  typeof value === "string" && /^(?:msg|rs)_icn_/.test(value)
+  typeof value === "string" && /^(?:msg|rs|cmp)_icn_/.test(value)
+
+const decodeLocalCompactionSummary = (encryptedContent: unknown): string | undefined => {
+  if (typeof encryptedContent !== "string" || !encryptedContent.startsWith(LOCAL_COMPACTION_PREFIX)) {
+    return undefined
+  }
+  const encoded = encryptedContent.slice(LOCAL_COMPACTION_PREFIX.length)
+  try {
+    return Buffer.from(encoded, "base64").toString("utf8")
+  } catch {
+    return undefined
+  }
+}
 
 /**
  * Codex replays completed response items on later turns. OpenAI treats an
  * item carrying an ID as a reference to an item stored by OpenAI, so IDs
  * minted by ICN must not cross back into the upstream service. A local
- * reasoning item has no portable encrypted payload and is omitted; message
+ * reasoning item has no portable encrypted payload and is omitted; a local
+ * compaction item is converted into an inline user summary message; message
  * items remain inline conversation content with only their local ID removed.
  * Returns the rewritten bytes, or undefined when the body is already portable.
  */
@@ -331,9 +350,22 @@ const portableCodexBody = (body: RoutingBody): Uint8Array | undefined => {
     value.input = value.input.flatMap((entry) => {
       if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return [entry]
       const item = entry as Record<string, unknown>
-      if (!localResponseItemId(item.id)) return [entry]
+      const isLocalCompaction =
+        (item.type === "compaction" || item.type === "compaction_summary") &&
+        typeof item.encrypted_content === "string" &&
+        item.encrypted_content.startsWith(LOCAL_COMPACTION_PREFIX)
+      if (!localResponseItemId(item.id) && !isLocalCompaction) return [entry]
       changed = true
       if (item.type === "reasoning") return []
+      if (item.type === "compaction" || item.type === "compaction_summary") {
+        const summary = decodeLocalCompactionSummary(item.encrypted_content)
+        if (!summary || summary.trim().length === 0) return []
+        return [{
+          type: "message",
+          role: "user",
+          content: `<conversation_summary>\n${summary}\n</conversation_summary>`,
+        }]
+      }
       const inline = { ...item }
       delete inline.id
       return [inline]
@@ -442,34 +474,6 @@ const carriesPlaceholderCredential = (headers: Headers): boolean => {
     || (authorization === null && apiKey === "")
 }
 
-const LoadedInstances = Schema.Struct({
-  instances: Schema.Array(Schema.Struct({
-    modelId: Schema.String,
-    lifecycle: Schema.Struct({ _tag: Schema.String }),
-  })),
-})
-
-/** The model serving now: a Ready instance first, else one still loading. */
-const loadedLocalModel = async (
-  source: Request,
-  icn: InferenceProxyTarget,
-  fetchTarget: InferenceFetch,
-  signal: AbortSignal,
-): Promise<string | undefined> => {
-  const { headers } = forwardedRequest(source.headers, noBody)
-  localAuthorization(headers, icn)
-  const response = await fetchTarget(new URL("/api/v1/instances", icn.origin), {
-    method: "GET",
-    headers,
-    signal,
-    ...localEngineFetch,
-  })
-  if (!response.ok) return undefined
-  const { instances } = await Schema.decodeUnknownPromise(LoadedInstances)(await response.json())
-  return (instances.find(({ lifecycle }) => lifecycle._tag === "Ready")
-    ?? instances.find(({ lifecycle }) => lifecycle._tag === "Loading"))?.modelId
-}
-
 const proxyClassifiedRequest = async (
   source: Request,
   incoming: URL,
@@ -480,28 +484,14 @@ const proxyClassifiedRequest = async (
   anthropicOrigin: URL,
   localPath: string | undefined,
 ): Promise<Response> => {
-  const classified = await classifyRoutingBody(source)
-  if (classified._tag === "Invalid") return classified.response
-  const { body } = classified
   const placeholder = carriesPlaceholderCredential(source.headers)
-  if (body.model.startsWith(LOCAL_ANTHROPIC_MODEL_PREFIX) || placeholder) {
-    const canonicalModel = body.model.startsWith(LOCAL_ANTHROPIC_MODEL_PREFIX)
-      ? body.model.slice(LOCAL_ANTHROPIC_MODEL_PREFIX.length)
-      : await loadedLocalModel(source, icn, fetchTarget, signal)
-    if (canonicalModel === undefined) {
-      return anthropicGatewayError(
-        `No local model is loaded in Magnitude to serve ${body.model}. Load a model in Magnitude, or choose an ${LOCAL_ANTHROPIC_MODEL_PREFIX} model.`,
-        400,
-        "invalid_request_error",
-      )
-    }
-    if (canonicalModel.length === 0) {
-      return anthropicGatewayError(
-        "Local model alias is missing its canonical model ID",
-        400,
-        "invalid_request_error",
-      )
-    }
+  const bytes = await readBoundedBody(source, MAX_ANTHROPIC_ROUTING_BODY_BYTES)
+  if (bytes === undefined) {
+    return anthropicGatewayError("Request body exceeds the 32 MB routing limit", 413, "request_too_large")
+  }
+  const classified = classifyRoutingBytes(bytes, invalidAnthropic)
+  if (classified._tag === "Invalid") {
+    if (!placeholder) return classified.response
     if (localPath === undefined) {
       return anthropicGatewayError(
         "This operation is not available for local models",
@@ -509,12 +499,52 @@ const proxyClassifiedRequest = async (
         "not_found_error",
       )
     }
-    const local = forwardedRequest(
-      source.headers,
-      rewrittenBody(requestBody(rewrittenLocalBody(body, canonicalModel))),
-    )
+    const local = forwardedRequest(source.headers, originalBody(requestBody(bytes)))
     localAuthorization(local.headers, icn)
-    local.headers.set("magnitude-gateway-model", `${LOCAL_ANTHROPIC_MODEL_PREFIX}${canonicalModel}`)
+    const response = await fetchTarget(new URL(localPath, icn.origin), {
+      method: source.method,
+      headers: local.headers,
+      body: local.body,
+      signal,
+      ...localEngineFetch,
+    })
+    return responseFromUpstream(response)
+  }
+  const { body } = classified
+  if (body.model.startsWith(LOCAL_ANTHROPIC_MODEL_PREFIX) || placeholder) {
+    if (localPath === undefined) {
+      return anthropicGatewayError(
+        "This operation is not available for local models",
+        404,
+        "not_found_error",
+      )
+    }
+    if (body.model.startsWith(LOCAL_ANTHROPIC_MODEL_PREFIX)) {
+      const canonicalModel = body.model.slice(LOCAL_ANTHROPIC_MODEL_PREFIX.length)
+      if (canonicalModel.length === 0) {
+        return anthropicGatewayError(
+          "Local model alias is missing its canonical model ID",
+          400,
+          "invalid_request_error",
+        )
+      }
+      const local = forwardedRequest(
+        source.headers,
+        rewrittenBody(requestBody(rewrittenLocalBody(body, canonicalModel))),
+      )
+      localAuthorization(local.headers, icn)
+      local.headers.set("magnitude-gateway-model", `${LOCAL_ANTHROPIC_MODEL_PREFIX}${canonicalModel}`)
+      const response = await fetchTarget(new URL(localPath, icn.origin), {
+        method: source.method,
+        headers: local.headers,
+        body: local.body,
+        signal,
+        ...localEngineFetch,
+      })
+      return responseFromUpstream(response)
+    }
+    const local = forwardedRequest(source.headers, originalBody(requestBody(body.bytes)))
+    localAuthorization(local.headers, icn)
     const response = await fetchTarget(new URL(localPath, icn.origin), {
       method: source.method,
       headers: local.headers,
@@ -790,6 +820,125 @@ export const proxyCodexInferenceRequest = async (
   return responseFromUpstream(response)
 }
 
+const hermesLocalModels = async (
+  source: Request,
+  incoming: URL,
+  icn: InferenceProxyTarget,
+  fetchTarget: InferenceFetch,
+  signal: AbortSignal,
+): Promise<Response> => {
+  const { headers } = forwardedRequest(source.headers, noBody)
+  localAuthorization(headers, icn)
+  const response = await fetchTarget(new URL(`/v1/models${incoming.search}`, icn.origin), {
+    method: "GET",
+    headers,
+    signal,
+    ...localEngineFetch,
+  })
+  if (!response.ok) return responseFromUpstream(response)
+  const payload = await response.json() as Record<string, unknown>
+  if (Array.isArray(payload.data)) {
+    payload.data = payload.data.map((entry) => {
+      if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return entry
+      const model = entry as Record<string, unknown>
+      if (typeof model.id !== "string" || model.id.startsWith(LOCAL_HERMES_MODEL_PREFIX)) return entry
+      return { ...model, id: `${LOCAL_HERMES_MODEL_PREFIX}${model.id}` }
+    })
+  }
+  const responseHeaders = new Headers(response.headers)
+  for (const header of [...HOP_BY_HOP_HEADERS, ...BYTE_DESCRIBING_HEADERS]) {
+    responseHeaders.delete(header)
+  }
+  responseHeaders.set("content-type", "application/json")
+  return new Response(JSON.stringify(payload), {
+    status: response.status,
+    statusText: response.statusText,
+    headers: responseHeaders,
+  })
+}
+
+const stripHermesModelPathPrefix = (targetPath: string): string => {
+  const encodedPrefix = encodeURIComponent(LOCAL_HERMES_MODEL_PREFIX)
+  if (targetPath.startsWith(`/models/${LOCAL_HERMES_MODEL_PREFIX}`)) {
+    return `/models/${targetPath.slice(`/models/${LOCAL_HERMES_MODEL_PREFIX}`.length)}`
+  }
+  if (targetPath.startsWith(`/models/${encodedPrefix}`)) {
+    return `/models/${targetPath.slice(`/models/${encodedPrefix}`.length)}`
+  }
+  return targetPath
+}
+
+/**
+ * Hermes OpenAI-compatible proxy. Hermes v0.23.6+ treats leading `hf:` and
+ * `local:` model prefixes as built-in provider aliases (`huggingface` / `custom`)
+ * during startup routing, so Magnitude exposes local models to Hermes under
+ * `magnitude-local/<canonicalId>` and strips that prefix on requests to ICN.
+ */
+export const proxyHermesInferenceRequest = async (
+  source: Request,
+  icn: InferenceProxyTarget,
+  fetchTarget: InferenceFetch = fetch,
+  signal: AbortSignal = source.signal,
+): Promise<Response> => {
+  const incoming = new URL(source.url)
+  const targetPath = incoming.pathname.slice(HERMES_PROXY_PREFIX.length) || "/"
+  if (source.method === "GET" && targetPath === "/models") {
+    return hermesLocalModels(source, incoming, icn, fetchTarget, signal)
+  }
+  if (source.method === "POST" && (targetPath === "/chat/completions" || targetPath === "/responses")) {
+    const encoding = source.headers.get("content-encoding")?.trim().toLowerCase()
+    if (encoding !== undefined && encoding !== "" && encoding !== "identity") {
+      return openAiGatewayError(
+        `Unsupported request Content-Encoding: ${encoding}`,
+        415,
+        "unsupported_content_encoding",
+      )
+    }
+    const bytes = await readBoundedBody(source, MAX_HERMES_ROUTING_BODY_BYTES)
+    if (bytes === undefined) {
+      return openAiGatewayError(
+        "Request body exceeds the 128 MB routing limit",
+        413,
+        "request_too_large",
+      )
+    }
+    const classified = classifyRoutingBytes(bytes, invalidCodex)
+    let forwardedBody: ForwardedBody = originalBody(requestBody(bytes))
+    if (classified._tag === "Body" && classified.body.model.startsWith(LOCAL_HERMES_MODEL_PREFIX)) {
+      const canonicalModel = classified.body.model.slice(LOCAL_HERMES_MODEL_PREFIX.length)
+      if (canonicalModel.length === 0) {
+        return openAiGatewayError(
+          "Local model alias is missing its canonical model ID",
+          400,
+          "invalid_model",
+        )
+      }
+      forwardedBody = rewrittenBody(requestBody(rewrittenLocalBody(classified.body, canonicalModel)))
+    }
+    const local = forwardedRequest(source.headers, forwardedBody)
+    localAuthorization(local.headers, icn)
+    const response = await fetchTarget(new URL(`/v1${targetPath}${incoming.search}`, icn.origin), {
+      method: source.method,
+      headers: local.headers,
+      body: local.body,
+      signal,
+      ...localEngineFetch,
+    })
+    return responseFromUpstream(response)
+  }
+  const normalizedPath = stripHermesModelPathPrefix(targetPath)
+  const { headers, body } = forwardedRequest(source.headers, originalBody(source.body))
+  localAuthorization(headers, icn)
+  const response = await fetchTarget(new URL(`/v1${normalizedPath}${incoming.search}`, icn.origin), {
+    method: source.method,
+    headers,
+    body,
+    signal,
+    ...localEngineFetch,
+  })
+  return responseFromUpstream(response)
+}
+
 export const proxyLocalAnthropicInferenceRequest = async (
   source: Request,
   icn: InferenceProxyTarget,
@@ -836,6 +985,16 @@ export const makeCodexGateway = (
 ): Context.Tag.Service<CodexGateway> => CodexGateway.of({
   route: (source) => Effect.tryPromise({
     try: (signal) => proxyCodexInferenceRequest(source, icn, fetchTarget, signal),
+    catch: (cause) => new InferenceGatewayFailed({ cause }),
+  }),
+})
+
+export const makeHermesGateway = (
+  icn: InferenceProxyTarget,
+  fetchTarget: InferenceFetch = fetch,
+): Context.Tag.Service<HermesGateway> => HermesGateway.of({
+  route: (source) => Effect.tryPromise({
+    try: (signal) => proxyHermesInferenceRequest(source, icn, fetchTarget, signal),
     catch: (cause) => new InferenceGatewayFailed({ cause }),
   }),
 })

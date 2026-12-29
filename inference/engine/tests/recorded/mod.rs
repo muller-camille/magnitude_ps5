@@ -78,11 +78,18 @@ fn recorded_setup(
         reclaim_band: 0,
         counted: seismic::Counted { at, lag: at_once },
         cold: seismic::ColdPages::default(),
+        evicted_anon: 0,
+        swap_used: 0,
         own_reclaimed: Some(seismic::OwnReclaimed::NONE),
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
+        psi_stall_us: None,
         lag: seismic::Lag { release: at_once, growth: at_once },
+        applied_floor: 0,
+        user_reserve: 0,
+        user_cap: None,
+        commit_headroom: None,
     };
     let status = seismic::Status {
         sample: seismic::Sample {
@@ -91,6 +98,7 @@ fn recorded_setup(
             volumes: Vec::new(),
             executors: topology.executors().iter().map(|executor| executor.id()).collect(),
             grants: Vec::new(),
+            memory_limits: seismic::MemoryLimits::default(),
         },
         runtime: Default::default(),
     };
@@ -101,11 +109,14 @@ fn recorded_setup(
         .expect("the recorded machine has the backend's executor")
         .clone();
     let selected = magnitude_executor::platform::selected(&topology, &status, &release, info, magnitude_executor::platform::GraphPricing::Measured(graph_cost));
+    let device = DeviceRequest::Backend(backend);
     AssessmentSetup {
         structure: Arc::new(AssessmentStructure {
             topology,
             status,
-            device: DeviceRequest::Backend(backend),
+            device,
+            device_selection: magnitude_engine::options::DeviceSelection::Single(device),
+            devices: vec![selected.clone()],
             selected,
             release,
             policy,

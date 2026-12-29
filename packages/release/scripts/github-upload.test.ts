@@ -131,8 +131,8 @@ describe("release upload recovery", () => {
     expect(posts).toBe(4)
   }, 20_000)
 
-  it("uploads multiple assets with bounded concurrency of 3", async () => {
-    const files = Array.from({ length: 6 }, (_, index) => ({
+  it("uploads multiple assets with bounded concurrency of 6", async () => {
+    const files = Array.from({ length: 10 }, (_, index) => ({
       ...file,
       name: `asset-${index}.tar.gz`,
       sha256: `sha-${index}`,
@@ -152,7 +152,7 @@ describe("release upload recovery", () => {
         }),
       }),
     ))
-    expect(maxActive).toBe(3)
+    expect(maxActive).toBe(6)
     expect(completed.sort()).toEqual(files.map((item) => item.name).sort())
   })
 })
@@ -174,6 +174,7 @@ describe("curl upload transport", () => {
     let received = 0
     let contentLength = ""
     let authorization = ""
+    let expectHeader: string | undefined = "not-checked"
     const server = createServer((request, response) => {
       if (request.url === "/error") {
         response.writeHead(500, { "x-github-request-id": "probe-500" }).end("Error saving asset")
@@ -181,6 +182,7 @@ describe("curl upload transport", () => {
       }
       contentLength = request.headers["content-length"] ?? ""
       authorization = request.headers.authorization ?? ""
+      expectHeader = request.headers.expect
       request.on("data", chunk => { received += chunk.length })
       request.on("end", () => response.writeHead(201).end("{}"))
     })
@@ -191,7 +193,7 @@ describe("curl upload transport", () => {
     ).pipe(Effect.provide(CurlReleaseUploadTransport)))
     try {
       await upload("success")
-      expect({ received, contentLength, authorization }).toEqual({ received: bytes, contentLength: String(bytes), authorization: "Bearer test-token" })
+      expect({ received, contentLength, authorization, expectHeader }).toEqual({ received: bytes, contentLength: String(bytes), authorization: "Bearer test-token", expectHeader: undefined })
       await expect(upload("error")).rejects.toThrow("probe-500; Error saving asset")
     } finally {
       server.closeAllConnections()

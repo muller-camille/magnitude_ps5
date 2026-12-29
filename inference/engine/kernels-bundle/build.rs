@@ -34,6 +34,16 @@ const ENTRY_EXCEPTIONS: &[(&str, &[BackendName], &str)] = &[
         "the convolved recurrent decode form's step over the projection's convolved channels; the other backends convolve in `gated_delta_step`",
     ),
     (
+        "delta_product_project_convolved",
+        &[BackendName::Metal],
+        "the convolved Gated DeltaProduct decode form's projection, which also convolves and publishes the windows; the other backends run `delta_product_project`, then `delta_product_step`",
+    ),
+    (
+        "delta_product_step_convolved",
+        &[BackendName::Metal],
+        "the convolved Gated DeltaProduct decode form's step over the projection's convolved channels; the other backends convolve in `delta_product_step`",
+    ),
+    (
         "packing_bound",
         &[BackendName::Metal],
         "a weight's packing bound, which only Metal's token-packing projection forms read",
@@ -83,11 +93,10 @@ const STREAMING_ENTRIES: &[&str] = &[
     "routed_select_streamed",
     "routed_land",
     "routed_site_request",
-    "routed_down_project",
-    "routed_down_sited",
     "routed_output_project",
     "routed_output_sited",
     "routed_gate_up_part",
+    "routed_up_part",
     "routed_step",
     "routed_scratch_request",
     "routed_round",
@@ -261,6 +270,11 @@ const TREE_EXCEPTIONS: &[(&str, &[BackendName], &str)] = &[
         "the gated-delta convolution and window publication, apart from `recurrent.h` because the Metal-only `gated_delta_step_convolved` binds no window; the other backends keep them in their recurrent library",
     ),
     (
+        "lib/recurrent/delta_product_convolution",
+        &[BackendName::Metal],
+        "the Gated DeltaProduct convolution and window publication, apart from `delta_product.h` because the Metal-only `delta_product_step_convolved` binds no window; the other backends keep them in their delta_product library",
+    ),
+    (
         "lib/recurrent/chunk",
         &[BackendName::Metal, BackendName::Cuda, BackendName::Vulkan],
         "the chunked delta-rule entries' common code, shared by `gated_delta_chunk` and `kimi_delta_chunk` (CUDA and Metal: the piece geometry and helpers beside each rule's WY form; Vulkan: both entries' launches); the CPU's chunk entries run the row-sequential advance of `lib/recurrent/recurrent`",
@@ -317,6 +331,10 @@ const STREAMING_LIBRARIES: &[(&str, &str)] = &[
     (
         "lib/routed/gate_up",
         "the decode expansion's body, shared by `routed_gate_up` and `routed_gate_up_part`",
+    ),
+    (
+        "lib/routed/up",
+        "the decode up-only expansion's body, shared by `routed_up` and `routed_up_part`",
     ),
     (
         "lib/routed/output_sum",

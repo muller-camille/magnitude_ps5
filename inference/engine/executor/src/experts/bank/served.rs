@@ -1,12 +1,11 @@
 use super::{ExpertBank, HeldTable};
 use magnitude_cost_model::LiveDecode;
 use crate::planning::BankTier;
-use crate::domain::{BankHolding, BankResize, BankResized, BankStep, DomainError, ElasticBank, ExpertResidency, ResizeTimes, TableResidency};
+use crate::domain::{BankHolding, BankResize, BankResized, BankStep, DomainError, ElasticBank, ExpertResidency, GrowthMode, ResizeTimes, TableResidency};
 use crate::experts::derived::{BankShape, HoldingTarget};
-use crate::memory::ledger::{CacheReclaimer, Claim, CommittedKind, DeviceLedgers, ReclaimError, Recorded};
+use crate::memory::ledger::{CacheReclaimer, Claim, CommittedKind, DeviceLedgers, ReclaimError, ReclaimOutcome, Recorded, ReliefBoundary};
 use crate::CompletionWake;
 use std::time::{Duration, Instant};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 /// Whether a banked stored table is small enough (`< 2%` of the bank's live
@@ -36,28 +35,34 @@ struct TableReclaimer {
 }
 
 impl CacheReclaimer for TableReclaimer {
-    fn reclaim(&self, need: u64) -> Result<u64, ReclaimError> {
-        if need == 0 {
-            return Ok(0);
+    fn reclaim(&self, need: u64, boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> {
+        if need == 0 || boundary == ReliefBoundary::InFlight {
+            return Ok(ReclaimOutcome::AtFloor);
         }
         let (Some(bank), Some(table)) = (self.bank.upgrade(), self.table.upgrade()) else {
-            return Err(ReclaimError::AtFloor);
+            return Ok(ReclaimOutcome::AtFloor);
         };
         if keep_table_resident(&bank, self.ceiling).map_err(ReclaimError::Invariant)? {
-            return Err(ReclaimError::AtFloor);
+            return Ok(ReclaimOutcome::AtFloor);
         }
-        // Wait for a gap between flights before mutating a stored table's slabs.
+        // Wait for a gap between flights before mutating a stored table's slabs;
+        // report `Pending` when records above floor exist so callers wait rather
+        // than treating busy reclaimable table cache as `AtFloor` (#620).
         if !bank.watcher.shared().in_gap() {
-            return Err(ReclaimError::AtFloor);
+            return Ok(if table.records() > self.floor {
+                ReclaimOutcome::Pending
+            } else {
+                ReclaimOutcome::AtFloor
+            });
         }
         let from = table.records();
         if from <= self.floor {
-            return Err(ReclaimError::AtFloor);
+            return Ok(ReclaimOutcome::AtFloor);
         }
         let (block, granule) = (bank.plan.table_block(), bank.plan.table_granule());
         let charge = |records: u64| crate::planning::BankTable::charge(block, granule, records).map_err(ReclaimError::Invariant);
         let Some(to) = crate::planning::releasing(from, self.floor, need, charge)? else {
-            return Err(ReclaimError::AtFloor);
+            return Ok(ReclaimOutcome::AtFloor);
         };
         let holding = BankHolding::Table { table: self.index };
         let tier = bank
@@ -84,9 +89,12 @@ impl CacheReclaimer for TableReclaimer {
                     .map_err(|error| ReclaimError::Invariant(error.to_string()))?;
                 Ok(returned)
             })?;
-        match returned {
-            0 => Err(ReclaimError::AtFloor),
-            n => Ok(n),
+        if returned > 0 {
+            Ok(ReclaimOutcome::Reclaimed(returned))
+        } else if bank.pool_releasing(tier).is_some() {
+            Ok(ReclaimOutcome::Pending)
+        } else {
+            Ok(ReclaimOutcome::AtFloor)
         }
     }
 }
@@ -97,15 +105,15 @@ impl CacheReclaimer for TableReclaimer {
 pub(crate) struct ServedBank {
     bank: Arc<ExpertBank>,
     tables: Vec<HeldTable>,
+    /// Whether the domain's ledgers have a separate host-staging store
+    /// (discrete GPUs) rather than unified device+host memory.
+    split_host: bool,
     /// The resizes of tables done when asked, each until an advance
     /// reports it, in the order they were done.
     finished: Mutex<std::collections::VecDeque<BankResized>>,
     /// Its committed claims, held for the load: a linked tier's landing
     /// rows and each holding's floor.
     _floors: Vec<Claim>,
-    /// Whether post-startup host-tier backing ([`Self::begin_host_backing`])
-    /// has already been started; makes `begin_host_backing` idempotent.
-    host_backing_started: AtomicBool,
 }
 
 impl ServedBank {
@@ -140,9 +148,9 @@ impl ServedBank {
         let served = Self {
             bank,
             tables,
+            split_host: ledgers.has_separate_host(),
             finished: Mutex::default(),
             _floors: Vec::new(),
-            host_backing_started: AtomicBool::new(false),
         };
         let mut floors = Vec::new();
         if let Some(need) = served.bank.plan.landing().map_err(DomainError::invariant)? {
@@ -157,7 +165,8 @@ impl ServedBank {
                 BankHolding::Host => floor.saturating_sub(landed),
                 _ => floor,
             };
-            let store = ledgers.of(target.tier).store();
+            let ledger = ledgers.of(target.tier);
+            let store = ledger.store();
             floors.push(recorded.carve(&store, CommittedKind::BankFloor, floor));
             let from = (target.charge)(target.shape.floor_slots());
             let above = (target.charge)(target.at) - from;
@@ -169,7 +178,7 @@ impl ServedBank {
                 holding => {
                     let reclaim = served.bank.cache.reclaim_for(holding);
                     let kind = super::cache::BankCache::cache_kind(holding);
-                    served.bank.cache.hold(holding, recorded.carve(&store, CommittedKind::Backing(crate::memory::ledger::PoolClass::Records), above).into_backed_cache(kind, reclaim));
+                    served.bank.cache.hold(holding, recorded.carve(&store, CommittedKind::Backing(ledger.records_class()), above).into_backed_cache(kind, reclaim));
                 }
             }
         }
@@ -180,76 +189,19 @@ impl ServedBank {
     /// Whether this bank has a linked host tier with planned load-time host
     /// slots awaiting post-domain backing ([`Self::begin_host_backing`]).
     pub(crate) fn has_planned_host_tier(&self) -> bool {
-        self.bank.plan.host_slots > 0 && self.bank.host_tier().is_some()
+        self.bank.has_planned_host_tier()
     }
 
-    /// Most host slots in `[0, limit]` that fit within the host tier's current
-    /// charged bytes plus `device_room` additional bytes on the device's
-    /// host-tier heap.
-    fn device_host_slots(&self, limit: u64, device_room: u64) -> u64 {
-        let counts = &self.bank.counts;
-        let above_floor = self
-            .bank
-            .host_charged()
-            .saturating_add(device_room)
-            .saturating_sub(counts.host_charge(0));
-        let shape = BankShape::new(self.bank.plan.tier_block_bytes(BankTier::Host), 0, limit, limit);
-        crate::experts::derived::target_slots(above_floor, &shape, &|s| counts.host_charge(s))
+    /// Transition the underlying bank from `BankPhase::Loading` to
+    /// `BankPhase::Serving` once load and warmup complete.
+    pub(crate) fn seal_load(&self, seal: super::LoadComplete) {
+        self.bank.seal_load(seal);
     }
 
     /// Start background backing of the linked host tier after domain
-    /// allocation, clamped to what the fresh post-domain `HostRam` reading
-    /// and any device-side host-tier heap budget (such as Vulkan's GTT heap)
-    /// actually admit. Any slots trimmed below `plan.host_slots` are shed
-    /// from `BankCache` immediately so no phantom `CacheKind::Bank` bytes
-    /// remain in the ledger.
+    /// allocation, delegating to [`ExpertBank::begin_host_backing`].
     pub(crate) fn begin_host_backing(&self, ledgers: &DeviceLedgers) -> Result<(), DomainError> {
-        if !self.has_planned_host_tier() || self.host_backing_started.swap(true, Ordering::AcqRel) {
-            return Ok(());
-        }
-        let trimmed = seismic::return_freed_pages();
-        if trimmed > 0 {
-            tracing::info!("returned {trimmed} freed host bytes before host tier backing");
-        }
-        let host_estimate = ledgers.host().estimate();
-        let planned = self.bank.plan.host_slots;
-        let device_room = self.bank.device.host_tier_headroom();
-        let mut clamped = crate::experts::derived::clamped_host_slots(&host_estimate, &self.bank.plan);
-        if let Some(device_room) = device_room {
-            clamped = clamped.min(self.device_host_slots(planned, device_room));
-        }
-        if self.bank.cache.host_opened() {
-            self.bank.cache.fit(BankHolding::Host, self.above_floor(BankHolding::Host, clamped)?);
-        } else if clamped > 0 {
-            let ledger = ledgers.host();
-            while clamped > 0 {
-                let bytes = self.above_floor(BankHolding::Host, clamped)?;
-                match ledger.change(|keeping| {
-                    ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, bytes)
-                }) {
-                    Ok(claim) => {
-                        self.bank.cache.open_host(clamped, Some(claim));
-                        break;
-                    }
-                    Err(_) => clamped -= 1,
-                }
-            }
-        }
-        if clamped < planned {
-            tracing::info!(
-                "host tier backing clamped from {planned} to {clamped} host slots after domain allocation \
-                 (live pinned host import room {} bytes, device host-tier headroom {:?} bytes)",
-                host_estimate.pinned_import_room(),
-                device_room,
-            );
-        }
-        if clamped > 0 {
-            if let Err(error) = self.bank.back_host_to(clamped, ledgers.host().clone()) {
-                self.bank.cache.fit(BankHolding::Host, 0);
-                return Err(error);
-            }
-        }
-        Ok(())
+        self.bank.begin_host_backing(ledgers)
     }
 
     /// The pool `holding` lies in (`ExpertBankPlan::holding_storage`).
@@ -308,6 +260,17 @@ impl ServedBank {
         Ok(self.holding_charge(holding, at)?.saturating_sub(self.holding_charge(holding, self.floor(holding))?))
     }
 
+    /// Whether `self.finished` holds an unreported table resize in `tier` storage.
+    fn finished_in(&self, tier: BankTier) -> Result<bool, DomainError> {
+        let finished = self.finished.lock().expect("table resize outcome");
+        for resized in finished.iter() {
+            if self.storage(resized.holding())? == tier {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether a resize of the holdings in `tier` storage runs: of the
     /// bank's store, the experts' (until its advance finishes it) or a
     /// table's (until an advance reports it); of host RAM, the host tier's
@@ -315,27 +278,24 @@ impl ServedBank {
     /// or its shrink until an advance reports it. Each store resizes on its
     /// own.
     fn running_in(&self, tier: BankTier) -> Result<bool, DomainError> {
-        let finished = self
-            .finished
-            .lock()
-            .expect("table resize outcome")
-            .iter()
-            .map(|resized| self.storage(resized.holding()))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(finished.contains(&tier)
+        Ok(self.finished_in(tier)?
             || match tier {
                 BankTier::Bank => self.bank.resizing(),
                 BankTier::Host => self.bank.host_growing() || self.bank.host_backing(),
             })
     }
 
-    /// Whether a growth may begin: no resize the owner began runs in any
-    /// store. The host tier's backing is the open's, which a growth runs
-    /// beside (the tier's target holds still while it runs, `ServedBank::targets`).
-    fn growth_waits(&self) -> Result<bool, DomainError> {
-        Ok(self.bank.resizing()
-            || self.bank.host_growing()
-            || !self.finished.lock().expect("table resize outcome").is_empty())
+    /// Whether a growth in `tier` storage must wait: a resize the owner began
+    /// runs in that same store. Each store resizes on its own, so a host-tier
+    /// growth never blocks device-bank (`BankTier::Bank`) growth and vice versa.
+    /// The host tier's backing is the open's, which a growth runs beside (the
+    /// tier's target holds still while it runs, `ServedBank::targets`).
+    pub(crate) fn growth_waits(&self, tier: BankTier) -> Result<bool, DomainError> {
+        Ok(self.finished_in(tier)?
+            || match tier {
+                BankTier::Bank => self.bank.resizing(),
+                BankTier::Host => self.bank.host_growing(),
+            })
     }
 
     /// Resize table `index` to `records` records, now: the resize the next
@@ -431,6 +391,10 @@ impl ElasticBank for ServedBank {
         self.bank.slots()
     }
 
+    fn all_whole_published(&self) -> bool {
+        self.bank.all_whole_published()
+    }
+
     #[cfg(test)]
     fn starve(&self, duration: std::time::Duration) -> bool {
         self.bank.starve(duration);
@@ -448,18 +412,7 @@ impl ElasticBank for ServedBank {
     }
 
     fn price(&self, lines: Option<std::sync::Arc<[magnitude_cost_model::ExpertLines]>>, pass: Option<magnitude_cost_model::ExpertPass>, prices: Option<magnitude_cost_model::LaunchPrices>) {
-        let shared = self.bank.watcher.shared();
-        if let (Some(copy), Some(priced)) = (shared.copy(), lines.as_deref()) {
-            let launch = prices.clone().or_else(|| shared.launch_prices());
-            self.bank.transport.update_tier_service_prices(
-                &copy,
-                priced,
-                launch.as_ref(),
-                self.bank.slots(),
-                self.bank.plan.selected(),
-            );
-        }
-        shared.price(lines, pass, prices);
+        self.bank.apply_price(lines, pass, prices);
     }
 
     fn value(&self, value: crate::memory::ledger::Value) {
@@ -479,16 +432,20 @@ impl ElasticBank for ServedBank {
     }
 
     fn draft_window(&self, estimated_seconds: f64) {
-        self.bank.watcher.shared().draft_window(estimated_seconds);
+        self.bank.draft_window(estimated_seconds);
     }
 
     fn draft_tokens(&self, request: crate::operation::RequestId, tokens: &[crate::operation::TokenId]) {
-        self.bank.watcher.shared().draft_tokens(request, tokens.to_vec());
+        self.bank.draft_tokens(request, tokens);
     }
 
     fn stop_growths(&self) {
         // Both stores: a claim's hold would leave either one's slots waiting.
         self.bank.stop_growth(BankTier::Bank);
+        self.bank.stop_growth(BankTier::Host);
+    }
+
+    fn stop_host_growth(&self) {
         self.bank.stop_growth(BankTier::Host);
     }
 
@@ -505,22 +462,9 @@ impl ElasticBank for ServedBank {
     }
 
     fn tier_copy(&self, costs: &crate::assessment::TierCopyCosts) -> Result<(), DomainError> {
-        // The grid first: a copy is priced only by the blocks the device
-        // launches it with.
-        self.bank.tier_copy_blocks(costs.blocks).map_err(DomainError::invariant)?;
-        let shared = self.bank.watcher.shared();
-        if let Some(priced) = shared.priced() {
-            let launch = shared.launch_prices();
-            self.bank.transport.update_tier_service_prices(
-                costs,
-                &priced,
-                launch.as_ref(),
-                self.bank.slots(),
-                self.bank.plan.selected(),
-            );
-        }
-        shared.price_copy(costs);
-        Ok(())
+        self.bank
+            .apply_tier_copy(costs)
+            .map_err(|error| DomainError::from_tensor_for("a list grid's blocks", error, self.split_host))
     }
 
     fn device_convert(&self, lines: &[magnitude_cost_model::RecordLine]) {
@@ -601,45 +545,42 @@ impl ElasticBank for ServedBank {
         let counts = &self.bank.counts;
         let bank_block = plan.tier_block_bytes(BankTier::Bank);
         let floor = counts.floor();
-        let owed_for = |holding: BankHolding, above: u64, block: u64| -> u64 {
-            let claimed = self.bank.cache.owed(holding, above);
-            let shed = self.bank.cache.shortage_shed(holding, above, claimed);
-            if claimed > 0 {
-                claimed.saturating_add(shed)
-            } else if shed >= block {
-                shed
-            } else {
-                0
-            }
+        let owed_for = |holding: BankHolding, above: u64| -> u64 {
+            self.bank.cache.deficit(holding, above)
         };
         let at = self.bank.slots();
+        let bank_bound = if self.bank.all_whole_published() { at } else { plan.ceiling };
         let mut targets = vec![HoldingTarget {
             holding: BankHolding::Experts,
             tier: self.storage(BankHolding::Experts)?,
             at,
-            owed: owed_for(BankHolding::Experts, self.above_floor(BankHolding::Experts, at)?, bank_block),
+            owed: owed_for(BankHolding::Experts, self.above_floor(BankHolding::Experts, at)?),
             prefill_reserve: plan.prefill_idle_class_bytes,
-            shape: BankShape::new(bank_block, floor, plan.ceiling, plan.ceiling),
+            device_headroom: None,
+            shape: BankShape::new(bank_block, floor, plan.ceiling, bank_bound),
             charge: Box::new(move |slots| counts.resident_charge(slots)),
         }];
         if let Some((host, ceiling)) = self.bank.host_tier() {
             assert!(plan.tiered(), "invariant violated: a host tier beside a plan without its pool");
             let host_block = plan.tier_block_bytes(BankTier::Host);
             let sat = counts.host_saturation_at(at);
-            let mut bound = match self.bank.host_backing() {
+            let bound = match self.bank.host_backing() {
                 true => host,
                 false => ceiling.min(sat),
             };
-            if let Some(device_room) = self.bank.device.host_tier_headroom() {
-                bound = bound.min(self.device_host_slots(ceiling, device_room).max(host));
-            }
             targets.push(HoldingTarget {
                 holding: BankHolding::Host,
                 tier: self.storage(BankHolding::Host)?,
                 at: host,
-                owed: owed_for(BankHolding::Host, self.above_floor(BankHolding::Host, host)?, host_block),
-                prefill_reserve: 0,
-                shape: BankShape::host(host_block, ceiling, bound, plan.whole_at(at)),
+                owed: owed_for(BankHolding::Host, self.above_floor(BankHolding::Host, host)?),
+                prefill_reserve: plan.prefill_idle_host_bytes,
+                device_headroom: self.bank.device.host_tier_headroom(),
+                shape: BankShape::host(
+                    host_block,
+                    ceiling,
+                    bound,
+                    self.bank.all_whole_published(),
+                ),
                 charge: Box::new(move |slots| counts.host_charge(slots)),
             });
         }
@@ -654,8 +595,9 @@ impl ElasticBank for ServedBank {
                 holding,
                 tier,
                 at: records,
-                owed: owed_for(holding, self.above_floor(holding, records)?, block.held),
+                owed: owed_for(holding, self.above_floor(holding, records)?),
                 prefill_reserve: 0,
+                device_headroom: None,
                 shape: BankShape::new(block.held, table_floor, ceiling, ceiling),
                 charge: Box::new(move |records| {
                     crate::planning::BankTable::charge(block, granule, records).expect("invariant violated: a table's charge fits u64 at every size it holds")
@@ -686,6 +628,10 @@ impl ElasticBank for ServedBank {
         self.bank.watcher.shared().measured()
     }
 
+    fn enable_shadows(&self) {
+        self.bank.watcher.shared().enable_shadows();
+    }
+
     fn bank_epoch(&self) -> u64 {
         self.bank.watcher.shared().bank_epoch()
     }
@@ -698,15 +644,27 @@ impl ElasticBank for ServedBank {
         self.bank.watcher.shared().structural_regime_epoch()
     }
 
+    fn host_tier_regime_epoch(&self) -> u64 {
+        self.bank.watcher.shared().host_tier_regime_epoch()
+    }
+
+    fn seal_load(&self, seal: super::LoadComplete) {
+        self.bank.seal_load(seal);
+    }
+
     fn streamed_layers(&self, lines: Arc<[magnitude_cost_model::ExpertLines]>) -> magnitude_cost_model::StreamedLayers {
         self.bank.plan.streamed_layers(lines)
     }
 
-    fn grow(&self, ledgers: &DeviceLedgers, holding: BankHolding, to: u64, wake: CompletionWake) -> Result<BankStep, DomainError> {
-        if self.growth_waits()? {
-            return Ok(BankStep::Running);
+    fn grow(&self, ledgers: &DeviceLedgers, holding: BankHolding, to: u64, mode: GrowthMode, wake: CompletionWake) -> Result<BankStep, DomainError> {
+        // Hard load-phase barrier: refuse elastic growth until `seal_load(LoadComplete)`.
+        if !self.bank.is_serving() {
+            return Ok(BankStep::Deferred);
         }
         let tier = self.storage(holding)?;
+        if self.growth_waits(tier)? {
+            return Ok(BankStep::Running);
+        }
         if let Some(pool) = self.bank.pool_releasing(tier) {
             pool.wake_on_release(move || wake.complete());
             return Ok(BankStep::Running);
@@ -721,20 +679,44 @@ impl ElasticBank for ServedBank {
         let from = self.holding_charge(holding, at)?;
         let bytes = self.holding_charge(holding, to)? - from;
         let ledger = ledgers.of(tier);
-        let Ok(claim) = ledger.change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, bytes)) else {
+        let mut exact_alloc = match holding {
+            BankHolding::Experts => Some(self.bank.new_block_bytes(BankTier::Bank, to)),
+            BankHolding::Host => Some(self.bank.new_block_bytes(BankTier::Host, to)),
+            BankHolding::Table { .. } => None,
+        };
+        if let Some(exact) = exact_alloc {
+            if exact > 0
+                && !self.records_releasing(tier)
+                && ledger.estimate().bank_spare() > 0
+                && self.bank.return_free_blocks(tier, exact)? > 0
+            {
+                exact_alloc = Some(self.bank.new_block_bytes(tier, to));
+            }
+        }
+        let Ok(claim) = ledger.change(|keeping| match (tier, exact_alloc) {
+            (BankTier::Host, Some(exact)) => {
+                ledger.backing_pinned_exact(&keeping.claims(), bytes, exact)
+            }
+            (BankTier::Host, None) => ledger.backing_pinned(&keeping.claims(), bytes),
+            (BankTier::Bank, Some(exact)) => {
+                ledger.backing_exact(&keeping.claims(), ledger.records_class(), bytes, exact)
+            }
+            (BankTier::Bank, None) => {
+                ledger.backing(&keeping.claims(), ledger.records_class(), bytes)
+            }
+        }) else {
             return Ok(BankStep::Deferred);
         };
-        // Held before the growth begins: each slot's backing is charged to
-        // it as one change with the slot (`grow_by_slots`), a table's with
-        // its resize ([`Self::resize_table`]).
+        // Merged into the holding's single `Cached` entry immediately so
+        // synchronous admission reclaim can reclaim a running growth.
         self.bank.cache.grow(holding, claim);
         let step = match holding {
-            BankHolding::Experts => self.bank.grow(to, ledger.clone(), wake),
+            BankHolding::Experts => self.bank.grow(to, ledger.clone(), mode, wake),
             BankHolding::Table { table: index } => self.resize_table(index, to, Instant::now(), Duration::ZERO, wake),
             BankHolding::Host => self.bank.grow_host(to, ledger.clone(), wake),
         };
         if !matches!(step, Ok(BankStep::Begun(_))) {
-            self.bank.cache.abandon(holding);
+            self.bank.cache.fit(holding, self.above_floor(holding, self.size(holding))?);
         }
         step
     }
@@ -753,7 +735,6 @@ impl ElasticBank for ServedBank {
                 Some((finished, true)) => Some(finished),
                 // The host tier's backing at open settles its cache entry alone.
                 Some((backed, false)) => {
-                    self.bank.cache.settle(&backed);
                     if matches!(backed, BankResized::GrowthRefused { .. } | BankResized::Grown { refused: Some(_), .. }) {
                         self.bank.watcher.shared().record_growth_refusal();
                     }
@@ -764,13 +745,11 @@ impl ElasticBank for ServedBank {
             },
         };
         if let Some(resized) = &finished {
-            self.bank.cache.settle(resized);
             if matches!(resized, BankResized::GrowthRefused { .. } | BankResized::Grown { refused: Some(_), .. }) {
                 self.bank.watcher.shared().record_growth_refusal();
             }
-            if let BankResized::Grown { holding, .. } = *resized {
-                self.bank.cache.fit(holding, self.above_floor(holding, self.size(holding))?);
-            }
+            let holding = resized.holding();
+            self.bank.cache.fit(holding, self.above_floor(holding, self.size(holding))?);
         }
         Ok(finished)
     }
@@ -784,7 +763,34 @@ impl ElasticBank for ServedBank {
     }
 
     fn wants_gap(&self) -> bool {
-        self.bank.watcher.shared().policy_staged()
+        self.bank.watcher.shared().policy_staged() || self.bank.rehome_wants_gap()
+    }
+
+    fn settle_homes(&self, ledgers: &DeviceLedgers, allow_disk_fill: bool) -> Result<bool, DomainError> {
+        self.bank
+            .rehome_and_fill_homes(ledgers, allow_disk_fill)
+            .map_err(DomainError::invariant)
+    }
+
+    fn can_begin_settle_homes(&self, ledgers: &DeviceLedgers, allow_disk_fill: bool) -> bool {
+        self.bank.can_begin_rehome(ledgers, allow_disk_fill)
+    }
+
+    fn begin_settle_homes(
+        &self,
+        ledgers: &DeviceLedgers,
+        allow_disk_fill: bool,
+        wake: CompletionWake,
+    ) -> Result<bool, DomainError> {
+        self.bank.begin_rehome(ledgers, allow_disk_fill, wake)
+    }
+
+    fn advance_rehome(&self) -> Result<bool, DomainError> {
+        self.bank.advance_rehome()
+    }
+
+    fn stop_rehome(&self) {
+        self.bank.stop_rehome();
     }
 
     fn cover(&self) -> crate::ExpertCover {
@@ -793,6 +799,14 @@ impl ElasticBank for ServedBank {
 
     fn wait_covered(&self) -> Result<(), DomainError> {
         self.bank.watcher.shared().wait_covered().map_err(DomainError::invariant)
+    }
+
+    fn records_releasing(&self, tier: BankTier) -> bool {
+        self.bank.pool_releasing(tier).is_some()
+    }
+
+    fn return_free_blocks(&self, tier: BankTier, need: u64) -> Result<u64, DomainError> {
+        self.bank.return_free_blocks(tier, need)
     }
 
     fn residency(&self) -> Result<ExpertResidency, DomainError> {

@@ -318,6 +318,14 @@ impl Default for ExprArena {
     }
 }
 
+impl Drop for ExprArena {
+    fn drop(&mut self) {
+        let arena = self.identity();
+        poly::clear_thread_cache_for(arena);
+        crate::check::prove::clear_thread_caches_for(arena);
+    }
+}
+
 impl ExprArena {
     pub fn new() -> Self {
         Self {
@@ -1145,6 +1153,20 @@ arena_handle_wire!(Node, ErasedScalarExpr, |owner, index| ErasedScalarExpr {
     owner,
     index
 });
+
+impl AnyExpr {
+    /// Deterministic structural ordering key within an arena: variant tag,
+    /// node ordinal, and owning arena identity.
+    pub(crate) fn order_key(self) -> (u8, u32, ArenaId) {
+        match self {
+            Self::Nat(e) => (0, e.index, e.owner),
+            Self::Int(e) => (1, e.index, e.owner),
+            Self::Bool(e) => (2, e.index, e.owner),
+            Self::Duration(e) => (3, e.index, e.owner),
+            Self::Scalar(e) => (4, e.index, e.owner),
+        }
+    }
+}
 
 impl From<NatExpr> for AnyExpr {
     fn from(e: NatExpr) -> Self {

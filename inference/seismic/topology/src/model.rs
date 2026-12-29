@@ -8,7 +8,7 @@
 //! shape: every path is created between nodes it issued, and an executor's
 //! placements name only the access paths created for that executor.
 
-use crate::kind::{Kind, KindReport, NativeKind};
+use crate::kind::{Kind, KindMemory, KindReport, NativeKind};
 use crate::placement::Contract;
 use crate::processors::{HostNode, Processors};
 use crate::selector::ExecutorSelector;
@@ -161,10 +161,21 @@ pub enum ReportedBy {
     /// `DedicatedSystemMemory` together: the memory the OS does not manage
     /// that it reports as the adapter's.
     DxgiDedicatedMemory,
+    /// DXGI `DXGI_ADAPTER_DESC1::SharedSystemMemory`: WDDM's static ceiling
+    /// on non-local (shared GPU / system) host memory mappable by the adapter
+    /// (typically 50% of system RAM).
+    DxgiSharedSystemMemory,
+    /// Linux DRM sysfs `mem_info_vram_total` (e.g. AMD `amdgpu` BIOS UMA
+    /// carve-out excluded from `/proc/meminfo` `MemTotal`).
+    LinuxDrmVramTotal,
     /// DXGI `IDXGIAdapter3::QueryVideoMemoryInfo(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)`:
     /// WDDM's per-process local video memory budget (and remaining headroom
     /// `Budget - CurrentUsage`) on Windows.
     DxgiLocalBudget,
+    /// DXGI `IDXGIAdapter3::QueryVideoMemoryInfo(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)`:
+    /// WDDM's per-process non-local (shared GPU / system) video memory budget
+    /// headroom (`Budget - CurrentUsage`) on Windows.
+    DxgiNonLocalBudget,
     /// The filesystem's size (`statvfs` blocks, `GetDiskFreeSpaceExW`
     /// total).
     FilesystemSize,
@@ -363,9 +374,24 @@ impl Limits {
     /// Where it cannot report them: such an executor is unavailable
     /// (`Availability::Unavailable`), so nothing plans for or opens it.
     pub fn allocations(&self) -> NativeAllocations {
-        self.allocations.clone().unwrap_or_else(|error| panic!("invariant violated: the allocations of an unavailable executor are read: {error}"))
+        let mut allocations = self.allocations.clone().unwrap_or_else(|error| {
+            panic!("invariant violated: the allocations of an unavailable executor are read: {error}")
+        });
+        allocations.max_allocation = allocations.max_allocation.min(self.max_allocation.bytes());
+        allocations
     }
 }
+
+/// Practical per-pool `VkDeviceMemory` BDA object budget on Windows WDDM
+/// Vulkan (`is_wddm == true`), where every `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT`
+/// block is registered in `dxgmms2.sys`'s global per-device residency list and
+/// validated/paged on queue submissions. Packing large finite-capacity pools
+/// (such as multi-thousand-granule expert banks) to at most ~288 blocks keeps
+/// total simultaneous WDDM BDA objects well under ~512 (#901) without inflating
+/// `NativeAllocations::least`, `absent` granules, small KV/state pools,
+/// `create_block` soft padding, or `vulkan_non_device_local_submit_reserve`
+/// (#961, #954).
+pub const WDDM_TARGET_POOL_OBJECTS: u64 = 288;
 
 /// How an executor's API makes its native allocations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -377,11 +403,25 @@ pub struct NativeAllocations {
     /// What it rounds each allocation's bytes up to, at least 1 (CUDA's
     /// allocation granularity, `cuMemGetAllocationGranularity`).
     pub granularity: u64,
+    /// The largest single allocation the device permits
+    /// (`Limits::max_allocation.bytes()`, e.g. Vulkan `maxMemoryAllocationSize`
+    /// such as 4 GiB - 4 on Linux RADV or 2 GiB on Windows AMD); `u64::MAX`
+    /// when unbounded.
+    pub max_allocation: u64,
+    /// Soft per-pool block count budget for large finite-capacity granule
+    /// pools (`block_bytes_for_capacity(..., Some(cap))`), or `0` when
+    /// unbounded. Set to [`WDDM_TARGET_POOL_OBJECTS`] on Windows WDDM Vulkan.
+    pub target_pool_objects: u64,
 }
 
 impl NativeAllocations {
-    /// An API that bounds no count and rounds nothing.
-    pub const EXACT: Self = Self { least: 0, granularity: 1 };
+    /// An API that bounds no count, rounds nothing, and imposes no single-allocation cap.
+    pub const EXACT: Self = Self {
+        least: 0,
+        granularity: 1,
+        max_allocation: u64::MAX,
+        target_pool_objects: 0,
+    };
 }
 
 /// What bounds an executor's single allocation.
@@ -439,7 +479,8 @@ pub struct Executor {
     /// `DeviceInfo::side_family.is_some()`; Metal / CPU: false).
     has_side_queue: bool,
     /// Whether this executor runs under Windows WDDM (`CudaReport::luid.is_some()`
-    /// on CUDA; false on Linux, Windows TCC, and non-CUDA backends).
+    /// on CUDA or non-CPU `VulkanMemory::luid.is_some()` on Vulkan; false on
+    /// Linux, macOS, Windows TCC, and CPU/software executors).
     wddm: bool,
     /// Hardware properties queried from the backend API for contract evaluation
     /// (shared memory, threadgroup size, subgroup width, compute units).
@@ -511,9 +552,10 @@ impl Executor {
     pub fn fills_beside_compute(&self) -> bool {
         self.backend().fills_beside_compute() && self.has_side_queue
     }
-    /// Whether this executor runs under Windows WDDM (`cuDeviceGetLuid`
-    /// returns `Some` on CUDA; always false on Linux, Windows TCC, and
-    /// non-CUDA backends).
+    /// Whether this executor runs under Windows WDDM: a non-CPU GPU whose
+    /// backend reports an adapter LUID matched to a Windows DXGI adapter in
+    /// `Reports::adapters` (always false on Linux including WSL2, macOS,
+    /// Windows TCC, and CPU).
     pub fn is_wddm(&self) -> bool {
         self.wddm
     }
@@ -523,8 +565,8 @@ impl Executor {
     }
     /// The kinds a buffer of `contract` is allocated from, in order: an
     /// allocation lands on the first with room along its paths
-    /// (`placement::place`). Empty when no kind is admitted, and for an
-    /// unavailable executor.
+    /// (`placement::place`). Non-empty for every available executor; empty
+    /// for an unavailable executor.
     pub fn placement(&self, contract: Contract) -> &[KindId] {
         &self.placed[contract as usize].kinds
     }
@@ -626,6 +668,10 @@ pub enum GrantKind {
     DeviceUnopened,
     /// Device's own dedicated memory, queried only through an opened executor (CUDA discrete).
     DeviceOpened,
+    /// Discrete GPU's driver-capped non-local / shared host-RAM aperture
+    /// (Windows WDDM `NON_LOCAL` shared GPU memory on CUDA/Vulkan, or Vulkan
+    /// discrete non-device-local GTT/shared heap).
+    DiscreteHostAperture,
 }
 
 /// A path's grant, and where its live status is read without an opened
@@ -662,6 +708,20 @@ impl AccessPath {
     }
 }
 
+/// The physical fabric carrying a GPU-to-GPU transfer path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum InterconnectKind {
+    /// Direct high-speed GPU-to-GPU fabric (NVLink / NVSwitch), isolated from
+    /// PCIe and host RAM contention domains.
+    NvLink,
+    /// Direct peer-to-peer DMA over PCIe (`cuDeviceCanAccessPeer == 1` without
+    /// NVLink-class native peer atomics), sharing PCIe link bandwidth.
+    PcieP2p,
+    /// Staged through pinned/mapped host memory (`HostRam`), sharing both PCIe
+    /// link bandwidth and host RAM bandwidth.
+    HostStaged,
+}
+
 /// Bytes moved from one store to another by an executor's copy mechanism.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransferPath {
@@ -669,6 +729,7 @@ pub struct TransferPath {
     from: StoreId,
     to: StoreId,
     by: ExecutorId,
+    interconnect: Option<InterconnectKind>,
 }
 
 impl TransferPath {
@@ -687,6 +748,11 @@ impl TransferPath {
     /// The executor whose copy mechanism moves them.
     pub fn by(&self) -> ExecutorId {
         self.by
+    }
+    /// The GPU-to-GPU interconnect fabric for peer transfers; `None` for
+    /// `HostRam <-> DeviceMemory` and `Volume -> HostRam` paths.
+    pub fn interconnect(&self) -> Option<InterconnectKind> {
+        self.interconnect
     }
 }
 
@@ -757,6 +823,11 @@ pub enum GrantSource {
     /// (`IDXGIAdapter3::QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)`),
     /// matched by the adapter's LUID.
     DxgiLocalBudget { luid: [u8; 8] },
+    /// Windows WDDM non-local (shared GPU / system) video memory budget less
+    /// current process usage
+    /// (`IDXGIAdapter3::QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)`),
+    /// matched by the adapter's LUID.
+    DxgiNonLocalBudget { luid: [u8; 8] },
 }
 
 impl DeviceTopology {
@@ -872,6 +943,63 @@ impl DeviceTopology {
     pub fn shared_ranges_lie_in_device_memory(&self, executor: &Executor) -> bool {
         let store = |contract| self.first_store(executor, contract);
         store(Contract::Shared).is_some() && store(Contract::Shared) == store(Contract::DeviceOnly)
+    }
+
+    /// Whether `Contract::Upload` reaches every non-window device-local heap
+    /// or dedicated device-memory carve-out that `Contract::DeviceOnly` places
+    /// on `executor`.
+    ///
+    /// False on:
+    /// - discrete GPUs without ReBAR,
+    /// - integrated Vulkan GPUs (such as non-ReBAR Windows AMD APUs) whose
+    ///   large `device_local` carve-out heap is unmapped (`Reach::Device`
+    ///   only), restricting `Contract::Upload` to the smaller shared heap, and
+    /// - split-carveout unified CUDA GPUs (such as Windows ARM64 RTX Spark
+    ///   N1X with a 96 GiB DXGI dedicated GPU carve-out beside 30.5 GiB
+    ///   Windows host RAM, Issue #630), where `Contract::DeviceOnly`
+    ///   (`KindMemory::DeviceMemory`, `cuMemAlloc`) allocates from the
+    ///   dedicated GPU carve-out while `Contract::Upload`
+    ///   (`KindMemory::HostRam`, pinned/registered host memory) is confined
+    ///   to OS-managed host RAM.
+    ///
+    /// Remains true on non-carveout unified CUDA (such as Linux GB10, which
+    /// has no `StoreKind::DeviceMemory` carve-out store and backs managed
+    /// allocations across the full unified RAM pool), unified Apple Silicon
+    /// Metal, and ReBAR Windows APUs (such as Strix Halo).
+    pub fn upload_covers_device_memory(&self, executor: &Executor) -> bool {
+        if !self.shared_ranges_lie_in_device_memory(executor) {
+            return false;
+        }
+        let upload = executor.placement(Contract::Upload);
+        let has_dedicated_store = executor.paths(Contract::DeviceOnly).iter().any(|&path_id| {
+            self.access_path(path_id)
+                .and_then(|path| self.store(path.store()))
+                .is_some_and(|store| matches!(store.kind(), StoreKind::DeviceMemory(_)))
+        });
+        executor.placement(Contract::DeviceOnly).iter().all(|&id| {
+            let Some(kind) = self.kind(id) else {
+                return false;
+            };
+            match kind.memory() {
+                KindMemory::Heap {
+                    index,
+                    device_local: true,
+                    bytes,
+                } if bytes > crate::placement::WINDOW_BYTES => upload.iter().any(|&uid| {
+                    matches!(
+                        self.kind(uid).map(Kind::memory),
+                        Some(KindMemory::Heap { index: u_index, .. }) if u_index == index
+                    )
+                }),
+                KindMemory::DeviceMemory if has_dedicated_store => upload.iter().any(|&uid| {
+                    matches!(
+                        self.kind(uid).map(Kind::memory),
+                        Some(KindMemory::DeviceMemory)
+                    )
+                }),
+                _ => true,
+            }
+        })
     }
     /// Whether `executor` has a host-to-device transfer path (`HostRam -> DeviceMemory`)
     /// that shares the physical `HostRam` store with a host CPU executor's `AccessPath`
@@ -1072,14 +1200,24 @@ impl Builder {
         }
     }
 
-    pub(crate) fn transfer(&mut self, from: StoreId, to: StoreId, by: ExecutorId) {
+    pub(crate) fn transfer(
+        &mut self,
+        from: StoreId,
+        to: StoreId,
+        by: ExecutorId,
+        interconnect: Option<InterconnectKind>,
+    ) {
         let id = TransferPathId {
             revision: self.topology.revision,
             index: index(self.topology.transfer.len()),
         };
-        self.topology
-            .transfer
-            .push(TransferPath { id, from, to, by });
+        self.topology.transfer.push(TransferPath {
+            id,
+            from,
+            to,
+            by,
+            interconnect,
+        });
     }
 
     pub(crate) fn diagnostic(&mut self, diagnostic: Diagnostic) {
@@ -1091,6 +1229,17 @@ impl Builder {
     }
 
     pub(crate) fn finish(self) -> DeviceTopology {
+        for executor in &self.topology.executors {
+            if executor.availability == Availability::Available {
+                for contract in Contract::ALL {
+                    assert!(
+                        !executor.paths(contract).is_empty(),
+                        "invariant violated: available executor {} places no kind for {contract:?}",
+                        executor.selector
+                    );
+                }
+            }
+        }
         self.topology
     }
 }
@@ -1110,7 +1259,8 @@ pub(crate) struct ExecutorReport {
     pub(crate) prefers_direct_prefill: bool,
     /// Distinct side queue for async transfers / fill DMA beside compute.
     pub(crate) has_side_queue: bool,
-    /// Windows WDDM display driver model (`CudaReport::luid.is_some()` on CUDA).
+    /// Windows WDDM display driver model (`CudaReport::luid.is_some()` on CUDA
+    /// or non-CPU `VulkanMemory::luid.is_some()` on Vulkan).
     pub(crate) wddm: bool,
     /// Hardware properties queried from the backend API, when reported.
     pub(crate) properties: Option<seismic_lang::device::DeviceProperties>,
@@ -1205,6 +1355,7 @@ impl ExecutorBuilder<'_> {
             native,
             name: report.name.clone(),
             reach: report.reach,
+            memory: report.memory,
             paths: paths.iter().map(|path| self.paths[path.0]).collect(),
         });
         self.kinds.push(id);

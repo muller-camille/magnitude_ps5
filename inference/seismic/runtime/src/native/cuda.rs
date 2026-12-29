@@ -123,6 +123,7 @@ pub(super) fn encode(
     device: &seismic_cuda::Device,
     replays: &CudaReplays,
     budget: GraphCensus,
+    native: &super::NativeState,
     work: &Encoding<'_, impl DispatchList>,
 ) -> Result<Committed, EncodeFailure> {
     let stream = match work.queue {
@@ -162,23 +163,78 @@ pub(super) fn encode(
             )));
         };
         batch
-            .follow_event(event)
+            .follow_event(&event)
             .map_err(|error| EncodeFailure::uncommitted(CallError::Execution(error)))?;
     }
-    match issue(&mut batch, device, replays, budget, work) {
-        Ok(()) => commit_batch(batch),
-        Err(error) => Err(match batch.abandon() {
-            Ok(fenced) => EncodeFailure {
-                error,
-                committed: fenced.map(Committed::Cuda),
-            },
-            // The stream was waited for, or the context lets nothing more
-            // run: nothing issued runs on.
-            Err(fence) => EncodeFailure::uncommitted(CallError::Unfenced {
-                issue: Box::new(error),
-                fence,
-            }),
-        }),
+    let is_whole_step = work.list.has_cuda_external_ops();
+    let issued = issue(&mut batch, device, replays, budget, native, work);
+    // Any batch that issued host-gated work (whole-step external ops OR native
+    // `TimelineNode::Wait` / `TimelineNode::Park` graphs/waits) MUST use
+    // `commit_no_sync` / `abandon_no_sync` so an end-event recording failure
+    // after launching a parked graph NEVER synchronously blocks on the parked
+    // stream.
+    let no_sync = is_whole_step || batch.is_host_gated();
+    match issued {
+        Ok(()) => {
+            if no_sync {
+                batch
+                    .commit_no_sync()
+                    .map(Committed::Cuda)
+                    .map_err(|fence| {
+                        // GPU work may already be in flight and parked on a
+                        // host gate/timeline; retain backings across Drop and
+                        // return `Unfenced` immediately without deadlocking on sync.
+                        std::mem::forget(Arc::clone(work.retained));
+                        EncodeFailure::uncommitted(CallError::Unfenced {
+                            issue: Box::new(CallError::Execution(fence.clone())),
+                            fence,
+                        })
+                    })
+            } else {
+                commit_batch(batch)
+            }
+        }
+        Err(error) => {
+            let abandoned = if no_sync {
+                batch.abandon_no_sync()
+            } else {
+                batch.abandon()
+            };
+            Err(match abandoned {
+                Ok(Some(fenced)) if is_whole_step => {
+                    // A partial prefix of a host-gated whole-step sequence was
+                    // already enqueued (e.g., `start_gate` was issued before a
+                    // later barrier failed). NEVER wrap this in `committed: Some`
+                    // (which `EncodeFailure::completion` would surface as `Ok`
+                    // and trick the coordinator into opening `start_gate`!).
+                    // Retain backings and return `Unfenced` immediately so the
+                    // coordinator quarantines cleanly without deadlocking peers.
+                    std::mem::forget(Arc::clone(work.retained));
+                    std::mem::forget(fenced);
+                    EncodeFailure::uncommitted(CallError::Unfenced {
+                        issue: Box::new(error),
+                        fence: ExecutionError::SubmissionFailed(
+                            "partial whole-step sequence enqueued before failure".into(),
+                        ),
+                    })
+                }
+                Ok(fenced) => EncodeFailure {
+                    error,
+                    committed: fenced.map(Committed::Cuda),
+                },
+                // The stream was waited for (or skipped sync for host-gated
+                // work): retain backings if host-gated and report Unfenced.
+                Err(fence) => {
+                    if no_sync {
+                        std::mem::forget(Arc::clone(work.retained));
+                    }
+                    EncodeFailure::uncommitted(CallError::Unfenced {
+                        issue: Box::new(error),
+                        fence,
+                    })
+                }
+            })
+        }
     }
 }
 
@@ -187,16 +243,33 @@ pub(super) fn encode(
 /// device addresses `address` names: refused where none of them was
 /// issued.
 ///
+/// For [`super::moves::MoveSubmitMode::IfUnheld`] (`Slots::adopt` Phase 2
+/// copies), atomically checks inside `device.native.order` via non-blocking
+/// [`seismic_cuda::Device::try_drain_host_gated_flights`] that no host-gated
+/// `WAIT_VALUE_32` flight is active before enqueueing `MoveStep::Copy` (so
+/// `AdoptFence` is never trapped behind a parked host gate, while preserving
+/// strict lock order `device.native.order < StackGrowth::memory_gate`).
+/// Ordinary table repoints (`MoveSubmitMode::Normal`, `NoHeldWait`) enqueue
+/// asynchronously without touching `memory_gate`.
+///
 /// # Panics
 /// Where issuing failed after a step was issued (`super::moves::submit`).
-pub(super) fn encode_moves(
+pub(super) fn encode_moves_with(
     device: &seismic_cuda::Device,
     after: &[Arc<dyn DeviceCompletion>],
     steps: &[super::moves::MoveStep<'_>],
+    mode: super::moves::MoveSubmitMode,
     address: impl Fn(&Arc<Allocation>, u64) -> u64,
-) -> Result<Committed, ExecutionError> {
-    use super::moves::MoveStep;
-    let _no_host_gated = device.drain_host_gated_flights();
+) -> Result<Option<Committed>, ExecutionError> {
+    use super::moves::{MoveStep, MoveSubmitMode};
+    let _no_host_gated = match mode {
+        MoveSubmitMode::IfUnheld => match device.try_drain_host_gated_flights() {
+            Some(guard) => Some(guard),
+            None => return Ok(None),
+        },
+        MoveSubmitMode::Normal | MoveSubmitMode::NoHeldWait => None,
+    };
+    let copies_only = !steps.iter().any(|step| matches!(step, MoveStep::Word { .. }));
     let mut batch = DirectBatch::unobserved(device, NativeStream::Compute)?;
     follow_fences(&mut batch, after)?;
     for (index, step) in steps.iter().enumerate() {
@@ -207,17 +280,45 @@ pub(super) fn encode_moves(
             MoveStep::Word { destination, offset, value } => batch.write_u64(address(destination, offset), value),
         };
         if let Err(error) = issued {
-            assert!(index == 0, "invariant violated: ordered moves failed after {index} of them were issued: {error}");
-            // Only waits on the fill stream were issued: the batch ends
-            // behind them.
-            drop(batch.abandon());
-            return Err(error);
+            if index == 0 {
+                // Only waits on the fill stream were issued: the batch ends
+                // behind them.
+                drop(batch.abandon());
+                return Err(error);
+            }
+            if copies_only {
+                // Phase 2 of `Slots::adopt` copies into unreferenced destination
+                // granules without touching live table pointers. Drain any
+                // already-enqueued copies before returning `Err(error)` so the
+                // caller can safely release destination granules under OOM (#634).
+                match batch.abandon() {
+                    Ok(Some(submission)) => {
+                        if submission.finish().is_err() {
+                            let _ = device.drain();
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        let _ = device.drain();
+                    }
+                }
+                return Err(error);
+            }
+            panic!("invariant violated: ordered moves failed after {index} of them were issued: {error}");
         }
     }
-    let committed = batch
-        .commit()
-        .unwrap_or_else(|error| panic!("invariant violated: ordered moves were issued but their end was not recorded: {error}"));
-    Ok(Committed::Cuda(committed))
+    let committed = match batch.commit() {
+        Ok(committed) => committed,
+        Err(error) if copies_only => {
+            // `DirectBatch::commit` (`end(true)`) already synchronized the
+            // stream when event recording failed, so no copy remains in flight.
+            return Err(error);
+        }
+        Err(error) => {
+            panic!("invariant violated: ordered moves were issued but their end was not recorded: {error}");
+        }
+    };
+    Ok(Some(Committed::Cuda(committed)))
 }
 
 /// Encode a batch of host-to-device (`cuMemcpyHtoDAsync`) and device-to-device
@@ -348,6 +449,7 @@ fn issue(
     device: &seismic_cuda::Device,
     replays: &CudaReplays,
     budget: GraphCensus,
+    native: &super::NativeState,
     work: &Encoding<'_, impl DispatchList>,
 ) -> Result<(), CallError> {
     let Encoding { list, repetitions, retained, leading_copies, .. } = *work;
@@ -369,6 +471,32 @@ fn issue(
     // holds them now: a graph records every launch a call can make, and
     // runs those encoded.
     let encoded = list.encoded();
+    if (list.has_cuda_external_ops() || timed)
+        && list
+            .runs()
+            .is_some_and(|runs| runs.iter().any(|run| segment_is_host_gated(run, &run.calls)))
+    {
+        // Classify native `Park` / `Wait` runs BEFORE routing into
+        // `issue_whole_sequence` (which falls back to `launch_direct_whole_sequence`
+        // for sequences carrying native timelines) or the timed fallback, so
+        // `batch.mark_host_gated()` preserves WDDM driver-memory exclusion even
+        // when accompanying external ops are ungated copies.
+        batch.mark_host_gated();
+    }
+    if list.has_cuda_external_ops() {
+        return issue_whole_sequence(
+            batch,
+            device,
+            replays,
+            native,
+            list,
+            &encoded,
+            repetitions,
+            timed,
+            retained,
+            issue_leading_copies,
+        );
+    }
     match list.runs().filter(|_| !timed) {
         Some(runs) => {
             // Each run's calls are one graph of their shape, its timeline
@@ -411,6 +539,807 @@ fn issue(
     Ok(())
 }
 
+/// Sentinel second key word distinguishing whole-sequence graphs with embedded
+/// external CUDA ops from single-run `P = 1` graphs (whose second word is a
+/// call index `calls.start`).
+const WHOLE_SEQUENCE_KEY_SENTINEL: u64 = u64::MAX;
+
+/// Issue a sequence carrying embedded `DirectExternalOp`s as ONE whole-sequence
+/// `DirectGraph` (1 `cuGraphLaunch` per submission), strictly authorized by the
+/// sequence's private `GraphHold` budget (`list.whole_step_hold_budget()`),
+/// falling back to direct stream-ordered execution when timed, ungraphed,
+/// unauthorized (`None`), or private hold capacity is insufficient.
+#[allow(clippy::too_many_arguments)]
+fn issue_whole_sequence(
+    batch: &mut DirectBatch,
+    device: &seismic_cuda::Device,
+    replays: &CudaReplays,
+    native: &super::NativeState,
+    list: &impl DispatchList,
+    encoded: &[Vec<bool>],
+    repetitions: usize,
+    timed: bool,
+    retained: &Arc<dyn Any + Send + Sync>,
+    issue_leading_copies: impl FnOnce(&mut DirectBatch) -> Result<(), CallError>,
+) -> Result<(), CallError> {
+    let Some(private_budget) = list.whole_step_hold_budget() else {
+        native.record_whole_step_direct_fallback();
+        issue_leading_copies(batch)?;
+        for _ in 0..repetitions {
+            launch_direct_whole_sequence(batch, list, encoded)?;
+        }
+        return Ok(());
+    };
+    let Some(runs) = list.runs().filter(|runs| {
+        !timed
+            && !runs.is_empty()
+            && !runs.iter().any(|run| run.launched || !run.timelines.is_empty())
+            && !list.has_timelines()
+    }) else {
+        native.record_whole_step_direct_fallback();
+        issue_leading_copies(batch)?;
+        for _ in 0..repetitions {
+            launch_direct_whole_sequence(batch, list, encoded)?;
+        }
+        return Ok(());
+    };
+
+    let seq_launches: u64 = runs
+        .iter()
+        .flat_map(|run| run.graph.form.iter())
+        .map(|&mask| u64::from(mask.count_ones()))
+        .sum::<u64>()
+        + runs
+            .iter()
+            .filter(|run| {
+                run.mirrors_upload
+                    && !run.calls.is_empty()
+                    && list.upload_mirror(run.calls.start).is_some()
+            })
+            .count() as u64
+        + (0..=list.count())
+            .map(|b| list.cuda_external_ops(b).len() as u64)
+            .sum::<u64>();
+    let incoming = GraphCensus::launch(0)
+        .times(seq_launches)
+        .and_then(GraphCensus::graph);
+    if !incoming.is_some_and(|c| c.within(private_budget)) {
+        native.record_whole_step_direct_fallback();
+        issue_leading_copies(batch)?;
+        for _ in 0..repetitions {
+            launch_direct_whole_sequence(batch, list, encoded)?;
+        }
+        return Ok(());
+    }
+
+    let whole_census = incoming.expect("checked within private_budget above");
+    let graph_cost = runs
+        .first()
+        .map_or(seismic_compiler::graph_cost::GraphCost::None, |run| {
+            super::graph::layout_graph_cost_and_census(&run.graph).0
+        });
+    let whole_shaped = shaped_whole_sequence(list, &runs, encoded);
+    let (taken, _taken_guard) = replays.record_or_direct(
+        std::slice::from_ref(&whole_shaped),
+        private_budget,
+        graph_cost,
+        |_| whole_census,
+        retained,
+        || device.drain().map_err(CallError::Execution),
+        |_| record_whole_sequence(device, list, &runs, encoded).map_err(CallError::Execution),
+    )?;
+    issue_leading_copies(batch)?;
+    for _ in 0..repetitions {
+        match taken[0] {
+            Some(identity) => {
+                native.record_whole_step_replay();
+                replays.replay(
+                    &whole_shaped,
+                    identity,
+                    |graph, update| {
+                        match update {
+                            ReplayUpdate::Launches => {
+                                bind_whole_sequence(device, graph, list, &runs, encoded)?;
+                            }
+                            ReplayUpdate::WordsOnly => {
+                                bind_whole_sequence_mem_ops(graph, list, &runs)?;
+                            }
+                        }
+                        Ok(())
+                    },
+                    |graph| batch.replay(graph).map_err(CallError::Execution),
+                )?;
+            }
+            None => {
+                native.record_whole_step_direct_fallback();
+                launch_direct_whole_sequence(batch, list, encoded)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compute the exact [`GraphCensus`] required to record `list` as one
+/// whole-sequence CUDA graph (`None` if `list` is ineligible or overflows).
+pub(super) fn whole_sequence_census(list: &impl DispatchList) -> Option<GraphCensus> {
+    let runs = list.runs().filter(|runs| {
+        !runs.is_empty()
+            && !runs.iter().any(|run| {
+                run.launched
+                    || run
+                        .timelines
+                        .iter()
+                        .any(|&(_, node)| !matches!(node, TimelineNode::Wait | TimelineNode::Signal))
+            })
+    })?;
+    let seq_launches: u64 = runs
+        .iter()
+        .flat_map(|run| run.graph.form.iter())
+        .map(|&mask| u64::from(mask.count_ones()))
+        .sum::<u64>()
+        + runs
+            .iter()
+            .filter(|run| {
+                run.mirrors_upload
+                    && !run.calls.is_empty()
+                    && list.upload_mirror(run.calls.start).is_some()
+            })
+            .count() as u64
+        + (0..=list.count())
+            .map(|b| (list.cuda_external_ops(b).len() + list.timelines(b).len()) as u64)
+            .sum::<u64>();
+    GraphCensus::launch(0)
+        .times(seq_launches)
+        .and_then(GraphCensus::graph)
+}
+
+/// Compile a standalone whole-sequence `DirectGraph` for an immutable
+/// `CompiledWholeStep` replay descriptor, strictly honoring `budget` (returns
+/// `Ok(None)` if the graph does not fit `budget` or is not eligible).
+pub(super) fn compile_whole_sequence(
+    device: &seismic_cuda::Device,
+    budget: GraphCensus,
+    list: &impl DispatchList,
+) -> Result<Option<DirectGraph>, CallError> {
+    let Some(incoming) = whole_sequence_census(list) else {
+        tracing::warn!(
+            has_timelines = list.has_timelines(),
+            runs = list.runs().map_or(0, |r| r.len()),
+            "CUDA compile_whole_sequence refused: sequence ineligible for whole-sequence capture"
+        );
+        return Ok(None);
+    };
+    if !incoming.within(budget) {
+        tracing::warn!(
+            ?incoming,
+            ?budget,
+            "CUDA compile_whole_sequence refused: graph census exceeds private hold budget"
+        );
+        return Ok(None);
+    }
+    let Some(runs) = list.runs() else {
+        tracing::warn!("CUDA compile_whole_sequence refused: DispatchList::runs() unavailable");
+        return Ok(None);
+    };
+    let encoded = list.encoded();
+    device.drain().map_err(CallError::Execution)?;
+    match record_whole_sequence(device, list, &runs, &encoded) {
+        Ok(graph) => Ok(Some(graph)),
+        Err(
+            ref e @ (ExecutionError::DeviceRefused { .. }
+            | ExecutionError::AllocationCapacity { .. }),
+        ) => {
+            tracing::warn!(
+                ?incoming,
+                "CUDA compile_whole_sequence capacity refusal during instantiate/upload: {e}"
+            );
+            Ok(None)
+        }
+        Err(e) => Err(CallError::Execution(e)),
+    }
+}
+
+/// Compute the exact [`GraphCensus`] required to record a multi-lane
+/// [`super::graph::DagNodeSpec`] DAG (`None` if ineligible or overflows).
+pub(super) fn whole_sequence_dag_census(
+    list: &impl DispatchList,
+    dag_ops: &[super::graph::DagNodeSpec],
+) -> Option<GraphCensus> {
+    use super::graph::DagNodeSpec;
+
+    if dag_ops.is_empty() || list.has_timelines() {
+        return None;
+    }
+    let runs = list.runs()?;
+    if runs.iter().any(|run| run.launched || !run.timelines.is_empty()) {
+        return None;
+    }
+    let mut covered_runs = vec![false; runs.len()];
+    let mut launches = 0u64;
+    for spec in dag_ops {
+        match spec {
+            DagNodeSpec::Run { run_range, .. } => {
+                if run_range.end > runs.len() {
+                    return None;
+                }
+                for run_idx in run_range.clone() {
+                    if covered_runs[run_idx] {
+                        return None;
+                    }
+                    covered_runs[run_idx] = true;
+                    let run = &runs[run_idx];
+                    launches = launches.checked_add(
+                        run.graph
+                            .form
+                            .iter()
+                            .map(|&mask| u64::from(mask.count_ones()))
+                            .sum::<u64>(),
+                    )?;
+                    if run.mirrors_upload
+                        && !run.calls.is_empty()
+                        && list.upload_mirror(run.calls.start).is_some()
+                    {
+                        launches = launches.checked_add(1)?;
+                    }
+                }
+            }
+            DagNodeSpec::PassThrough { .. } => {}
+            DagNodeSpec::Kernel { .. } => {
+                launches = launches.checked_add(1)?;
+            }
+            DagNodeSpec::BatchMemOp { ops, .. } => {
+                if ops.is_empty() {
+                    return None;
+                }
+                launches = launches.checked_add(1)?;
+            }
+            DagNodeSpec::MemcpyDtoH { bytes, .. } | DagNodeSpec::MemcpyHtoD { bytes, .. } => {
+                if *bytes == 0 {
+                    return None;
+                }
+                launches = launches.checked_add(1)?;
+            }
+        }
+    }
+    if !covered_runs.into_iter().all(|c| c) {
+        return None;
+    }
+    GraphCensus::launch(0)
+        .times(launches)
+        .and_then(GraphCensus::graph)
+}
+
+/// Compile a standalone multi-lane DAG `DirectGraph` for an immutable
+/// `CompiledWholeStep` replay descriptor, strictly honoring `budget` (returns
+/// `Ok(None)` if the graph does not fit `budget` or is not eligible).
+pub(super) fn compile_whole_dag_sequence(
+    device: &seismic_cuda::Device,
+    budget: GraphCensus,
+    list: &impl DispatchList,
+    dag_ops: &[super::graph::DagNodeSpec],
+) -> Result<Option<DirectGraph>, CallError> {
+    let Some(incoming) = whole_sequence_dag_census(list, dag_ops) else {
+        tracing::warn!(
+            dag_ops = dag_ops.len(),
+            runs = list.runs().map_or(0, |r| r.len()),
+            has_timelines = list.has_timelines(),
+            "CUDA compile_whole_dag_sequence refused: sequence ineligible or census overflow"
+        );
+        return Ok(None);
+    };
+    if !incoming.within(budget) {
+        tracing::warn!(
+            ?incoming,
+            ?budget,
+            "CUDA compile_whole_dag_sequence refused: graph census exceeds private hold budget"
+        );
+        return Ok(None);
+    }
+    let Some(runs) = list.runs() else {
+        tracing::warn!("CUDA compile_whole_dag_sequence refused: DispatchList::runs() unavailable");
+        return Ok(None);
+    };
+    let encoded = list.encoded();
+    device.drain().map_err(CallError::Execution)?;
+    match record_whole_dag_sequence(device, list, &runs, &encoded, dag_ops) {
+        Ok(graph) => Ok(Some(graph)),
+        Err(
+            ref e @ (ExecutionError::DeviceRefused { .. }
+            | ExecutionError::AllocationCapacity { .. }),
+        ) => {
+            tracing::warn!(
+                ?incoming,
+                "CUDA compile_whole_dag_sequence capacity refusal during instantiate/upload: {e}"
+            );
+            Ok(None)
+        }
+        Err(e) => Err(CallError::Execution(e)),
+    }
+}
+
+/// Record ONE multi-lane CUDA `DirectGraph` from `dag_ops`, preserving
+/// cross-run `DagOrder` hazard tracking on shared mutable `Allocation`s while
+/// allowing independent lanes (e.g. TX/RX Copy-Engine and peer microbatch SM
+/// compute) to run concurrently.
+fn record_whole_dag_sequence(
+    device: &seismic_cuda::Device,
+    list: &impl DispatchList,
+    runs: &[super::PlanRun],
+    encoded: &[Vec<bool>],
+    dag_ops: &[super::graph::DagNodeSpec],
+) -> Result<DirectGraph, ExecutionError> {
+    use super::graph::DagNodeSpec;
+
+    assert_device_idle(device)?;
+    let mut builder = DirectGraphBuilder::new(device)?;
+    let mut dag = super::hazard::DagOrder::default();
+    let mut buffers = Vec::new();
+    let mut reaches = Vec::new();
+    let mut accesses = Vec::new();
+    let mut after = Vec::new();
+    let mut kernel_tokens: Vec<seismic_cuda::DagToken> = Vec::new();
+    let mut spec_sinks: Vec<Vec<seismic_cuda::DagToken>> = Vec::with_capacity(dag_ops.len());
+    let mut incoming: Vec<seismic_cuda::DagToken> = Vec::new();
+
+    let collect_deps = |deps: &[usize],
+                        spec_sinks: &[Vec<seismic_cuda::DagToken>],
+                        into: &mut Vec<seismic_cuda::DagToken>| {
+        into.clear();
+        for &dep in deps {
+            for &tok in &spec_sinks[dep] {
+                if !into.contains(&tok) {
+                    into.push(tok);
+                }
+            }
+        }
+    };
+
+    for spec in dag_ops {
+        match spec {
+            DagNodeSpec::PassThrough { deps } => {
+                collect_deps(deps, &spec_sinks, &mut incoming);
+                spec_sinks.push(incoming.clone());
+            }
+            DagNodeSpec::Kernel { op, deps } => {
+                collect_deps(deps, &spec_sinks, &mut incoming);
+                let tok = builder.push_kernel_deps(op, &incoming)?;
+                spec_sinks.push(vec![tok]);
+            }
+            DagNodeSpec::BatchMemOp { ops, deps } => {
+                collect_deps(deps, &spec_sinks, &mut incoming);
+                let tok = builder.push_batch_mem_op_deps(ops, &incoming)?;
+                spec_sinks.push(vec![tok]);
+            }
+            DagNodeSpec::MemcpyDtoH {
+                dst_host,
+                src_dev,
+                bytes,
+                deps,
+            } => {
+                collect_deps(deps, &spec_sinks, &mut incoming);
+                let tok = builder.push_memcpy_dtoh(*dst_host as *mut u8, *src_dev, *bytes, &incoming)?;
+                spec_sinks.push(vec![tok]);
+            }
+            DagNodeSpec::MemcpyHtoD {
+                dst_dev,
+                src_host,
+                bytes,
+                deps,
+            } => {
+                collect_deps(deps, &spec_sinks, &mut incoming);
+                let tok = builder.push_memcpy_htod(*dst_dev, *src_host as *const u8, *bytes, &incoming)?;
+                spec_sinks.push(vec![tok]);
+            }
+            DagNodeSpec::Run { run_range, deps } => {
+                collect_deps(deps, &spec_sinks, &mut incoming);
+                let mut cur_incoming = incoming.clone();
+                for run_idx in run_range.clone() {
+                    let run = &runs[run_idx];
+                    if run.mirrors_upload && !run.calls.is_empty() {
+                        if let Some((host, device_alloc, bytes)) = list.upload_mirror(run.calls.start) {
+                            let src_host = host
+                                .storage()
+                                .host_address()
+                                .expect("upload mirror source is pinned host memory")
+                                .as_ptr()
+                                .cast_const();
+                            let dst_device = typed_buffer::<Cuda, Executor>(device_alloc).pointer();
+                            let upload_tok = builder.upload_deps(
+                                dst_device,
+                                src_host,
+                                bytes.max(1),
+                                &cur_incoming,
+                            )?;
+                            cur_incoming = vec![upload_tok];
+                        }
+                    }
+                    let run_first_node = kernel_tokens.len();
+                    let mut scope_floor = None;
+                    let mut scope_sinks = Vec::new();
+                    let mut has_intra_outgoing: Vec<bool> = Vec::new();
+                    for index in run.calls.clone() {
+                        let local_idx = index - run.calls.start;
+                        let mask = run.graph.form[local_idx];
+                        if mask == 0 {
+                            continue;
+                        }
+                        buffers.clear();
+                        let dispatch = list.dispatch(index, &mut buffers);
+                        reaches.clear();
+                        list.reaches(index, &mut reaches);
+                        accesses.clear();
+                        super::hazard::dispatch_accesses(&dispatch, &reaches, &mut accesses);
+                        for ordinal in (0..u64::BITS as usize).filter(|&ordinal| holds(mask, ordinal)) {
+                            let alone = dispatch.launches[ordinal].is_some_and(|l| l.barrier.is_some());
+                            let node_idx = kernel_tokens.len();
+                            dag.place_next_scoped(
+                                node_idx,
+                                &accesses,
+                                alone,
+                                run_first_node,
+                                &mut scope_floor,
+                                &mut scope_sinks,
+                                &mut after,
+                            );
+                            let mut has_intra_run_dep = false;
+                            for &p in &after {
+                                if p >= run_first_node {
+                                    has_intra_run_dep = true;
+                                    has_intra_outgoing[p - run_first_node] = true;
+                                }
+                            }
+                            let external_deps: &[seismic_cuda::DagToken] =
+                                if has_intra_run_dep { &[] } else { &cur_incoming };
+                            let allow_programmatic = has_intra_run_dep && after.len() == 1;
+                            let added = with_launch(list, index, ordinal, |launch| {
+                                let runs_now = encoded[index][ordinal] && !launch.is_empty();
+                                builder.launch_deps(
+                                    launch,
+                                    &after,
+                                    external_deps,
+                                    allow_programmatic,
+                                    runs_now,
+                                )
+                            })
+                            .expect("whole-sequence DAG holds only launches present in list");
+                            let (_, tok) = added?;
+                            kernel_tokens.push(tok);
+                            has_intra_outgoing.push(false);
+                        }
+                    }
+                    if kernel_tokens.len() > run_first_node {
+                        cur_incoming = (run_first_node..kernel_tokens.len())
+                            .filter(|&i| !has_intra_outgoing[i - run_first_node])
+                            .map(|i| kernel_tokens[i])
+                            .collect();
+                    }
+                }
+                spec_sinks.push(cur_incoming);
+            }
+        }
+    }
+    builder.instantiate()
+}
+
+/// Build the `Shaped` key and exact binding words for a whole-sequence graph
+/// with embedded `DirectExternalOp`s.
+fn shaped_whole_sequence(
+    list: &impl DispatchList,
+    runs: &[super::PlanRun],
+    encoded: &[Vec<bool>],
+) -> Shaped {
+    let mut key = Vec::with_capacity(runs.len() * 8 + 32);
+    // `key[0]` MUST be the first run's layout key so `Replays::by_plan`
+    // accounting associates this graph with a registered plan key.
+    key.push(runs[0].layout);
+    key.push(WHOLE_SEQUENCE_KEY_SENTINEL);
+    key.push(runs.len() as u64);
+    for run in runs {
+        let has_upload = run.mirrors_upload
+            && !run.calls.is_empty()
+            && list.upload_mirror(run.calls.start).is_some();
+        key.push(run.layout);
+        key.push(run.calls.start as u64);
+        key.push(run.calls.end as u64);
+        key.push(u64::from(has_upload));
+        key.push(run.graph.form.len() as u64);
+        key.extend_from_slice(&run.graph.form);
+    }
+    for boundary in 0..=list.count() {
+        for op in list.cuda_external_ops(boundary) {
+            let (kind_tag, subcount) = op.structure_key();
+            key.push(boundary as u64);
+            key.push(kind_tag);
+            key.push(subcount);
+        }
+    }
+
+    let mut launch_bound = Vec::with_capacity(runs.len() * 16 + 64);
+    let mut deps: Vec<WeakDep> = Vec::new();
+    let mut seen_deps: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut push_dep = |dep: WeakDep| {
+        let addr = dep.as_ptr() as *const () as usize;
+        if seen_deps.insert(addr) {
+            deps.push(dep);
+        }
+    };
+    for run in runs {
+        launch_bound.push(run.plan);
+        if run.mirrors_upload && !run.calls.is_empty() {
+            let (host_id, src_host, dev_id, dst_device, bytes) =
+                match list.upload_mirror(run.calls.start) {
+                    Some((host, device_alloc, bytes)) => {
+                        push_dep(host.weak());
+                        push_dep(device_alloc.weak());
+                        (
+                            host.identity(),
+                            host.storage()
+                                .host_address()
+                                .expect("upload mirror source is pinned host memory")
+                                .as_ptr() as usize as u64,
+                            device_alloc.identity(),
+                            typed_buffer::<Cuda, Executor>(device_alloc).pointer(),
+                            bytes,
+                        )
+                    }
+                    None => (0, 0, 0, 0, 0),
+                };
+            launch_bound.extend([host_id, src_host, dev_id, dst_device, bytes]);
+        }
+        launch_bound.extend(super::encoded_words(encoded, run.calls.clone()));
+        extend_buffer_bindings(list, run.calls.clone(), &mut launch_bound, &mut push_dep);
+    }
+    let mut word_bound = Vec::new();
+    for boundary in 0..=list.count() {
+        for op in list.cuda_external_ops(boundary) {
+            op.encode_split_binding_words(&mut launch_bound, &mut word_bound);
+        }
+    }
+
+    Shaped {
+        key,
+        launch_bound,
+        word_bound,
+        deps,
+    }
+}
+
+fn record_whole_sequence_boundary(
+    builder: &mut DirectGraphBuilder,
+    dag: &mut super::hazard::DagOrder,
+    list: &impl DispatchList,
+    boundary: usize,
+    nodes: usize,
+) -> Result<(), ExecutionError> {
+    for op in list.cuda_external_ops(boundary) {
+        builder.external_op(op.clone())?;
+        dag.reset(nodes);
+    }
+    for operation in list.timelines(boundary) {
+        let (word, value) = cuda_timeline_word(operation);
+        match operation.action {
+            TimelineAction::Wait => builder.wait_word(word, value)?,
+            TimelineAction::Signal => builder.write_word(word, value)?,
+        }
+        dag.reset(nodes);
+    }
+    Ok(())
+}
+
+/// Record ONE whole-sequence `DirectGraph` containing all runs in `runs`,
+/// all `DirectExternalOp`s, and all `Wait`/`Signal` timeline word ops at
+/// their boundaries in `0..=list.count()`.
+fn record_whole_sequence(
+    device: &seismic_cuda::Device,
+    list: &impl DispatchList,
+    runs: &[super::PlanRun],
+    encoded: &[Vec<bool>],
+) -> Result<DirectGraph, ExecutionError> {
+    assert_device_idle(device)?;
+    let mut builder = DirectGraphBuilder::new(device)?;
+    let mut dag = super::hazard::DagOrder::default();
+    let mut buffers = Vec::new();
+    let mut reaches = Vec::new();
+    let mut accesses = Vec::new();
+    let mut after = Vec::new();
+    let mut nodes = 0usize;
+
+    for run in runs {
+        for index in run.calls.clone() {
+            record_whole_sequence_boundary(&mut builder, &mut dag, list, index, nodes)?;
+            if index == run.calls.start && run.mirrors_upload {
+                if let Some((host, device_alloc, bytes)) = list.upload_mirror(index) {
+                    let src_host = host
+                        .storage()
+                        .host_address()
+                        .expect("upload mirror source is pinned host memory")
+                        .as_ptr()
+                        .cast_const();
+                    let dst_device = typed_buffer::<Cuda, Executor>(device_alloc).pointer();
+                    builder.upload(dst_device, src_host, bytes.max(1))?;
+                    dag.reset(nodes);
+                }
+            }
+            let local_idx = index - run.calls.start;
+            let mask = run.graph.form[local_idx];
+            if mask == 0 {
+                continue;
+            }
+            buffers.clear();
+            let dispatch = list.dispatch(index, &mut buffers);
+            reaches.clear();
+            list.reaches(index, &mut reaches);
+            accesses.clear();
+            super::hazard::dispatch_accesses(&dispatch, &reaches, &mut accesses);
+            for ordinal in (0..u64::BITS as usize).filter(|&ordinal| holds(mask, ordinal)) {
+                let alone = dispatch.launches[ordinal].is_some_and(|l| l.barrier.is_some());
+                dag.place_next(nodes, &accesses, alone, &mut after);
+                let added = with_launch(list, index, ordinal, |launch| {
+                    let runs_now = encoded[index][ordinal] && !launch.is_empty();
+                    builder.launch(launch, &after, runs_now)
+                })
+                .expect("whole-sequence graph holds only launches present in list");
+                added?;
+                nodes += 1;
+            }
+        }
+    }
+    record_whole_sequence_boundary(&mut builder, &mut dag, list, list.count(), nodes)?;
+    builder.instantiate()
+}
+
+/// Rebind all runs, upload mirrors, and external ops of a whole-sequence
+/// `DirectGraph` (no-op per node when parameters match cached values).
+fn bind_whole_sequence(
+    device: &seismic_cuda::Device,
+    graph: &mut DirectGraph,
+    list: &impl DispatchList,
+    runs: &[super::PlanRun],
+    encoded: &[Vec<bool>],
+) -> Result<(), CallError> {
+    let mut node = 0usize;
+    let mut upload_idx = 0usize;
+    let mut ext_idx = 0usize;
+
+    for run in runs {
+        for index in run.calls.clone() {
+            for op in list.cuda_external_ops(index) {
+                graph
+                    .bind_external_op(ext_idx, op)
+                    .map_err(CallError::Execution)?;
+                ext_idx += 1;
+            }
+            if index == run.calls.start && run.mirrors_upload {
+                if let Some((host, device_alloc, bytes)) = list.upload_mirror(index) {
+                    let src_host = host
+                        .storage()
+                        .host_address()
+                        .expect("upload mirror source is pinned host memory")
+                        .as_ptr()
+                        .cast_const();
+                    let dst_device = typed_buffer::<Cuda, Executor>(device_alloc).pointer();
+                    graph
+                        .bind_upload_at(
+                            upload_idx,
+                            device_alloc.identity(),
+                            dst_device,
+                            host.identity(),
+                            src_host,
+                            bytes,
+                        )
+                        .map_err(CallError::Execution)?;
+                    upload_idx += 1;
+                }
+            }
+            let local_idx = index - run.calls.start;
+            let mask = run.graph.form[local_idx];
+            each_launch(list, index..index + 1, encoded, |_, ordinal, launch, runs_now| {
+                if !holds(mask, ordinal) {
+                    return Ok(());
+                }
+                match launch {
+                    Some(launch) => graph.bind(device, node, launch, runs_now)?,
+                    None => graph.disable(node)?,
+                }
+                node += 1;
+                Ok(())
+            })
+            .map_err(CallError::Execution)?;
+        }
+    }
+    for op in list.cuda_external_ops(list.count()) {
+        graph
+            .bind_external_op(ext_idx, op)
+            .map_err(CallError::Execution)?;
+        ext_idx += 1;
+    }
+    assert_eq!(node, graph.nodes(), "whole-sequence launches match graph nodes");
+    assert_eq!(ext_idx, graph.external_ops(), "whole-sequence external ops match graph nodes");
+    Ok(())
+}
+
+/// Tier-2 `ReplayUpdate::WordsOnly` fast path for whole-sequence graphs: update
+/// only `BatchMemOp` external-op nodes whose monotonic wait/write words changed,
+/// skipping all kernel and upload node rebinding.
+fn bind_whole_sequence_mem_ops(
+    graph: &mut DirectGraph,
+    list: &impl DispatchList,
+    runs: &[super::PlanRun],
+) -> Result<(), CallError> {
+    let mut ext_idx = 0usize;
+    for run in runs {
+        for index in run.calls.clone() {
+            for op in list.cuda_external_ops(index) {
+                if op.is_batch_mem_op() {
+                    graph
+                        .bind_external_op(ext_idx, op)
+                        .map_err(CallError::Execution)?;
+                }
+                ext_idx += 1;
+            }
+        }
+    }
+    for op in list.cuda_external_ops(list.count()) {
+        if op.is_batch_mem_op() {
+            graph
+                .bind_external_op(ext_idx, op)
+                .map_err(CallError::Execution)?;
+        }
+        ext_idx += 1;
+    }
+    assert_eq!(ext_idx, graph.external_ops(), "whole-sequence external ops match graph nodes");
+    Ok(())
+}
+
+/// Direct stream-ordered fallback for a sequence with embedded
+/// `DirectExternalOp`s (used when timed, ungraphed, or capacity-exhausted).
+fn launch_direct_whole_sequence(
+    batch: &mut DirectBatch,
+    list: &impl DispatchList,
+    encoded: &[Vec<bool>],
+) -> Result<(), CallError> {
+    let fail_after = list.fail_direct_after_external_ops();
+    let mut issued_ext = 0usize;
+    for index in 0..list.count() {
+        for op in list.cuda_external_ops(index) {
+            if fail_after == Some(issued_ext) {
+                return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                    format!("injected direct-fallback failure after {issued_ext} external ops"),
+                )));
+            }
+            batch.external_op(op).map_err(CallError::Execution)?;
+            issued_ext += 1;
+        }
+        stamps(batch, list.stamps(index))?;
+        timelines(batch, list.timelines(index))?;
+        launch(batch, list, index..index + 1, encoded)?;
+    }
+    for op in list.cuda_external_ops(list.count()) {
+        if fail_after == Some(issued_ext) {
+            return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                format!("injected direct-fallback failure after {issued_ext} external ops"),
+            )));
+        }
+        batch.external_op(op).map_err(CallError::Execution)?;
+        issued_ext += 1;
+    }
+    stamps(batch, list.stamps(list.count()))?;
+    timelines(batch, list.timelines(list.count()))?;
+    Ok(())
+}
+
+/// Whether `calls` within `run` contains any host-gated timeline node
+/// (`TimelineNode::Wait` or `TimelineNode::Park`), including a first-call
+/// `Park` (`at == calls.start`) and independent of `run.holds_timelines`
+/// (which is false for direct launched segments).
+fn segment_is_host_gated(run: &super::PlanRun, calls: &Range<usize>) -> bool {
+    let start = run.calls.start;
+    run.timelines.iter().any(|&(position, node)| {
+        let at = start + position;
+        matches!(node, TimelineNode::Wait | TimelineNode::Park) && calls.contains(&at)
+    })
+}
+
 /// Classify each segment of a sealed-plan submission once, record any missing
 /// layout graphs, and bind every graphed segment to its resolved graph
 /// identity.
@@ -448,18 +1377,13 @@ fn plan_segments<'l, 'r>(
                 !keys.run(&calls).holds_timelines,
                 "a direct (launched) run must not hold timelines inside an unsplit segment"
             );
-            let host_gated = keys
-                .run(&calls)
-                .held_timelines(&calls)
-                .any(|(_, node)| matches!(node, TimelineNode::Wait | TimelineNode::Park));
+            let host_gated = segment_is_host_gated(keys.run(&calls), &calls);
             Pending::Direct { calls, host_gated }
         } else {
             let run = keys.run(&calls);
             assert_eq!(calls, run.calls, "a graphed run is one graph");
             let words = held_operations(list, keys, &calls);
-            let host_gated = run
-                .held_timelines(&calls)
-                .any(|(_, node)| matches!(node, TimelineNode::Wait | TimelineNode::Park));
+            let host_gated = segment_is_host_gated(run, &calls);
             shaped_graphs.push(shaped(list, keys, &calls, encoded, &words));
             graphed_layouts.push(&run.graph);
             Pending::Graphed { calls, words, host_gated }
@@ -664,7 +1588,7 @@ fn launch_direct_segment(
 pub(super) fn launch_on_transfer(
     queue: &seismic_cuda::transfer::TransferQueue,
     value: u32,
-    wait_events: &[&seismic_cuda::Event],
+    wait_events: &[Arc<seismic_cuda::PooledEvent>],
     record_event: bool,
     list: &impl DispatchList,
 ) -> Result<Option<Arc<seismic_cuda::PooledEvent>>, seismic_cuda::transfer::CopyError> {
@@ -859,7 +1783,8 @@ fn record<L: DispatchList>(
                     // DAG (`alone = true`) so it never shares the GPU with
                     // concurrent kernels, and mark the graph host-gated so
                     // `DirectBatch::replay` guards WDDM/driver memory ops and
-                    // flushes immediately.
+                    // flushes immediately, and post-park launches linearize on
+                    // a single hardware queue.
                     parked_call = true;
                     builder.mark_host_gated();
                 }
@@ -920,12 +1845,21 @@ fn record<L: DispatchList>(
 /// `NativeGraphFamily::record_decode`), so no native submission is queued
 /// between the drain and the recording; other work on the device's native
 /// streams there would break the invariant this asserts.
+fn assert_device_idle(device: &seismic_cuda::Device) -> Result<(), ExecutionError> {
+    let (compute_idle, fill_idle) = device.idle_streams()?;
+    assert!(
+        compute_idle && fill_idle,
+        "a graph is recorded only with no device work queued (compute_idle={compute_idle}, fill_idle={fill_idle})"
+    );
+    Ok(())
+}
+
 pub(super) fn record_run<L: DispatchList>(
     device: &seismic_cuda::Device,
     lists: &[L],
     placeholder: &Allocation,
 ) -> Result<(Vec<u64>, DirectGraph), ExecutionError> {
-    assert!(device.idle()?, "a graph is recorded only with no device work queued");
+    assert_device_idle(device)?;
     let list = &lists[0];
     let runs = list.runs().expect("a recorded graph is a sealed plan's");
     let form = runs[0].graph.form.clone();
@@ -934,7 +1868,15 @@ pub(super) fn record_run<L: DispatchList>(
     let calls = 0..list.count();
     let key = run_key(lists);
     let marks = keys.marks(&calls).collect::<Vec<_>>();
-    let timelines = keys.run(&calls).held_timelines(&calls).collect::<Vec<_>>();
+    let mut timelines: Vec<_> = keys.run(&calls).held_timelines(&calls).collect();
+    if keys
+        .run(&calls)
+        .timelines
+        .iter()
+        .any(|&(pos, node)| pos == 0 && node == TimelineNode::Park)
+    {
+        timelines.insert(0, (calls.start, TimelineNode::Park));
+    }
     let upload_placeholder_device = (mirrors_upload && !calls.is_empty())
         .then(|| typed_buffer::<Cuda, Executor>(placeholder).pointer());
     let graph = record(
@@ -967,7 +1909,7 @@ fn follow_fences(batch: &mut DirectBatch, after: &[Arc<dyn DeviceCompletion>]) -
 }
 
 /// A native queue fence's CUDA submission.
-fn cuda_submission(fence: &dyn DeviceCompletion) -> &DirectSubmission {
+pub(super) fn cuda_submission(fence: &dyn DeviceCompletion) -> &DirectSubmission {
     let route = fence.native().expect("a native queue's fence is native work");
     let Committed::Cuda(submission) = route.committed() else {
         unreachable!("one device's native work is of its backend");
@@ -975,17 +1917,35 @@ fn cuda_submission(fence: &dyn DeviceCompletion) -> &DirectSubmission {
     submission
 }
 
+fn cuda_word_for(timeline: &super::timeline::TimelineInner, action: TimelineAction) -> &HostWord {
+    let TimelineKind::Cuda(timeline) = timeline.kind() else {
+        unreachable!("a run binds timelines of its own device");
+    };
+    match action {
+        TimelineAction::Wait => &timeline.gate,
+        TimelineAction::Signal => &timeline.reached,
+    }
+}
+
 /// A timeline operation's CUDA host word (a gate's for a wait, a signal's
 /// reached word for a signal) and its low 32-bit value (`timeline`).
 fn cuda_timeline_word(operation: &TimelineOperation) -> (&HostWord, u32) {
-    let TimelineKind::Cuda(timeline) = operation.timeline.kind() else {
-        unreachable!("a run binds timelines of its own device");
-    };
-    let word = match operation.action {
-        TimelineAction::Wait => &timeline.gate,
-        TimelineAction::Signal => &timeline.reached,
-    };
-    (word, operation.value as u32)
+    (
+        cuda_word_for(&operation.timeline, operation.action),
+        operation.value as u32,
+    )
+}
+
+/// Rebind word-operation node `index` of a compiled whole-step `DirectGraph`
+/// to `timeline` and `value` for the next launch.
+pub(super) fn bind_whole_sequence_word(
+    graph: &mut DirectGraph,
+    index: usize,
+    timeline: &super::timeline::TimelineInner,
+    action: TimelineAction,
+    value: u64,
+) -> Result<(), ExecutionError> {
+    graph.bind_word(index, cuda_word_for(timeline, action), value as u32)
 }
 
 /// A stamp's CUDA stamps.

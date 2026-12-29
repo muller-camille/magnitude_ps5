@@ -174,6 +174,7 @@ pub(crate) struct ShortConvOutputCase {
     output: Tensor,
     scale: Tensor,
     bound: Tensor,
+    rht: Tensor,
 }
 
 impl EntryTuning for ShortConvOutputTuning {
@@ -212,6 +213,7 @@ impl EntryTuning for ShortConvOutputTuning {
             &self.scopes,
             &[("OB", Some(WeightKind::RecurrentOutput))],
         )?);
+        statics.push(("RHT", 0));
         Ok(statics)
     }
 
@@ -256,6 +258,8 @@ impl EntryTuning for ShortConvOutputTuning {
                     scale: inputs
                         .unit_scale(inputs.scale_extent(scope, WeightKind::RecurrentOutput)?)?,
                     bound: inputs.bound(scope, WeightKind::RecurrentOutput)?,
+                    rht: Tensor::from_host(inputs.charges, Element::i32(), &[0, 0], &[])
+                        .map_err(|error| error.to_string())?,
                 })
             })
             .collect()
@@ -267,8 +271,10 @@ impl EntryTuning for ShortConvOutputTuning {
             inject: &case.inject,
             gated: &case.gated,
             output_weight: &case.output,
+            unrounded: 0,
             output_scale: &case.scale,
             output_bound: &case.bound,
+            rht: &case.rht,
         }
     }
 

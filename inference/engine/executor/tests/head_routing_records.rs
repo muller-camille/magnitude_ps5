@@ -109,11 +109,15 @@ fn routed_block(
         experts,
         selected: 2,
         intermediate: features,
+        routed_input: None,
         router: Router {
             weight: desc(unique, &name("router"), &[experts, hidden]),
             input: RouterInput::Operator,
             score: ScoreFunction::Softmax,
-            selection: ExpertSelection::TopK { bias: None },
+            selection: ExpertSelection::TopK {
+                bias: None,
+                bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
+            },
             media_bias: None,
             normalization: RouteNormalization::Sum,
             scale: 1.0,
@@ -126,6 +130,8 @@ fn routed_block(
         },
         expert_down: desc(unique, &name("down_exps"), &[experts, hidden, features]),
         expert_scale: None,
+        expert_output_norm: None,
+        input_basis: None,
         latent: None,
         shared: None,
     };
@@ -200,6 +206,7 @@ fn routed_mtp_fixture() -> (ModelDefinition, PackageManifest) {
                 unpadded_vocabulary: None,
                 softcap: None,
             },
+            input_basis: None,
         },
         head: Some(head),
         vision: None,

@@ -48,6 +48,13 @@ pub trait ElasticBank {
     /// The slots each layer commits now: what its directory serves from.
     fn slots(&self) -> u64;
 
+    /// Whether every routed layer of the bank currently holds every expert in
+    /// home layout with `POLICY_WHOLE = 1` published (so prompt groups have
+    /// zero streaming misses to amortize and decode runs `RunStage::Resident`).
+    fn all_whole_published(&self) -> bool {
+        false
+    }
+
     /// Starve the bank's host for `duration` from now: its pulse does not
     /// beat and no answer is written meanwhile, so a step's waits that spin
     /// then end before their answers (a test's). Whether it has a host to
@@ -99,6 +106,12 @@ pub trait ElasticBank {
     /// stops them, as its hold would leave their slots waiting on the
     /// resize thread, and every shrink the claim asks behind them.
     fn stop_growths(&self);
+    /// End any running host-tier growth at its next slot (or immediately if
+    /// sleeping in the idle debounce), leaving device-bank growths untouched:
+    /// called when a request arrives so a host-tier regrowth started during an
+    /// idle gap does not sleep across active serving and hold
+    /// `resize_held.runs()`.
+    fn stop_host_growth(&self);
     /// Hold the bank's own traffic (its promotions' copies, its reads
     /// ahead and their landings) until the returned hold drops: what a
     /// measurement beside the load holds.
@@ -175,6 +188,11 @@ pub trait ElasticBank {
     /// on (`TwoRowPricing::regime`); none before a pass is timed.
     fn measured(&self) -> Option<crate::experts::Measured>;
 
+    /// Pre-enable shadow logging/stepping on fronting or drafted partial-bank
+    /// loads so `Shadows` starts recording from the first decode step instead
+    /// of waiting for the first `measured()` call.
+    fn enable_shadows(&self) {}
+
     /// The bank-wide turnover's current epoch (`experts::horizon::Times::bank_epoch`):
     /// what the domain's own live rates (the host's turns after verify passes)
     /// roll on.
@@ -190,6 +208,18 @@ pub trait ElasticBank {
         0
     }
 
+    /// External host-tier warmup epoch (advances only when a separate
+    /// `Placer::Tier` host tier finishes covering or async link staging
+    /// activates; never advances on `Placer::Bank` or device-bank `partial -> whole`).
+    fn host_tier_regime_epoch(&self) -> u64 {
+        0
+    }
+
+    /// Seal load completion, transitioning the bank from `BankPhase::Loading`
+    /// to `BankPhase::Serving` so elastic growth and host-tier backing become
+    /// legal.
+    fn seal_load(&self, _seal: crate::experts::LoadComplete) {}
+
     /// The bank's streamed layers, each priced by its `lines`, which its
     /// decode is priced on.
     fn streamed_layers(&self, lines: std::sync::Arc<[magnitude_cost_model::ExpertLines]>) -> magnitude_cost_model::StreamedLayers;
@@ -200,8 +230,11 @@ pub trait ElasticBank {
     /// begins: [`BankStep::Deferred`]): expert slots' and host slots' storage is backed off this thread
     /// a slot at a time, each slot joining the bank as soon as it is backed,
     /// beside running steps, `wake` completed once the growth ends; table
-    /// records' are backed now.
-    fn grow(&self, ledgers: &crate::memory::ledger::DeviceLedgers, holding: BankHolding, to: u64, wake: crate::CompletionWake) -> Result<BankStep, super::DomainError>;
+    /// records' are backed now. `mode` distinguishes post-startup settlement
+    /// ([`GrowthMode::Startup`]) from runtime serving growth
+    /// ([`GrowthMode::Serving`]) for unwired-UMA sustained-stall pacing while
+    /// enforcing the exact same capacity law in both modes.
+    fn grow(&self, ledgers: &crate::memory::ledger::DeviceLedgers, holding: BankHolding, to: u64, mode: GrowthMode, wake: crate::CompletionWake) -> Result<BankStep, super::DomainError>;
 
     /// The storage `holding` lies in, which its resizes are of: each store
     /// resizes on its own ([`BankStep::Begun`]).
@@ -231,9 +264,62 @@ pub trait ElasticBank {
 
     /// Whether the bank waits for a gap between flights: residency staged
     /// policy words, written only where no step runs, at the next step's
-    /// begin (`Shared::stage_policy`). No step is queued behind another
-    /// meanwhile, so a pipeline of queued steps breaks for it.
+    /// begin (`Shared::stage_policy`), or full groups awaiting idle-boundary
+    /// home rehoming/filling (`Self::settle_homes`). No step is queued behind
+    /// another meanwhile, so a pipeline of queued steps breaks for it.
     fn wants_gap(&self) -> bool;
+
+    /// Synchronous startup/test home rehome and missing-expert fill.
+    fn settle_homes(
+        &self,
+        _ledgers: &crate::memory::ledger::DeviceLedgers,
+        _allow_disk_fill: bool,
+    ) -> Result<bool, super::DomainError> {
+        Ok(false)
+    }
+
+    /// Whether [`Self::begin_settle_homes`] would launch background rehome
+    /// work right now (checked before consuming a one-shot `CompletionWake`).
+    fn can_begin_settle_homes(
+        &self,
+        _ledgers: &crate::memory::ledger::DeviceLedgers,
+        _allow_disk_fill: bool,
+    ) -> bool {
+        false
+    }
+
+    /// Start preemptible background home rehoming / missing-expert fill on
+    /// the bank's storage thread, completing `wake` once finished or preempted.
+    fn begin_settle_homes(
+        &self,
+        _ledgers: &crate::memory::ledger::DeviceLedgers,
+        _allow_disk_fill: bool,
+        _wake: crate::CompletionWake,
+    ) -> Result<bool, super::DomainError> {
+        Ok(false)
+    }
+
+    /// Harvest a completed background rehome pass, returning `Ok(true)` if
+    /// experts moved/loaded or UMA headroom paused the fill.
+    fn advance_rehome(&self) -> Result<bool, super::DomainError> {
+        Ok(false)
+    }
+
+    /// Non-blocking preemption signal for any in-flight background rehome.
+    fn stop_rehome(&self) {}
+
+    /// Whether any records pool backing `tier` currently has an asynchronous
+    /// block release in flight.
+    fn records_releasing(&self, _tier: crate::planning::BankTier) -> bool {
+        false
+    }
+
+    /// Synchronously return up to `need` bytes of already-free whole/vacatable
+    /// blocks from `tier`'s records pools to the OS without evicting any
+    /// resident bank slots. Returns the bytes physically returned.
+    fn return_free_blocks(&self, _tier: crate::planning::BankTier, _need: u64) -> Result<u64, super::DomainError> {
+        Ok(0)
+    }
 
     /// Where the load's routed experts are now ([`ExpertResidency`]), each
     /// holding with its last finished resize ([`Self::record_resize`]).
@@ -300,6 +386,9 @@ pub struct HostResidency {
     pub slots: u64,
     pub ceiling: u64,
     pub bytes: u64,
+    /// Whether initial background backing (`ExpertBank::begin_host_backing`)
+    /// is still running on the host tier's resize thread.
+    pub backing: bool,
     /// The host slots' last finished resize; none before one.
     pub last_resize: Option<BankResize>,
 }
@@ -350,6 +439,26 @@ impl OptionalComponent {
     pub const ALL: [Self; 2] = [Self::Drafter, Self::Vision];
 }
 
+/// Latency/stall scheduling mode for elastic expert-bank growth.
+///
+/// Both modes enforce the exact same capacity safety law (`headroom >= delta`
+/// across immediate supply, `cache_reserve`, `unit`, `rise`, competing
+/// unbacked commitments, unallocated prefill, `newly_evicted`, live grant,
+/// `cap`, and `user_cap`); they differ only in how sustained host stalls
+/// during unwired-UMA growth are tolerated while capacity remains available.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrowthMode {
+    /// Post-startup settlement (`settle_bank_after_startup` /
+    /// `settle_device_bank_sync`) before live serving begins: allows bounded
+    /// quiet-probe retries up to `STARTUP_STALL_RECOVERY_DWELL` (2 s) before
+    /// retreating on an uninterrupted external stall.
+    Startup,
+    /// Runtime serving growth (`follow_cache_targets` / `follow_live_target`):
+    /// retreats immediately if a quiet re-sample confirms the host remains
+    /// stalled with zero allocation in flight.
+    Serving,
+}
+
 /// What asking an elastic bank for a resize came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BankStep {
@@ -385,9 +494,11 @@ pub enum BankResized {
     /// reached (`refused` the storage's refusal of the next slot, where one
     /// cut it short of its target).
     Grown { holding: BankHolding, from: u64, to: u64, grown: u64, refused: Option<seismic::TensorError>, times: ResizeTimes },
-    /// A growth stopped before its first slot joined (a shrink wanted its
-    /// memory, or the bank dropped): the holding serves `at`, as before it.
-    Stopped { holding: BankHolding, at: u64 },
+    /// A growth stopped before its first slot joined: `preempted` is `true`
+    /// when stopped explicitly via `Growing::stop` (shrink, reclaim, drop, or
+    /// request arrival preemption) and `false` when stopped by a live headroom
+    /// refusal (`can_allocate`). The holding serves `at`, as before it.
+    Stopped { holding: BankHolding, at: u64, preempted: bool },
     /// Seismic refused a growth's storage before its first slot (the
     /// device's memory): the holding keeps its storage and serves `at`. Only
     /// a growth is refused: a shrink needs no memory, and its storage's
@@ -411,7 +522,7 @@ impl BankResized {
 /// of the stored table `ExpertResidency::tables[table]` describes, or the
 /// host tier's host slots; the storage each lies in is its plan's
 /// (`ExpertBankPlan::holding_storage`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub enum BankHolding {
     Experts,
     Table { table: usize },
@@ -462,13 +573,13 @@ pub trait ProgramFamily: 'static {
     type StateSubmission: ProgramSubmission<CompletedWork = CompletedStateWork> + 'static;
 
     fn bind_head(
-        &mut self,
+        &self,
         charges: &seismic::Charges,
         resident: ResidentHead,
         definition: &ModelDefinition,
     ) -> Result<(), String>;
     fn bind_vision(
-        &mut self,
+        &self,
         charges: &seismic::Charges,
         resident: ResidentVision,
         definition: &ModelDefinition,
@@ -478,7 +589,7 @@ pub trait ProgramFamily: 'static {
     fn state_is_bound(&self) -> bool;
     /// Unbind `component`: released while idle, or its class's storage
     /// was refused.
-    fn unbind_optional(&mut self, component: OptionalComponent);
+    fn unbind_optional(&self, component: OptionalComponent);
     /// What the load's graphs cost serving so far, by family: graphs
     /// recorded and replays that updated a graph's parameters, of its own
     /// plans alone beside other loads on the device
@@ -498,6 +609,12 @@ pub trait ProgramFamily: 'static {
     fn has_planned_host_tier(&self) -> bool {
         false
     }
+
+    /// Seal load completion on the family's expert bank (transitioning
+    /// `BankPhase::Loading -> BankPhase::Serving`) after all mandatory
+    /// load-time allocations, uploads, `bind_head`, `measure_load`, and
+    /// `warm_up` have finished.
+    fn seal_load(&self, _seal: crate::experts::LoadComplete) {}
 
     /// Start background backing of the linked host tier after domain
     /// allocation and its fresh post-domain `HostRam` reading, clamped to
@@ -550,6 +667,23 @@ pub trait ProgramFamily: 'static {
         Ok(Default::default())
     }
 
+    /// Row-bucketed variant of [`Self::group_demand`]: sizes the 1-place
+    /// elastic prefill arena to `max_rows` when `places == 1` and
+    /// `max_rows.is_some()`.
+    fn group_demand_for(
+        &self,
+        places: usize,
+        _max_rows: Option<u64>,
+    ) -> Result<crate::memory::ClaimDemand, String> {
+        self.group_demand(places)
+    }
+
+    /// Elastic prefill arena bytes required for `(places, max_rows)`, or `0`
+    /// when the shared startup arena covers it.
+    fn prefill_arena_bytes_for(&self, _places: usize, _max_rows: Option<u64>) -> u64 {
+        0
+    }
+
     /// Hold a prompt group of `places` places' buffers in place of any held
     /// now; the floor's, of one place, are always held. The caller holds a
     /// heap claim for `group_demand`; a failure keeps the buffers held
@@ -562,6 +696,17 @@ pub trait ProgramFamily: 'static {
         _quiet: super::Quiet,
     ) -> Result<(), crate::resources::AllocationError> {
         Ok(())
+    }
+
+    /// Row-bucketed variant of [`Self::hold_group`].
+    fn hold_group_for(
+        &self,
+        charges: &seismic::Charges,
+        places: std::num::NonZeroUsize,
+        _max_rows: Option<u64>,
+        quiet: super::Quiet,
+    ) -> Result<(), crate::resources::AllocationError> {
+        self.hold_group(charges, places, quiet)
     }
 
     /// Detach a group's buffers and elastic prefill arena synchronously,
@@ -615,7 +760,7 @@ pub trait ProgramFamily: 'static {
     /// submissions by `pressure`, handed the family's expert bank
     /// (`ExpertBank::release_running`).
     fn submit_target(
-        &mut self,
+        &self,
         chain: Chain<ValidatedTargetLaunch>,
         spare: crate::TargetGraphOutputLease,
         pressure: &dyn Fn(&dyn ElasticBank) -> Option<RunningPressure>,
@@ -628,15 +773,15 @@ pub trait ProgramFamily: 'static {
         submission.output().cold_prep()
     }
     fn submit_head(
-        &mut self,
+        &self,
         launch: ValidatedHeadLaunch,
     ) -> Result<Self::HeadSubmission, (SubmitError, ValidatedHeadLaunch)>;
     fn submit_vision(
-        &mut self,
+        &self,
         launch: ValidatedVisionLaunch,
     ) -> Result<Self::VisionSubmission, (SubmitError, ValidatedVisionLaunch)>;
     fn submit_state(
-        &mut self,
+        &self,
         launch: ValidatedStateLaunch,
     ) -> Result<Self::StateSubmission, (SubmitError, ValidatedStateLaunch)>;
 }
@@ -644,14 +789,14 @@ pub trait ProgramFamily: 'static {
 pub struct NativeFamily {
     programs: Rc<AttestedPrograms>,
     resident: ResidentTarget,
-    target: crate::programs::native_target::NativeTargetProgram,
-    state: crate::programs::native_state::NativeStateProgram,
-    head: Option<crate::programs::native_drafter::NativeDrafterProgram>,
+    target: std::cell::RefCell<crate::programs::native_target::NativeTargetProgram>,
+    state: std::cell::RefCell<crate::programs::native_state::NativeStateProgram>,
+    head: std::cell::RefCell<Option<crate::programs::native_drafter::NativeDrafterProgram>>,
     /// The streamed tables the bound head holds of its own, beside the
     /// target's: their stagings follow the class held as the target's do,
     /// held for the class held when it binds by `hold_bound_head`.
-    head_tables: Vec<std::rc::Rc<crate::device_table::DeviceTable>>,
-    vision: Option<crate::programs::native_vision::NativeVisionProgram>,
+    head_tables: std::cell::RefCell<Vec<std::rc::Rc<crate::device_table::DeviceTable>>>,
+    vision: std::cell::RefCell<Option<crate::programs::native_vision::NativeVisionProgram>>,
     /// The load's expert bank and its moves' kernels; none of a load whose
     /// experts are held whole.
     bank: Option<crate::experts::ServedBank>,
@@ -696,6 +841,7 @@ impl NativeFamily {
         programs: Rc<AttestedPrograms>,
         resident: ResidentTarget,
         geometry: Decoder,
+        shared_arena_bytes: u64,
         ledgers: &crate::memory::ledger::DeviceLedgers,
         recorded: &mut crate::memory::ledger::Recorded,
     ) -> Result<Self, super::DomainError> {
@@ -706,7 +852,7 @@ impl NativeFamily {
             .binding_constant_bytes()
             .map_err(invariant)?;
         let target = programs
-            .bind_target(charges, resident.clone(), geometry)
+            .bind_target(charges, resident.clone(), geometry, shared_arena_bytes)
             .map_err(|error| invariant(error.to_string()))?;
         assert_eq!(
             target.constant_bytes().map_err(|error| invariant(error.into()))?,
@@ -738,11 +884,11 @@ impl NativeFamily {
         Ok(Self {
             programs,
             resident,
-            target,
-            state,
-            head: None,
-            head_tables: Vec::new(),
-            vision: None,
+            target: std::cell::RefCell::new(target),
+            state: std::cell::RefCell::new(state),
+            head: std::cell::RefCell::new(None),
+            head_tables: std::cell::RefCell::new(Vec::new()),
+            vision: std::cell::RefCell::new(None),
             bank,
         })
     }
@@ -756,7 +902,7 @@ impl NativeFamily {
                 tables.push(table.clone());
             }
         });
-        tables.extend(self.head_tables.iter().cloned());
+        tables.extend(self.head_tables.borrow().iter().cloned());
         let mut unique = Vec::with_capacity(tables.len());
         for table in tables {
             if !unique.iter().any(|held| std::rc::Rc::ptr_eq(held, &table)) {
@@ -786,12 +932,12 @@ impl ProgramFamily for NativeFamily {
         <crate::programs::native_state::NativeStateProgram as StateProgram>::Submission;
 
     fn bind_head(
-        &mut self,
+        &self,
         charges: &seismic::Charges,
         resident: ResidentHead,
         definition: &ModelDefinition,
     ) -> Result<(), String> {
-        if self.head.is_none() {
+        if self.head.borrow().is_none() {
             let binding_constants = self
                 .programs
                 .drafter_graphs()
@@ -816,18 +962,18 @@ impl ProgramFamily for NativeFamily {
             }
             // Held at the floor, as charged with the head's weights; a class
             // held beyond it is held under its claim (`hold_bound_head`).
-            self.head_tables.extend(table);
-            self.head = Some(head);
+            self.head_tables.borrow_mut().extend(table);
+            *self.head.borrow_mut() = Some(head);
         }
         Ok(())
     }
     fn bind_vision(
-        &mut self,
+        &self,
         charges: &seismic::Charges,
         resident: ResidentVision,
         definition: &ModelDefinition,
     ) -> Result<(), String> {
-        if self.vision.is_none() {
+        if self.vision.borrow().is_none() {
             let binding_constants = self
                 .programs
                 .vision_graphs()
@@ -840,16 +986,16 @@ impl ProgramFamily for NativeFamily {
             if vision.constant_bytes()? != binding_constants {
                 return Err("bound vision graph constants differ from the claimed charge".into());
             }
-            self.vision = Some(vision);
+            *self.vision.borrow_mut() = Some(vision);
         }
         Ok(())
     }
     fn head_is_bound(&self) -> bool {
-        self.head.is_some()
+        self.head.borrow().is_some()
     }
     fn family_graph_replays(&self) -> Vec<(&'static str, seismic::GraphReplays)> {
         let mut families = self.programs.graph_replays();
-        families.push(("target overlays", self.target.overlay_graph_replays()));
+        families.push(("target overlays", self.target.borrow().overlay_graph_replays()));
         families
     }
     fn records_decode_ahead(&self) -> bool {
@@ -858,6 +1004,11 @@ impl ProgramFamily for NativeFamily {
     fn has_planned_host_tier(&self) -> bool {
         self.bank.as_ref().is_some_and(crate::experts::ServedBank::has_planned_host_tier)
     }
+    fn seal_load(&self, seal: crate::experts::LoadComplete) {
+        if let Some(bank) = &self.bank {
+            bank.seal_load(seal);
+        }
+    }
     fn begin_host_backing(&self, ledgers: &crate::memory::ledger::DeviceLedgers) -> Result<(), super::DomainError> {
         match &self.bank {
             Some(bank) => bank.begin_host_backing(ledgers),
@@ -865,14 +1016,14 @@ impl ProgramFamily for NativeFamily {
         }
     }
     fn vision_is_bound(&self) -> bool {
-        self.vision.is_some()
+        self.vision.borrow().is_some()
     }
     fn state_is_bound(&self) -> bool {
         true
     }
 
     fn bound_head_demand(&self, places: usize) -> Result<crate::memory::ClaimDemand, String> {
-        let device = self.head_tables.iter().try_fold(0u64, |bytes, table| {
+        let device = self.head_tables.borrow().iter().try_fold(0u64, |bytes, table| {
             let grown = table.staging_bytes(places)?.saturating_sub(table.staging_bytes(1)?);
             bytes.checked_add(grown).ok_or_else(|| "a head's stagings overflow".to_owned())
         })?;
@@ -880,25 +1031,25 @@ impl ProgramFamily for NativeFamily {
     }
 
     fn hold_bound_head(&self, charges: &seismic::Charges, places: usize) -> Result<(), crate::resources::AllocationError> {
-        let staged = self
-            .head_tables
+        let tables = self.head_tables.borrow();
+        let staged = tables
             .iter()
             .map(|table| table.prepare_places(charges, places))
             .collect::<Result<Vec<_>, _>>()
             .map_err(crate::resources::AllocationError::Tensor)?;
-        for (table, prepared) in self.head_tables.iter().zip(staged) {
+        for (table, prepared) in tables.iter().zip(staged) {
             table.install_places(prepared);
         }
         Ok(())
     }
 
-    fn unbind_optional(&mut self, component: OptionalComponent) {
+    fn unbind_optional(&self, component: OptionalComponent) {
         match component {
             OptionalComponent::Drafter => {
-                self.head = None;
-                self.head_tables.clear();
+                *self.head.borrow_mut() = None;
+                self.head_tables.borrow_mut().clear();
             }
-            OptionalComponent::Vision => self.vision = None,
+            OptionalComponent::Vision => *self.vision.borrow_mut() = None,
         }
     }
 
@@ -921,15 +1072,16 @@ impl ProgramFamily for NativeFamily {
     }
 
     fn target_constant_bytes(&self) -> Result<u64, &'static str> {
-        self.target.constant_bytes()
+        self.target.borrow().constant_bytes()
     }
 
     fn target_runtime_scratch_bytes(&self) -> Result<u64, String> {
-        self.target.runtime_scratch_bytes()
+        self.target.borrow().runtime_scratch_bytes()
     }
 
     fn head_runtime_scratch_bytes(&self) -> u64 {
         self.head
+            .borrow()
             .as_ref()
             .map_or(0, crate::programs::native_drafter::NativeDrafterProgram::runtime_scratch_bytes)
     }
@@ -947,10 +1099,33 @@ impl ProgramFamily for NativeFamily {
             let grown = table.staging_bytes(places)?.saturating_sub(table.staging_bytes(1)?);
             bytes.checked_add(grown).ok_or_else(|| "a group's stagings overflow".to_owned())
         })?;
-        let target = self.target.group_demand(places)?;
+        let target = self.target.borrow().group_demand(places)?;
         bank.checked_plus(target)
             .and_then(|demand| demand.checked_plus(crate::memory::ClaimDemand { device: stagings, ..Default::default() }))
             .ok_or_else(|| "a group's demand overflows".to_owned())
+    }
+
+    fn group_demand_for(
+        &self,
+        places: usize,
+        max_rows: Option<u64>,
+    ) -> Result<crate::memory::ClaimDemand, String> {
+        let bank = match &self.resident.bank {
+            Some(bank) if places > 1 => bank.placed_demand(places_of(places)?)?,
+            _ => Default::default(),
+        };
+        let stagings = self.device_tables().iter().try_fold(0u64, |bytes, table| {
+            let grown = table.staging_bytes(places)?.saturating_sub(table.staging_bytes(1)?);
+            bytes.checked_add(grown).ok_or_else(|| "a group's stagings overflow".to_owned())
+        })?;
+        let target = self.target.borrow().group_demand_for(places, max_rows)?;
+        bank.checked_plus(target)
+            .and_then(|demand| demand.checked_plus(crate::memory::ClaimDemand { device: stagings, ..Default::default() }))
+            .ok_or_else(|| "a group's demand overflows".to_owned())
+    }
+
+    fn prefill_arena_bytes_for(&self, places: usize, max_rows: Option<u64>) -> u64 {
+        self.target.borrow().prefill_arena_bytes_for(places, max_rows)
     }
 
     /// Hold a group's graph buffers and its places' bank words, each
@@ -960,6 +1135,16 @@ impl ProgramFamily for NativeFamily {
         &self,
         charges: &seismic::Charges,
         places: std::num::NonZeroUsize,
+        quiet: super::Quiet,
+    ) -> Result<(), crate::resources::AllocationError> {
+        self.hold_group_for(charges, places, None, quiet)
+    }
+
+    fn hold_group_for(
+        &self,
+        charges: &seismic::Charges,
+        places: std::num::NonZeroUsize,
+        max_rows: Option<u64>,
         _quiet: super::Quiet,
     ) -> Result<(), crate::resources::AllocationError> {
         let invariant = |detail: String| {
@@ -983,10 +1168,10 @@ impl ProgramFamily for NativeFamily {
         } else {
             Vec::new()
         };
-        self.target.hold_group(charges, places)?;
+        self.target.borrow().hold_group(charges, places, max_rows)?;
         if let Some((bank, placed)) = placed {
             if let Err(detail) = bank.hold_places(placed) {
-                self.target.release_group();
+                self.target.borrow().release_group();
                 return Err(invariant(detail));
             }
         }
@@ -999,7 +1184,7 @@ impl ProgramFamily for NativeFamily {
     }
 
     fn release_group(&self, _quiet: super::Quiet) -> Result<Option<Box<dyn FnOnce() + Send>>, String> {
-        let target_retired = self.target.take_group();
+        let target_retired = self.target.borrow().take_group();
         let mut table_retired = Vec::new();
         for table in self.device_tables() {
             table_retired.extend(table.take_places());
@@ -1025,12 +1210,14 @@ impl ProgramFamily for NativeFamily {
     fn optional_constant_bytes(&self) -> Result<u64, &'static str> {
         let head = self
             .head
+            .borrow()
             .as_ref()
             .map(|head| head.constant_bytes())
             .transpose()?
             .unwrap_or(0);
         let vision = self
             .vision
+            .borrow()
             .as_ref()
             .map(|vision| vision.constant_bytes())
             .transpose()?
@@ -1060,36 +1247,38 @@ impl ProgramFamily for NativeFamily {
     }
 
     fn submit_target(
-        &mut self,
+        &self,
         chain: Chain<ValidatedTargetLaunch>,
         spare: crate::TargetGraphOutputLease,
         pressure: &dyn Fn(&dyn ElasticBank) -> Option<RunningPressure>,
     ) -> Result<Chain<Self::TargetSubmission>, crate::programs::ChainRefusal> {
         let bank = self.bank.as_ref().map(|bank| bank as &dyn ElasticBank);
-        self.target.submit(chain, spare, &|| bank.and_then(pressure))
+        self.target.borrow_mut().submit(chain, spare, &|| bank.and_then(pressure))
     }
     fn submit_head(
-        &mut self,
+        &self,
         launch: ValidatedHeadLaunch,
     ) -> Result<Self::HeadSubmission, (SubmitError, ValidatedHeadLaunch)> {
         self.head
+            .borrow_mut()
             .as_mut()
             .expect("head was bound before submission")
             .submit(launch)
     }
     fn submit_vision(
-        &mut self,
+        &self,
         launch: ValidatedVisionLaunch,
     ) -> Result<Self::VisionSubmission, (SubmitError, ValidatedVisionLaunch)> {
         self.vision
+            .borrow_mut()
             .as_mut()
             .expect("vision was bound before submission")
             .submit(launch)
     }
     fn submit_state(
-        &mut self,
+        &self,
         launch: ValidatedStateLaunch,
     ) -> Result<Self::StateSubmission, (SubmitError, ValidatedStateLaunch)> {
-        self.state.submit(launch)
+        self.state.borrow_mut().submit(launch)
     }
 }

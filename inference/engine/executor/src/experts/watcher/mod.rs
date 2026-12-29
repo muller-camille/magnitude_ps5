@@ -118,7 +118,8 @@ pub(crate) use parks::{ParkKind, ParkSite, Parks};
 pub(crate) use passes::{DEPTHS, Measured, MIN_VERIFY_SAMPLES, PLAIN_REPROBE_INTERVAL, VERIFY_REPROBE_INTERVAL};
 pub(in crate::experts) use link::Copier;
 pub(crate) use resize::{Candidates, Evicted, Evicting, Join, ShrinkOutcome};
-pub(crate) use steps::{AheadOf, DecodeRow, ExpertStep, PromptRoutes, ScratchGroup, Recording, Step, StepFailure, StepRoute, StepTiming, low_word};
+pub(in crate::experts) use resize::CommittedGroupRehome;
+pub(crate) use steps::{AheadOf, DecodeRow, ExpertStep, GroupServing, PromptRoutes, ScratchGroup, Recording, Step, StepFailure, StepRoute, StepTiming, low_word};
 pub use routes::{RecordedRoutes, RoutedStep};
 pub use telemetry::{ExpertCosts, GroupCost, GroupLayer, LayerTimeline, Span, StepTimeline, LayerCost, LayerExperts, StepCost, STEP_TRACE};
 
@@ -143,7 +144,33 @@ use requests::Requests;
 use residency::Residency;
 use resize::{Joins, ResizeHandoff};
 use scratch::Scratch;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+
+/// Process-global registry of live expert [`Shared`] watcher instances so
+/// process-exit quiescence can immediately stop SSD streaming and refuse
+/// pending expert requests before draining the GPU command queue.
+static ACTIVE_WATCHERS: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
+
+/// End serving on every live expert watcher before GPU exit quiescence.
+pub(crate) fn end_all_serving_for_process_exit() {
+    let live: Vec<Arc<Shared>> = {
+        let mut active = ACTIVE_WATCHERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut upgraded = Vec::new();
+        active.retain(|entry| match entry.upgrade() {
+            Some(shared) => {
+                upgraded.push(shared);
+                true
+            }
+            None => false,
+        });
+        upgraded
+    };
+    for shared in live {
+        shared.end_serving("process exit".into());
+    }
+}
 use std::thread::JoinHandle;
 use std::time::Instant;
 pub(in crate::experts) use steps::{MapFrom, MapStep, ParkFrom, Steps, Unbegun, UnmapStep};
@@ -194,7 +221,9 @@ pub(crate) struct Shared {
     traffic_quiet: std::sync::atomic::AtomicBool,
     /// Whether a growth's slot is being backed ([`Shared::backing_slot`]):
     /// traffic of the load's own, as its copies and reads are.
-    backing: std::sync::atomic::AtomicBool,
+    /// Number of active growth-slot backing guards ([`Shared::backing_slot`]):
+    /// traffic is quiet only once every concurrent store's backing guard has dropped.
+    backing: std::sync::atomic::AtomicUsize,
     /// A running growth's slots, each joined as it is backed.
     joins: Joins,
     life: Life,
@@ -250,6 +279,8 @@ pub(crate) struct Shared {
     /// Optional device-VRAM mirror for `policy`, `tier`, and `map` tables on
     /// discrete CUDA, marked dirty on host-shadow policy updates.
     pub(super) mirror: Option<Arc<crate::experts::mirror::DeviceTableMirror>>,
+    /// Pageable RAM overflow cache shared with `Look`, `Core`, and `ExpertBank`.
+    pub(crate) overflow: Arc<crate::experts::overflow::HostOverflow>,
 }
 
 /// The policy words a run's encoding reads ([`Shared::stage_policy`]): the
@@ -264,14 +295,25 @@ struct Policy {
 /// The write of policy words a run's encoding reads ([`Shared::stage_policy`]).
 pub(super) type PolicyWrite = Box<dyn FnOnce(&residency::PolicyWords) + Send>;
 
+/// How long the load must stay continuously idle after a step ends before
+/// background host-tier growth (`yield_active_steps == true`) acquires a
+/// slot for `cuMemHostRegister` / `Context::changing_memory`. Bridges
+/// inter-step gaps (including speculative draft/verify rounds, readout, and
+/// host boundary work) so an active decode request never stalls on a
+/// host-memory registration.
+const BACKING_IDLE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// A growth's slot being backed ([`Shared::backing_slot`]), until it drops:
 /// then the load is told, as a hold waits on it.
 pub(in crate::experts) struct BackingSlot<'s>(&'s Shared);
 
 impl Drop for BackingSlot<'_> {
     fn drop(&mut self) {
-        self.0.backing.store(false, std::sync::atomic::Ordering::Release);
-        self.0.events().notify();
+        let prev = self.0.backing.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        debug_assert!(prev > 0, "invariant violated: BackingSlot count underflowed");
+        if prev == 1 {
+            self.0.events().notify();
+        }
     }
 }
 
@@ -288,8 +330,10 @@ impl Shared {
         transport: Arc<crate::experts::transport::ExpertTransport>,
         read_line: Option<magnitude_cost_model::ReadLine>,
         mirror: Option<Arc<crate::experts::mirror::DeviceTableMirror>>,
+        overflow: Arc<crate::experts::overflow::HostOverflow>,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        transport.attach_events(Arc::clone(steps.events()));
+        let shared = Arc::new(Self {
             steps,
             time,
             pending_verify: Mutex::new(std::collections::BTreeMap::new()),
@@ -317,7 +361,16 @@ impl Shared {
             read_line,
             policy: Mutex::default(),
             mirror,
-        })
+            overflow,
+        });
+        {
+            let mut active = ACTIVE_WATCHERS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            active.retain(|entry| entry.strong_count() > 0);
+            active.push(Arc::downgrade(&shared));
+        }
+        shared
     }
 
     /// Tell the interest ledger `told`, and wake the service that drains
@@ -356,7 +409,7 @@ impl Shared {
         let ordering = std::sync::atomic::Ordering::Acquire;
         self.traffic_held()
             && self.traffic_quiet.load(ordering)
-            && !self.backing.load(ordering)
+            && self.backing.load(ordering) == 0
             && self.steps.idle()
     }
 
@@ -386,17 +439,48 @@ impl Shared {
     /// its slots, until the hold ends, a step begins (serving never waits
     /// on a measurement) or `stop` ends the growth (a shrink's, or the
     /// measurement's claim, `ExpertBank::stop_growth`); none where it
-    /// stopped. The slot is marked backing first, so no hold reads it
-    /// quiet while it begins.
-    pub(in crate::experts) fn backing_slot(&self, stop: &std::sync::atomic::AtomicBool) -> Option<BackingSlot<'_>> {
-        let holds = || self.traffic_held() && self.steps.idle();
+    /// stopped. When `yield_active_steps` is set (all `BankTier::Host`
+    /// growth, both initial backing and runtime regrowth), the growth also
+    /// yields between slots while any step is active or within
+    /// [`BACKING_IDLE_DEBOUNCE`] after the last step ended, so
+    /// `Registered::new` (`Context::changing_memory`) does not stall an
+    /// in-flight or back-to-back host-gated decode step. The slot is marked
+    /// backing first, so no hold reads it quiet while it begins.
+    pub(in crate::experts) fn backing_slot(
+        &self,
+        stop: &std::sync::atomic::AtomicBool,
+        yield_active_steps: bool,
+    ) -> Option<BackingSlot<'_>> {
+        enum Wait {
+            Ready,
+            UntilEvent,
+            Debounce(std::time::Duration),
+        }
+        let wait_state = || {
+            if yield_active_steps {
+                if self.traffic_held() {
+                    return Wait::UntilEvent;
+                }
+                match self.steps.idle_since_end() {
+                    None => Wait::UntilEvent,
+                    Some(elapsed) => match BACKING_IDLE_DEBOUNCE.checked_sub(elapsed) {
+                        Some(remaining) if !remaining.is_zero() => Wait::Debounce(remaining),
+                        _ => Wait::Ready,
+                    },
+                }
+            } else if self.traffic_held() && self.steps.idle() {
+                Wait::UntilEvent
+            } else {
+                Wait::Ready
+            }
+        };
         loop {
-            self.backing.store(true, std::sync::atomic::Ordering::Release);
+            self.backing.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let slot = BackingSlot(self);
             if stop.load(std::sync::atomic::Ordering::Acquire) {
                 return None;
             }
-            if !holds() {
+            if matches!(wait_state(), Wait::Ready) {
                 return Some(slot);
             }
             // Unmarked (an event), then waited past what is seen once
@@ -404,8 +488,13 @@ impl Shared {
             // after is missed, and a stop landing before is never waited past.
             drop(slot);
             let seen = self.events().seen();
-            if holds() && !stop.load(std::sync::atomic::Ordering::Acquire) {
-                self.events().wait(seen);
+            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                return None;
+            }
+            match wait_state() {
+                Wait::Ready => {}
+                Wait::UntilEvent => self.events().wait(seen),
+                Wait::Debounce(remaining) => self.events().wait_at_most(seen, remaining),
             }
         }
     }
@@ -571,6 +660,17 @@ impl Shared {
         self.tell(crate::experts::interest::Told::Closed(request));
     }
 
+    /// Commit an ephemeral transactional working request `from` into its
+    /// caller request `into`, merging per-request pass counts and route
+    /// history before retiring `from`.
+    pub fn merge_request(
+        &self,
+        from: crate::operation::RequestId,
+        into: crate::operation::RequestId,
+    ) {
+        self.tell(crate::experts::interest::Told::MergeRequest { from, into });
+    }
+
     /// An MTP head draft launched after a verify step completed: the drive is
     /// idle for `estimated_seconds` until the next verify step begins.
     pub fn draft_window(&self, estimated_seconds: f64) {
@@ -589,7 +689,7 @@ impl Shared {
     /// When the host reads a step's request: at a park where parks are
     /// submission boundaries, as it is written where kernels wait in place.
     pub(super) fn notice(&self) -> crate::assessment::Notice {
-        match self.parks.kept {
+        match self.parks.kept() {
             true => crate::assessment::Notice::Parked,
             false => crate::assessment::Notice::Written,
         }
@@ -781,10 +881,23 @@ impl Shared {
         self.telemetry.live_steps()
     }
 
+    /// Whether streamed layer `layer` currently has `POLICY_RESOLVED == 1`
+    /// published on the device (either whole in VRAM or its group's host tier
+    /// is settled outside `0..lent`, so zero file misses can occur). Lock-free.
+    pub(crate) fn layer_resolved(&self, layer: usize) -> bool {
+        self.telemetry.is_resolved(layer)
+    }
+
     /// What the decode's passes measured, which the regime bit is decided
     /// on (`passes::Measured`); none before a pass is timed.
     pub fn measured(&self) -> Option<Measured> {
         self.telemetry.measured()
+    }
+
+    /// Pre-enable shadow logging/stepping for fronting or drafted partial-bank
+    /// loads so `Shadows` begins recording from the first decode step.
+    pub fn enable_shadows(&self) {
+        self.telemetry.enable_shadows();
     }
 
     /// The bank-wide turnover's current epoch (`horizon::Times::bank_epoch`):
@@ -803,6 +916,11 @@ impl Shared {
     /// Structural service-path regime epoch (`horizon::Times::structural_regime_epoch`).
     pub fn structural_regime_epoch(&self) -> u64 {
         self.time.lock().structural_regime_epoch()
+    }
+
+    /// External host-tier warmup epoch (`horizon::Times::host_tier_regime_epoch`).
+    pub fn host_tier_regime_epoch(&self) -> u64 {
+        self.time.lock().host_tier_regime_epoch()
     }
 
     /// The experts each streamed layer's slot map names held, ascending.
@@ -863,6 +981,10 @@ impl Shared {
         self.telemetry.engagement().add_decode_timeline(idx, delta);
     }
 
+    pub(in crate::experts) fn decode_timeline_epoch(&self) -> u64 {
+        self.telemetry.engagement().decode_timeline_epoch()
+    }
+
     /// Wake the CPU site's noticing worker immediately when `DecodeFront`
     /// publishes at least one CPU-sited choice (`SOURCE_SITE >= 0`).
     pub(in crate::experts) fn wake_site_noticer(&self) {
@@ -879,6 +1001,18 @@ impl Shared {
 
     pub(in crate::experts) fn record_growth_refusal(&self) {
         self.telemetry.engagement().record_growth_refusal();
+    }
+
+    /// Pageable RAM overflow cache beside a discrete `HostTier`.
+    pub(in crate::experts) fn overflow(&self) -> &Arc<crate::experts::overflow::HostOverflow> {
+        &self.overflow
+    }
+
+    /// Wake the residency thread (e.g. after enabling pageable `HostOverflow`
+    /// capacity so idle warming starts immediately even if pinned `HostTier`
+    /// backed 0 slots).
+    pub(in crate::experts) fn wake_residency(&self) {
+        self.events().notify();
     }
 }
 
@@ -1080,6 +1214,24 @@ impl Watcher {
                 );
             }
         }
+        let overflow = match extents.placer {
+            crate::planning::Placer::Tier => {
+                let group_entry_bytes: Vec<u64> = groups
+                    .iter()
+                    .map(|g| {
+                        g.tier
+                            .as_ref()
+                            .map_or(0, |tensors| tensors.iter().map(|t| t.records.bytes()).sum())
+                    })
+                    .collect();
+                Arc::new(crate::experts::overflow::HostOverflow::new(
+                    &stack_experts,
+                    &stack_groups,
+                    &group_entry_bytes,
+                ))
+            }
+            crate::planning::Placer::Bank => Arc::new(crate::experts::overflow::HostOverflow::empty()),
+        };
         let mut core = Core {
             table: Arc::new(ReadTable::new(source, pools, &layers)),
             directory,
@@ -1090,6 +1242,8 @@ impl Watcher {
             retired: steps.frontier(),
             steps: steps.clone(),
             taken: Vec::new(),
+            owned_experts: None,
+            overflow: overflow.clone(),
         };
         let reads = telemetry::GroupReadWords { layers: group_reads, places: flags.len() };
         // Beside a host tier, the resident bytes the fill's tier copy reads
@@ -1151,7 +1305,7 @@ impl Watcher {
         // The ledger's queue: told from any thread, drained by `Prefetch`.
         let (told, inbox) = std::sync::mpsc::channel();
         let time = core.directory.time().clone();
-        let shared = Shared::new(steps, time.clone(), telemetry, told, compute.handle(), parks, transport, line, mirror);
+        let shared = Shared::new(steps, time.clone(), telemetry, told, compute.handle(), parks, transport, line, mirror, overflow);
         crate::settle::owe_shared(Arc::downgrade(&shared));
         // The transfer queue the promotions queue on, whose completions its
         // watch announces.
@@ -1212,6 +1366,7 @@ impl Watcher {
             ),
             link: LinkMover::new(),
             asked: None,
+            rehoming: false,
             opened: Instant::now(),
             complete: false,
             lines: None,
@@ -1265,7 +1420,7 @@ impl Watcher {
             let watched = shared.clone();
             watcher.copies = copies.start(move || watched.life.stopping())?;
         }
-        if shared.parks.kept {
+        if shared.parks.kept() {
             watcher.keeper = Some(Parks::keep(shared.parks.clone())?);
         }
         Ok(watcher)
@@ -1282,6 +1437,83 @@ impl Watcher {
         &self.shared
     }
 
+    /// Configure static Expert-Parallelism ownership `[start, end)` on every
+    /// target streamed layer (`!layer.draft`) so `streaming_resolve` serves only
+    /// `[start, end)` on this rank, or clear masking (`None`) for unsharded `P = 1`.
+    pub(crate) fn configure_owned_experts(&self, owned: Option<(u64, u64)>) -> Result<(), String> {
+        let (start_i32, end_i32, end_u64) = match owned {
+            Some((start, end)) => {
+                if start > end {
+                    return Err(format!("invalid EP expert range [{start}, {end})"));
+                }
+                let start_i32 =
+                    i32::try_from(start).map_err(|_| format!("EP own_start {start} overflows i32"))?;
+                let end_i32 =
+                    i32::try_from(end).map_err(|_| format!("EP own_end {end} overflows i32"))?;
+                (start_i32, end_i32, end)
+            }
+            None => (0, 0, 0),
+        };
+        let mut held = residency::lock(&self.state);
+        if let Some((start, _)) = owned {
+            for (index, layer) in held.core.layers.iter().enumerate() {
+                if !layer.draft && end_u64 > layer.experts as u64 {
+                    return Err(format!(
+                        "streamed layer {index} EP range [{start}, {end_u64}) exceeds layer experts {}",
+                        layer.experts
+                    ));
+                }
+            }
+        }
+        let owned_usize = match owned {
+            Some((start, end)) => Some((
+                usize::try_from(start).map_err(|_| format!("EP own_start {start} overflows usize"))?,
+                usize::try_from(end).map_err(|_| format!("EP own_end {end} overflows usize"))?,
+            )),
+            None => None,
+        };
+        let written = held.shared.steps.while_idle(|| {
+            for (index, layer) in held.core.layers.iter().enumerate() {
+                let (masked, start, end) = if owned.is_some() && !layer.draft {
+                    (1, start_i32, end_i32)
+                } else {
+                    (0, 0, 0)
+                };
+                layer
+                    .policy
+                    .store(magnitude_kernels::constants::POLICY_OWN_MASKED as usize, masked);
+                layer
+                    .policy
+                    .store(magnitude_kernels::constants::POLICY_OWN_START as usize, start);
+                layer
+                    .policy
+                    .store(magnitude_kernels::constants::POLICY_OWN_END as usize, end);
+                if let Some(mirror) = &held.shared.mirror {
+                    mirror.mark_policy_dirty(index);
+                }
+            }
+        });
+        if written.is_none() {
+            return Err("cannot configure EP ownership while steps are in flight".to_owned());
+        }
+        held.core.owned_experts = owned_usize;
+        held.shared.telemetry.set_owned_experts(owned_usize);
+        match owned_usize {
+            Some((start, end)) => {
+                let stack_draft: Vec<bool> = (0..held.core.stack_visits.len())
+                    .map(|stack| held.core.layers[held.core.stack_rep(stack)].draft)
+                    .collect();
+                held.core
+                    .directory
+                    .restrict_owned_experts(|stack, expert| stack_draft[stack] || (start..end).contains(&expert));
+            }
+            None => {
+                held.core.directory.restrict_owned_experts(|_, _| true);
+            }
+        }
+        Ok(())
+    }
+
     /// Whether bank record `record` of group `group` is lent to a prompt
     /// group.
     #[cfg(test)]
@@ -1291,11 +1523,11 @@ impl Watcher {
 
     /// Claim unified VRAM slots in `group` for a phase's on-demand decode DMA
     /// misses in a single `residency::lock_deferred` hold, synchronously
-    /// updating `m_active`, draining completed `Staging`/`Releasing`/deferred
-    /// demand slots, finishing previous layer(s)' completed `DemandLanding`
-    /// slots first, reclaiming already-served `Record::Held` victims if
-    /// `Free + StageIdle` are exhausted, and replenishing `Free` headroom at
-    /// the end of the same lock hold.
+    /// claim, retiring `finish` first while updating `m_active`, draining
+    /// completed `Staging`/`Releasing`/deferred demand slots, finishing
+    /// previous layer(s)' completed `DemandLanding` slots first, reclaiming
+    /// already-served `Record::Held` victims if `Free + StageIdle` are
+    /// exhausted, and replenishing `Free` headroom at the end of the same lock hold.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::experts) fn claim_demand_slots(
         &self,
@@ -1388,6 +1620,7 @@ impl Watcher {
             for (idx, &tier_record) in tier_records.iter().enumerate() {
                 let claim = directory.claim_demand_landing(group, tier_record, lending, |slot| {
                     can_reuse(crate::experts::transport::DestSlot { group, slot })
+                        && transport.is_bank_slot_adopted(group, slot)
                 });
                 match claim {
                     crate::experts::directory::DemandSlotClaim::Allocated { .. } => {
@@ -1414,7 +1647,10 @@ impl Watcher {
                         group,
                         tier_records[claim_idx],
                         lending,
-                        |slot| can_reuse(crate::experts::transport::DestSlot { group, slot }),
+                        |slot| {
+                            can_reuse(crate::experts::transport::DestSlot { group, slot })
+                                && transport.is_bank_slot_adopted(group, slot)
+                        },
                     );
                     match claim {
                         crate::experts::directory::DemandSlotClaim::Allocated { .. } => {
@@ -1441,7 +1677,10 @@ impl Watcher {
                         park,
                         progress,
                         is_served,
-                        |slot| can_reuse(crate::experts::transport::DestSlot { group, slot }),
+                        |slot| {
+                            can_reuse(crate::experts::transport::DestSlot { group, slot })
+                                && transport.is_bank_slot_adopted(group, slot)
+                        },
                     )
                 });
                 for (claim_idx, staged, slot) in reclaimed {

@@ -71,8 +71,11 @@ fn packed_stages_on(device: &seismic::Device) {
         alpha_weight: &alpha_weight,
         beta_weight: &beta_weight,
         epsilon,
+        qkv_scale: &tensor(&device, &[0], &[]),
+        gate_scale: &tensor(&device, &[0], &[]),
         qkv_bound: &tensor(&device, &[0], &[]),
         gate_bound: &tensor(&device, &[0], &[]),
+        rht: &indices(&device, &[0, 0, 0], &[]),
     })
     .unwrap()
     .value;
@@ -113,8 +116,10 @@ fn packed_stages_on(device: &seismic::Device) {
         inject: &no_inject(&device, hidden.extents()[0]),
         gated: &gated,
         output_weight: &output_weight,
+        unrounded: 0,
         output_scale: &tensor(&device, &[0], &[]),
         output_bound: &tensor(&device, &[0], &[]),
+        rht: &indices(&device, &[0, 0], &[]),
     })
     .unwrap()
     .value;
@@ -175,8 +180,11 @@ fn cpu_output_reads_the_operand_the_recurrent_step_emits() {
         alpha_weight: &weight(&[VALUES, HIDDEN], 3),
         beta_weight: &weight(&[VALUES, HIDDEN], 4),
         epsilon,
+        qkv_scale: &absent,
+        gate_scale: &absent,
         qkv_bound: &absent,
         gate_bound: &absent,
+        rht: &indices(device, &[0, 0, 0], &[]),
     })
     .unwrap()
     .value;
@@ -216,14 +224,17 @@ fn cpu_output_reads_the_operand_the_recurrent_step_emits() {
         })
         .unwrap()
         .value;
+    let no_rht = indices(device, &[0, 0], &[]);
     let alone = output
         .call(&charges, attention_output::Args {
             hidden: &hidden,
             inject: &inject,
             gated: &gated,
             output_weight: &output_weight,
+            unrounded: 0,
             output_scale: &absent,
             output_bound: &absent,
+            rht: &no_rht,
         })
         .unwrap()
         .value;
@@ -247,6 +258,7 @@ fn cpu_output_reads_the_operand_the_recurrent_step_emits() {
         &inject,
         &output_weight,
         &absent,
+        &no_rht,
     ];
     let [
         projection_port,
@@ -263,6 +275,7 @@ fn cpu_output_reads_the_operand_the_recurrent_step_emits() {
         inject_port,
         output_weight_port,
         absent_port,
+        no_rht_port,
     ] = inputs.map(&mut port);
     let mut states = [&state.window, &state.delta, &state.tape].map(&mut port);
     let stored = [
@@ -305,8 +318,10 @@ fn cpu_output_reads_the_operand_the_recurrent_step_emits() {
                 inject: inject_port.tensor().into(),
                 gated: (&gated_in_graph).into(),
                 output_weight: output_weight_port.tensor().into(),
+                unrounded: 0.into(),
                 output_scale: absent_port.tensor().into(),
                 output_bound: absent_port.tensor().into(),
+                rht: no_rht_port.tensor().into(),
             },
         )
         .unwrap()
@@ -331,6 +346,7 @@ fn cpu_output_reads_the_operand_the_recurrent_step_emits() {
         (&inject_port, &inject),
         (&output_weight_port, &output_weight),
         (&absent_port, &absent),
+        (&no_rht_port, &no_rht),
         (&states[0], &state.window),
         (&states[1], &state.delta),
         (&states[2], &state.tape),

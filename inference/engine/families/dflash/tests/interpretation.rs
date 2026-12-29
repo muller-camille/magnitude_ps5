@@ -187,10 +187,10 @@ fn qwen_dflash_taps_eight_layers_with_five_sliding_windows() {
     assert_eq!(
         domains(&draft),
         [
-            window.clone(),
-            window.clone(),
-            window.clone(),
-            window.clone(),
+            window,
+            window,
+            window,
+            window,
             window,
             // The full layer reads back as far as the draft's declared
             // context, here its locked header's 40960 tokens.
@@ -247,6 +247,32 @@ fn muse_dflash_windows_every_layer() {
     };
     assert_eq!(projection.shape, [6656, 5 * 6656]);
     assert_eq!(draft.mask, DraftMask::Token(TokenId(201818)));
+}
+
+#[test]
+fn muse_1_5_dflash2_binds_with_selector_and_conv() {
+    let target_dir = headers::target("muse-glimmer-1.5-30b:gguf:eq4");
+    let draft_dir = headers::draft("muse-glimmer-1.5-30b:gguf:eq4");
+    assert!(recognizes(&draft_dir));
+    let model = MuseGlimmerFamily
+        .inspect(&target_dir, None, identity())
+        .unwrap();
+    let draft = inspect(&draft_dir, &model, &|layer| {
+        MuseGlimmerFamily.layer_entry(&model, layer)
+    })
+    .unwrap();
+    assert_eq!(draft.taps, block_taps(&[2, 14, 26, 38, 50]));
+    assert_eq!(draft.block_size, 16);
+    assert_eq!(
+        domains(&draft),
+        vec![HistoryDomain::Window { tokens: 2048 }; 5]
+    );
+    assert_eq!(
+        draft.block_attention,
+        vec![BlockAttention::Bidirectional; 5]
+    );
+    assert_eq!(draft.mask, DraftMask::Token(TokenId(201818)));
+    assert_eq!(draft.method.variant(), DraftVariant::DFlash2);
 }
 
 #[test]
@@ -448,12 +474,36 @@ fn an_unbound_or_foreign_weight_is_refused() {
 fn unknown_metadata_is_refused() {
     let (mut directory, model) = qwen_draft();
     directory.metadata.push(Metadata {
-        name: "dflash.rope.dimension_count".into(),
+        name: "dflash.unknown_key".into(),
         value: Value::Scalar(Scalar::Unsigned(64)),
     });
     assert_eq!(
         inspect_qwen(&directory, &model).unwrap_err(),
-        Error::Unadmitted { metadata: vec!["dflash.rope.dimension_count".into()], tensors: Vec::new() }
+        Error::Unadmitted {
+            metadata: vec!["dflash.unknown_key".into()],
+            tensors: Vec::new(),
+        }
+    );
+}
+
+#[test]
+fn rope_dimension_count_must_match_head_width() {
+    let (mut directory, model) = qwen_draft();
+    let baseline = inspect_qwen(&directory, &model).unwrap();
+    headers::set(
+        &mut directory,
+        "dflash.rope.dimension_count",
+        Value::Scalar(Scalar::Unsigned(128)),
+    );
+    assert_eq!(inspect_qwen(&directory, &model).unwrap(), baseline);
+    headers::set(
+        &mut directory,
+        "dflash.rope.dimension_count",
+        Value::Scalar(Scalar::Unsigned(64)),
+    );
+    assert_eq!(
+        inspect_qwen(&directory, &model).unwrap_err(),
+        Error::Geometry("draft rope.dimension_count (64) differs from head width (128)".into())
     );
 }
 

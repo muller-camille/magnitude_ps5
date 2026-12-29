@@ -32,11 +32,7 @@ impl<'a> QualificationView<'a> {
             )?;
             let streams = binding.streams.map_or(1, |s| s.geometry.streams);
             let form = SublayerRows {
-                form: if binding.streams.is_some() {
-                    crate::operators::InputForm::PLAIN
-                } else {
-                    crate::operators::InputForm::SINGLE
-                },
+                form: crate::operators::InputForm::read(binding.streams.is_some()),
                 streams,
                 width: binding.streams.map_or(0, |s| s.geometry.streams),
             };
@@ -92,19 +88,12 @@ impl<'a> QualificationView<'a> {
                 (FeedForwardProgramSlot::Dense(binding), AttestedFeedForward::Dense(kernels)) => {
                     let intermediate = self.weight_shape(
                         scope,
-                        magnitude_family_contracts::WeightKind::DenseGate,
-                        "dense_expand",
+                        magnitude_family_contracts::WeightKind::DenseUp,
+                        "dense_up",
                     )?[0];
                     let input = form.input(charges, 1, hidden, "head", &label)?;
                     let norm = form.norm(charges, binding.norm, hidden, "head", &label)?;
                     let inject = form.inject(charges, 1, "dense_output", &label)?;
-                    let gate = semantic_zeros(
-                        charges,
-                        binding.gate,
-                        &[intermediate, hidden],
-                        "head",
-                        &label,
-                    )?;
                     let up = semantic_zeros(
                         charges,
                         binding.up,
@@ -119,49 +108,91 @@ impl<'a> QualificationView<'a> {
                         "head",
                         &label,
                     )?;
-                    let product = kernels
-                        .expand
-                        .first()
-                        .call(charges, dense_expand::Args {
-                            residual: &input,
-                            norm: &norm,
-                            gate_weight: &gate,
-                            up_weight: &up,
-                            out_rows: &out_rows,
-                            eps: 1.0e-5,
-                            activation: 0,
-                            gate_scale: &unit_scale(
+                    let product = match (&kernels.expand, binding.gate) {
+                        (DenseExpansionKernel::Gated(expand), Some(gate_elem)) => {
+                            let gate = semantic_zeros(
                                 charges,
-                                kernels.expand.first(),
-                                "GS",
+                                gate_elem,
+                                &[intermediate, hidden],
+                                "head",
+                                &label,
+                            )?;
+                            let expand = expand.first();
+                            expand
+                                .call(charges, dense_expand::Args {
+                                    residual: &input,
+                                    norm: &norm,
+                                    gate_weight: &gate,
+                                    up_weight: &up,
+                                    out_rows: &out_rows,
+                                    eps: 1.0e-5,
+                                    activation: binding.function,
+                                    gate_scale: &unit_scale(
+                                        charges,
+                                        expand,
+                                        "GS",
+                                        "dense_expand",
+                                        &label,
+                                    )?,
+                                    up_scale: &unit_scale(
+                                        charges,
+                                        expand,
+                                        "US",
+                                        "dense_expand",
+                                        &label,
+                                    )?,
+                                    gate_bound: &any_row_bound(
+                                        charges,
+                                        expand,
+                                        "GB",
+                                        "dense_expand",
+                                        &label,
+                                    )?,
+                                    up_bound: &any_row_bound(
+                                        charges,
+                                        expand,
+                                        "UB",
+                                        "dense_expand",
+                                        &label,
+                                    )?,
+                                    glu_limit: &glu_limit(
+                                        charges,
+                                        binding.limit,
+                                        "dense_expand",
+                                        &label,
+                                    )?,
+                                    rht: &rht_mode_tag(charges, expand, "RHT", "dense_expand", &label)?,
+                                })
+                                .map_err(|error| qualification_dynamic("dense_expand", &label, error))?
+                                .value
+                        }
+                        (DenseExpansionKernel::Plain(expand), None) => expand
+                            .first()
+                            .call(charges, dense_up::Args {
+                                residual: &input,
+                                norm: &norm,
+                                up_weight: &up,
+                                out_rows: &out_rows,
+                                eps: 1.0e-5,
+                                activation: binding.function,
+                                up_scale: &unit_scale(
+                                    charges,
+                                    expand.first(),
+                                    "US",
+                                    "dense_up",
+                                    &label,
+                                )?,
+                            })
+                            .map_err(|error| qualification_dynamic("dense_up", &label, error))?
+                            .value,
+                        _ => {
+                            return Err(qualification_dynamic(
                                 "dense_expand",
                                 &label,
-                            )?,
-                            up_scale: &unit_scale(
-                                charges,
-                                kernels.expand.first(),
-                                "US",
-                                "dense_expand",
-                                &label,
-                            )?,
-                            gate_bound: &any_row_bound(
-                                charges,
-                                kernels.expand.first(),
-                                "GB",
-                                "dense_expand",
-                                &label,
-                            )?,
-                            up_bound: &any_row_bound(
-                                charges,
-                                kernels.expand.first(),
-                                "UB",
-                                "dense_expand",
-                                &label,
-                            )?,
-                            glu_limit: &glu_limit(charges, binding.limit, "dense_expand", &label)?,
-                        })
-                        .map_err(|error| qualification_dynamic("dense_expand", &label, error))?
-                        .value;
+                                "draft head dense expansion entries disagree with the binding",
+                            ));
+                        }
+                    };
                     let SublayerOutput::Residual(output) = &kernels.output else {
                         return Err(qualification_dynamic(
                             "dense_output",
@@ -215,9 +246,12 @@ impl<'a> QualificationView<'a> {
             qualify_head_readout(
                 charges,
                 binding.output_norm,
+                binding.activation,
                 binding.projection,
+                binding.projection_input_basis,
                 binding.shortlist,
                 &block.features,
+                block.projection_rht.as_ref(),
                 &block.logits,
                 block.shortlist.as_ref(),
                 form.form,
@@ -238,9 +272,12 @@ impl<'a> QualificationView<'a> {
 fn qualify_head_readout(
     charges: &seismic::Charges,
     output_norm_element: Element,
+    activation_element: Element,
     projection_binding: ReadoutHead,
-    shortlist_binding: Option<Element>,
+    projection_input_basis: Option<magnitude_family_contracts::InputBasis>,
+    shortlist_binding: Option<crate::DraftShortlist>,
     features_kernel: &NativeKernel<readout_features_rows::Entry>,
+    projection_rht: Option<&NativeKernel<magnitude_kernels::block_fwht_256::Entry>>,
     logits_kernels: &ProjectionKernels,
     shortlist_kernels: Option<&ShortlistReadoutKernels>,
     form: crate::operators::InputForm,
@@ -272,6 +309,44 @@ fn qualify_head_readout(
         })
         .map_err(|error| qualification_dynamic("readout_features_rows", label, error))?
         .value;
+    let fused_rht = projection_input_basis
+        .and_then(|basis| basis.static_rht_mode())
+        .unwrap_or(0);
+    let rotated_features = match (
+        projection_input_basis.filter(|_| fused_rht == 0),
+        projection_rht,
+    ) {
+        (Some(basis), Some(rht_kernel)) => {
+            let (seed, layer, role) = basis.dense_fwht_args();
+            let mut rotated = semantic_zeros(
+                charges,
+                activation_element,
+                &[out_rows.extents()[0], hidden],
+                "block_fwht_256",
+                label,
+            )?;
+            rht_kernel
+                .call(charges, magnitude_kernels::block_fwht_256::Args {
+                    input: &projected_features,
+                    seed,
+                    layer,
+                    role,
+                    block_offset: 0,
+                    result: &mut rotated,
+                })
+                .map_err(|error| qualification_dynamic("block_fwht_256", label, error))?;
+            Some(rotated)
+        }
+        (None, None) => None,
+        _ => {
+            return Err(qualification_dynamic(
+                "head",
+                label,
+                "prepared head projection RHT kernel disagrees with the binding's input basis",
+            ));
+        }
+    };
+    let exact_features = rotated_features.as_ref().unwrap_or(&projected_features);
     let logits = match logits_kernels {
         ProjectionKernels::Qualified {
             packed,
@@ -305,12 +380,12 @@ fn qualify_head_readout(
                 weight_scale,
             },
             Some(shortlist),
-            Some(coarse_element),
+            Some(shortlist_plan),
         ) => {
             let k = crate::shortlist::SHORTLIST_K;
             let coarse_weight = semantic_pattern(
                 charges,
-                coarse_element,
+                shortlist_plan.coarse_element(),
                 &[vocabulary, hidden],
                 "head",
                 label,
@@ -322,16 +397,28 @@ fn qualify_head_readout(
                 "head",
                 label,
             )?;
-            let no_scale = semantic_ones(charges, Element::f32(), &[0], "head", label)?;
+            let coarse_scale_extent = if shortlist_plan.is_in_place() { weight_scale } else { 0 };
+            let coarse_scale =
+                semantic_ones(charges, Element::f32(), &[coarse_scale_extent], "head", label)?;
+            let rht_tag = semantic_zeros(charges, Element::i32(), &[0, fused_rht], "head", label)?;
+            let coarse_tag = semantic_zeros(
+                charges,
+                Element::i32(),
+                &[0, shortlist_plan.coarse_mode()],
+                "head",
+                label,
+            )?;
             let coarse_logits = shortlist
                 .coarse
                 .first()
                 .call(charges, readout_project_rows::Args {
-                    features: &projected_features,
+                    features: exact_features,
                     weight: &coarse_weight,
                     token_rows: &empty_rows,
-                    weight_scale: &no_scale,
+                    weight_scale: &coarse_scale,
                     softcap: 0.0,
+                    rht: &rht_tag,
+                    coarse: &coarse_tag,
                 })
                 .map_err(|error| {
                     qualification_dynamic("readout_project_rows(shortlist coarse)", label, error)
@@ -386,14 +473,18 @@ fn qualify_head_readout(
                 "head",
                 label,
             )?;
+            let rht_tag = semantic_zeros(charges, Element::i32(), &[0, fused_rht], "head", label)?;
+            let no_coarse = semantic_zeros(charges, Element::i32(), &[0, 0], "head", label)?;
             let compact = kernel
                 .first()
                 .call(charges, readout_project_rows::Args {
-                    features: &projected_features,
+                    features: exact_features,
                     weight: &projection,
                     token_rows: &token_rows_3d,
                     weight_scale: &scale,
                     softcap: 0.0,
+                    rht: &rht_tag,
+                    coarse: &no_coarse,
                 })
                 .map_err(|error| {
                     qualification_dynamic("readout_project_rows(shortlist refine)", label, error)
@@ -446,14 +537,18 @@ fn qualify_head_readout(
                 "head",
                 label,
             )?;
+            let rht_tag = semantic_zeros(charges, Element::i32(), &[0, fused_rht], "head", label)?;
+            let no_coarse = semantic_zeros(charges, Element::i32(), &[0, 0], "head", label)?;
             let logits = kernel
                 .first()
                 .call(charges, readout_project_rows::Args {
-                    features: &projected_features,
+                    features: exact_features,
                     weight: &projection,
                     token_rows: &token_rows,
                     weight_scale: &scale,
                     softcap: 0.0,
+                    rht: &rht_tag,
+                    coarse: &no_coarse,
                 })
                 .map_err(|error| {
                     qualification_dynamic("readout_project_rows", label, error)
@@ -538,7 +633,7 @@ mod tests {
                     OW: coarse,
                     A: bf16,
                 }),
-                &[("WS", 0), ("I", 0)],
+                &[("WS", 0), ("I", 0), ("RHT", 0), ("COARSE", 0)],
             )),
             selection: prepare(&device, magnitude_kernels::draft_top_k::native_entry(), &[]),
             rows: prepare(
@@ -563,7 +658,7 @@ mod tests {
                 OW: bf16,
                 A: bf16,
             }),
-            &[("WS", 0), ("I", 1)],
+            &[("WS", 0), ("I", 1), ("RHT", 0), ("COARSE", 0)],
         )));
         let direct_logits = ProjectionKernels::PreparedPacked(every_row(prepare(
             &device,
@@ -571,7 +666,7 @@ mod tests {
                 OW: bf16,
                 A: bf16,
             }),
-            &[("WS", 0), ("I", 0)],
+            &[("WS", 0), ("I", 0), ("RHT", 0), ("COARSE", 0)],
         )));
 
         let out_rows = semantic_zeros(&charges, Element::i32(), &[1], "test", "out_rows").unwrap();
@@ -581,6 +676,7 @@ mod tests {
         };
 
         for form in [
+            crate::operators::InputForm::PLAIN,
             crate::operators::InputForm {
                 parts: 4,
                 normalized: false,
@@ -599,9 +695,12 @@ mod tests {
             qualify_head_readout(
                 &charges,
                 bf16,
+                bf16,
                 projection_binding,
-                Some(coarse),
+                None,
+                Some(crate::DraftShortlist::Separate(coarse)),
                 &features,
+                None,
                 &refine_logits,
                 Some(&shortlist),
                 form,
@@ -617,9 +716,12 @@ mod tests {
             qualify_head_readout(
                 &charges,
                 bf16,
+                bf16,
                 projection_binding,
                 None,
+                None,
                 &features,
+                None,
                 &direct_logits,
                 None,
                 form,
@@ -632,5 +734,190 @@ mod tests {
                 panic!("direct head qualification failed for {form:?}: {error:?}")
             });
         }
+    }
+
+    /// Regression test for BUG-037: on CUDA, `readout_features_rows` declares
+    /// `static (D, PT, NM)`. A multi-stream hyper-connection MTP head
+    /// (`streams = 4`, collapsed by `stream_mix_up` to `InputForm::PLAIN`,
+    /// `PT = 1, NM = 0`) must qualify with `readout_features_rows` prepared
+    /// for `PT = 1, NM = 0` both with a `q2g64` shortlist and without one,
+    /// whereas a stale `PT = 4` preparation is rejected at qualification.
+    #[test]
+    fn cuda_multi_stream_head_readout_qualifies_with_and_without_shortlist() {
+        let _placement = crate::test_support::process_placement();
+        let devices = seismic::Devices::discover(&[]).unwrap();
+        if !crate::test_support::available(&devices, BackendName::Cuda) {
+            return;
+        }
+        let device = crate::test_support::open_backend(&devices, BackendName::Cuda).unwrap();
+        let charges = seismic::Charges::tally(&device);
+        let bf16 = Element::bf16();
+        let layout = crate::planning::resident_layout(crate::ExecutionPath::Native, BackendName::Cuda);
+        let coarse = Element::stored("q2g64", layout).unwrap();
+        const HIDDEN: u64 = 256;
+        const VOCABULARY: u64 = 256;
+        let k = crate::shortlist::SHORTLIST_K;
+
+        let features_pt1 = prepare(
+            &device,
+            readout_features_rows::native_entry_with(readout_features_rows::Elements {
+                NW: bf16,
+                A: bf16,
+            }),
+            &[("D", HIDDEN), ("PT", 1), ("NM", 0)],
+        );
+        let features_pt4 = prepare(
+            &device,
+            readout_features_rows::native_entry_with(readout_features_rows::Elements {
+                NW: bf16,
+                A: bf16,
+            }),
+            &[("D", HIDDEN), ("PT", 4), ("NM", 0)],
+        );
+
+        let shortlist = ShortlistReadoutKernels {
+            coarse: every_row(prepare(
+                &device,
+                readout_project_rows::native_entry_with(readout_project_rows::Elements {
+                    OW: coarse,
+                    A: bf16,
+                }),
+                &[
+                    ("V", VOCABULARY),
+                    ("D", HIDDEN),
+                    ("S", VOCABULARY),
+                    ("I", 0),
+                    ("WS", 0),
+                    ("RHT", 0),
+                    ("COARSE", 0),
+                ],
+            )),
+            selection: prepare(&device, magnitude_kernels::draft_top_k::native_entry(), &[]),
+            rows: prepare(
+                &device,
+                magnitude_kernels::shortlist_token_rows::native_entry(),
+                &[],
+            ),
+            compact_select: prepare(
+                &device,
+                magnitude_kernels::select_compact_rows::native_entry(),
+                &[],
+            ),
+            placement: prepare(
+                &device,
+                magnitude_kernels::place_logits_rows::native_entry(),
+                &[],
+            ),
+        };
+        let refine_logits = ProjectionKernels::PreparedPacked(every_row(prepare(
+            &device,
+            readout_project_rows::native_entry_with(readout_project_rows::Elements {
+                OW: bf16,
+                A: bf16,
+            }),
+            &[
+                ("V", VOCABULARY),
+                ("D", HIDDEN),
+                ("S", k),
+                ("I", 1),
+                ("WS", 0),
+                ("RHT", 0),
+                ("COARSE", 0),
+            ],
+        )));
+        let direct_logits = ProjectionKernels::PreparedPacked(every_row(prepare(
+            &device,
+            readout_project_rows::native_entry_with(readout_project_rows::Elements {
+                OW: bf16,
+                A: bf16,
+            }),
+            &[
+                ("V", VOCABULARY),
+                ("D", HIDDEN),
+                ("S", VOCABULARY),
+                ("I", 0),
+                ("WS", 0),
+                ("RHT", 0),
+                ("COARSE", 0),
+            ],
+        )));
+
+        let form = crate::operators::InputForm::PLAIN;
+        let out_rows = semantic_zeros(&charges, Element::i32(), &[1], "test", "out_rows").unwrap();
+        let advanced = semantic_ones(
+            &charges,
+            Element::f32(),
+            &[1, form.parts * HIDDEN],
+            "test",
+            "advanced",
+        )
+        .unwrap();
+        let projection_binding = ReadoutHead::Packed {
+            weight: bf16,
+            weight_scale: 0,
+        };
+
+        qualify_head_readout(
+            &charges,
+            bf16,
+            bf16,
+            projection_binding,
+            None,
+            Some(crate::DraftShortlist::Separate(coarse)),
+            &features_pt1,
+            None,
+            &refine_logits,
+            Some(&shortlist),
+            form,
+            &advanced,
+            &out_rows,
+            (VOCABULARY, HIDDEN),
+            "cuda_shortlist",
+        )
+        .unwrap_or_else(|error| panic!("CUDA shortlist head qualification failed: {error:?}"));
+
+        qualify_head_readout(
+            &charges,
+            bf16,
+            bf16,
+            projection_binding,
+            None,
+            None,
+            &features_pt1,
+            None,
+            &direct_logits,
+            None,
+            form,
+            &advanced,
+            &out_rows,
+            (VOCABULARY, HIDDEN),
+            "cuda_direct",
+        )
+        .unwrap_or_else(|error| panic!("CUDA direct head qualification failed: {error:?}"));
+
+        // A stale PT=4 preparation fails qualification with the exact PT mismatch.
+        let mismatch = qualify_head_readout(
+            &charges,
+            bf16,
+            bf16,
+            projection_binding,
+            None,
+            Some(crate::DraftShortlist::Separate(coarse)),
+            &features_pt4,
+            None,
+            &refine_logits,
+            Some(&shortlist),
+            form,
+            &advanced,
+            &out_rows,
+            (VOCABULARY, HIDDEN),
+            "cuda_stale_pt4",
+        )
+        .expect_err("stale PT=4 readout_features_rows must fail qualification for InputForm::PLAIN");
+        let message = format!("{mismatch:?}");
+        assert!(
+            message.contains("dimension `PT` is 1, but the native implementation was prepared for 4"),
+            "unexpected qualification error: {message}"
+        );
     }
 }

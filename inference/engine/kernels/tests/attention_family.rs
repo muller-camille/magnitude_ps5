@@ -1393,7 +1393,6 @@ fn configurations(device: &Device, decode: bool, form: Form) -> Vec<Vec<(&'stati
                     ("SPLIT_GROUPS", 256),
                     ("STAGES", 2),
                     ("COLUMNS", columns),
-                    ("QREG", 0),
                 ],
             ];
             // Register queries hold heads up to 256 columns.
@@ -1886,7 +1885,7 @@ fn check_cpu_decode_to_output_fusion(
             |name| match name {
                 "Q" => heads as u64,
                 "W" => w as u64,
-                "OS" => 0,
+                "OS" | "RHT" => 0,
                 _ => panic!("unexpected static {name}"),
             },
             &[("INT8", int8)],
@@ -1946,14 +1945,17 @@ fn check_cpu_decode_to_output_fusion(
             })
             .unwrap()
             .value;
+        let no_rht = Tensor::from_host(charges, Element::i32(), &[0, 0], &[]).unwrap();
         let alone = output
             .call(charges, attention_output::Args {
                 hidden: &hidden,
                 inject: &inject,
                 gated: &attended,
                 output_weight,
+                unrounded: 0,
                 output_scale: &absent,
                 output_bound: &absent,
+                rht: &no_rht,
             })
             .unwrap()
             .value;
@@ -1987,6 +1989,7 @@ fn check_cpu_decode_to_output_fusion(
             &inject,
             output_weight,
             &absent,
+            &no_rht,
         ];
         let mut ports = inputs.map(&mut port);
         let stored = [
@@ -2019,6 +2022,7 @@ fn check_cpu_decode_to_output_fusion(
             inject_port,
             output_weight_port,
             absent_port,
+            no_rht_port,
         ] = &mut ports;
         let attended_in_graph = graph
             .enqueue(
@@ -2065,8 +2069,10 @@ fn check_cpu_decode_to_output_fusion(
                     inject: inject_port.tensor().into(),
                     gated: (&attended_in_graph).into(),
                     output_weight: output_weight_port.tensor().into(),
+                    unrounded: 0.into(),
                     output_scale: absent_port.tensor().into(),
                     output_bound: absent_port.tensor().into(),
+                    rht: no_rht_port.tensor().into(),
                 },
             )
             .unwrap()
@@ -4768,6 +4774,7 @@ fn native_grouped_rows(
     // Each backend's declared statics: the CPU's WS alone, Metal's with
     // its row-bound extent WB.
     let shape = [("G", groups), ("K", inputs), ("N", outputs)];
+    let statics = statics.with_static("RHT", 0);
     let statics = match device.backend() {
         BackendName::Cpu => statics,
         BackendName::Metal => shape
@@ -4791,12 +4798,14 @@ fn native_grouped_rows(
         &specialization,
     )
     .unwrap();
+    let no_rht = Tensor::from_host(&charges, Element::i32(), &[0, 0], &[]).unwrap();
     let out = kernel
         .call(&charges, project_rows::Args {
             source: &bf16_tensor(device, &[rows, groups * inputs], source),
             weight: &bf16_tensor(device, &[groups * outputs, inputs], weight),
             weight_scale: &f32_tensor(device, &[0], &[]),
             weight_bound: &f32_tensor(device, &[0], &[]),
+            rht: &no_rht,
         })
         .unwrap()
         .value;
@@ -5429,5 +5438,212 @@ fn cuda_prefill_attend_rows_vacant_padding_tiles_zero_counts_and_output() {
         let result = run(&device, false, &spec, &case)
             .unwrap_or_else(|error| panic!("{label}: {error}"));
         check(label, &result, &expected, &case);
+    }
+}
+
+/// Regression test for Issue #425: Vulkan `attention_prefill` vector form
+/// (`MATRIX = 0`) scales its split-KV partitions by `M * SLICES`
+/// (`VECTOR_PARTS = max(1, ceil_div(PARTS, max(1, M * SLICES)))`).
+/// Exercises live Vulkan execution against the exact scalar reference across:
+/// - `V41` (`VK = 1, AB = 0, RO = 1, SK = 1, G = 64, W = 512, SLICES = 32`)
+/// - `GLM` (`VK = 1, AB = 1, G = 64, W = 512, SLICES = 32`)
+/// - small `SLICES = 1` (`VK = 1, G = 4, W = 128`)
+/// covering `VECTOR_PARTS > 1` (both power-of-two and non-power-of-two) and
+/// `VECTOR_PARTS == 1` (single-partition clamp and multi-row prefill).
+#[test]
+fn vulkan_prefill_vector_parts_parity_across_m1_and_multi_row() {
+    const SMALL_VK: Form = Form {
+        kv: 1,
+        g: 4,
+        p: 32,
+        s: 64,
+        interleaved: false,
+        separate: 0,
+        softplus: false,
+        fresh: true,
+        query_norm: false,
+        norm: true,
+        value_norm: false,
+        rotary: Rotary::HALF_SPLIT_LEADING,
+        stored_key: true,
+    };
+    let scale_512 = 1.0 / (512f32).sqrt();
+    let scale_128 = 1.0 / (128f32).sqrt();
+    // Cases: (label, case, parts_list)
+    let cases = [
+        // SLICES = 32: M=1 PARTS=128 => VECTOR_PARTS=4 (>1); M=1 PARTS=16 => VECTOR_PARTS=1.
+        (
+            "v41 m1",
+            Case::new(V41, 384, window_rows(1, 260, 1 << 16), 64, 1.0, scale_512, 201)
+                .with_theta(1.0e4)
+                .with_sinks(202),
+            vec![128u64, 16],
+        ),
+        // SLICES = 32: M=8 PARTS=128 => VECTOR_PARTS=1; M=24 PARTS=128 => VECTOR_PARTS=1.
+        (
+            "v41 m8",
+            Case::new(V41, 384, window_rows(8, 220, 1 << 16), 64, 1.0, scale_512, 203)
+                .with_theta(1.0e4)
+                .with_sinks(204),
+            vec![128u64],
+        ),
+        (
+            "glm m1",
+            Case::new(GLM, 384, window_rows(1, 260, 1 << 16), 64, 1.0, scale_512, 205).with_absorbed(),
+            vec![128u64, 16],
+        ),
+        (
+            "glm m24",
+            Case::new(GLM, 384, window_rows(24, 180, 1 << 16), 64, 1.0, scale_512, 206).with_absorbed(),
+            vec![128u64],
+        ),
+        // SLICES = 1: M=3 PARTS=16 => VECTOR_PARTS=6 (non-power-of-two > 1).
+        (
+            "small_vk m3",
+            Case::new(SMALL_VK, 384, window_rows(3, 240, 1 << 16), 64, 1.0, scale_128, 207),
+            vec![16u64],
+        ),
+        // SLICES = 1: M=20 PARTS=16 => VECTOR_PARTS=1.
+        (
+            "small_vk m20",
+            Case::new(SMALL_VK, 384, window_rows(20, 200, 1 << 16), 64, 1.0, scale_128, 208),
+            vec![16u64],
+        ),
+    ];
+
+    for device in devices()
+        .into_iter()
+        .filter(|device| device.backend() == BackendName::Vulkan)
+    {
+        for (name, case, parts_list) in &cases {
+            let expected = case.expected();
+            for &parts in parts_list {
+                let spec = vulkan_prefill_vector(32, parts, 4)
+                    .into_iter()
+                    .fold(statics(&device, case.form, case.sink_rows()), |s, (k, v)| {
+                        s.with_param(k, v)
+                    });
+                let label = format!("vulkan prefill vector {name} PARTS={parts}");
+                let result = run(&device, false, &spec, case)
+                    .unwrap_or_else(|error| panic!("{label}: {error}"));
+                check(&label, &result, &expected, case);
+            }
+        }
+    }
+}
+
+/// Issue #606 regression test for Metal 4 (`PREFILL_DIRECT == 1`, `dense_history`):
+/// when a historical KV span ends mid-slab (`hi < start + 16`, or starts after
+/// `start = slab_end - 16`), unwritten/recycled KV slab rows outside `[lo, hi)`
+/// may contain `NaN`/`±Inf`. `prefill_direct::windows` must never feed those
+/// rows into `product.run(p, v, output)` (`0.0 * NaN/Inf = NaN`), and its
+/// split-K `statistics` publish must agree cleanly with the host reference.
+#[test]
+fn metal_prefill_direct_poisoned_kv_slab_tail_stays_finite() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Metal)
+    else {
+        return;
+    };
+    let form = Form {
+        kv: 2,
+        g: 4,
+        p: 32,
+        s: 64,
+        interleaved: false,
+        separate: 0,
+        softplus: false,
+        fresh: true,
+        query_norm: false,
+        norm: false,
+        value_norm: false,
+        rotary: Rotary::HALF_SPLIT_LEADING,
+        stored_key: false,
+    };
+    let w = form.w();
+    let row_elems = form.kv * w;
+    let slab_rows = 64usize;
+    let history_rows = 128usize;
+
+    // Case 1: span [0, 37) in a 64-row slab (valid_lo = 0, valid_hi = 5 on the
+    // boundary tile [32, 48); tail [37, 64) poisoned with NaN / +Inf / -Inf).
+    // Case 2: span [53, 60) in a 64-row slab (start = 48 < 53 -> valid_lo = 5,
+    // valid_hi = 12; BOTH leading [0, 53) and trailing [60, 64) poisoned!).
+    // Case 3: span [0, 533) across 9 slabs (17 PREFILL_KEYS=32 tiles > PREFILL_MIN_TILES=16,
+    // so SPLIT_GROUPS=128 splits into active=2 partitions, exercising both the
+    // 1-lane statistics publish guard and the poisoned final slab tail [533, 576)).
+    let mid_slab_rows = window_rows(16, 37, 128);
+    let end_slab_rows: Vec<Row> = (0..16i32)
+        .map(|r| Row {
+            spans: vec![(53, 60)],
+            fresh: (0, r + 1),
+            destination: 64 + r,
+            position: 60 + r,
+        })
+        .collect();
+    let split_slab_rows: Vec<Row> = (0..16i32)
+        .map(|r| Row {
+            spans: vec![(0, 533)],
+            fresh: (0, r + 1),
+            destination: 576 + r,
+            position: 533 + r,
+        })
+        .collect();
+    let cases = [
+        ("mid-slab tail [0,37)", history_rows, mid_slab_rows, 0usize, 37usize, 0usize, slab_rows, 301u64),
+        ("end-slab window [53,60)", history_rows, end_slab_rows, 53usize, 60usize, 0usize, slab_rows, 302u64),
+        ("split-K tail [0,533)", 640usize, split_slab_rows, 0usize, 533usize, 512usize, 576usize, 303u64),
+    ];
+
+    for (name, hist_rows, rows, valid_lo, valid_hi, poison_slab_lo, poison_slab_hi, seed) in cases {
+        let mut case = Case::new(form, hist_rows, rows, slab_rows, 1.0, 1.0 / (w as f32).sqrt(), seed);
+        let expected = case.expected();
+        // Poison every historical KV row in the target slab outside `[valid_lo, valid_hi)`.
+        let poisons = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        for r in poison_slab_lo..poison_slab_hi {
+            if r >= valid_lo && r < valid_hi {
+                continue;
+            }
+            let base = r * row_elems;
+            for c in 0..row_elems {
+                let p = poisons[(r + c) % poisons.len()];
+                case.history_key[base + c] = p;
+                case.history_value[base + c] = p;
+            }
+        }
+        let mut configs = case_configurations(&device, false, &case);
+        // Explicitly exercise DIRECT=1 with both unsplit and split-K partitions
+        // (SPLIT_GROUPS=128 splits [0,533) into active=2 partitions -> statistics publish).
+        if device.forms_tensor_operations() {
+            configs.push(vec![("DIRECT", 1), ("QT", 16), ("SPLIT_GROUPS", 128)]);
+            configs.push(vec![("DIRECT", 1), ("QT", 16), ("SPLIT_GROUPS", 1)]);
+        }
+        for config in configs {
+            let spec = config
+                .iter()
+                .fold(statics(&device, case.form, case.sink_rows()), |s, (k, v)| {
+                    s.with_param(*k, *v)
+                });
+            let label = format!("metal poisoned KV slab {name} {config:?}");
+            match run(&device, false, &spec, &case) {
+                Ok(actual) => {
+                    assert!(
+                        actual.0.iter().all(|v| v.is_finite()),
+                        "{label}: poisoned KV slab tail produced non-finite output!"
+                    );
+                    let bounds = result_bounds(&case, &expected.0);
+                    for (idx, (&a, &e)) in actual.0.iter().zip(&expected.0).enumerate() {
+                        assert!(
+                            (a - e).abs() <= bounds[idx].0,
+                            "{label}: result[{idx}] = {a} vs expected {e} (bound {})",
+                            bounds[idx].0
+                        );
+                    }
+                }
+                Err(error) if error.contains("violates the native `where` condition") => {}
+                Err(error) => panic!("{label}: {error}"),
+            }
+        }
     }
 }
