@@ -5063,10 +5063,12 @@ pub(in crate::experts) mod readahead_census {
     /// drive budget, 2 refused on price.
     pub(in crate::experts) fn decided(p: f64, outcome: usize) {
         DECIDED[outcome].fetch_add(1, Relaxed);
-        match outcome {
+        // A binding: a `match` that starts a statement ends it, so an index after it would be
+        // an array of its own.
+        let by_p = match outcome {
             0 => &ADMITTED_BY_P,
             _ => &REFUSED_BY_P,
-        }[bucket(p)]
-            .fetch_add(1, Relaxed);
+        };
+        by_p[bucket(p)].fetch_add(1, Relaxed);
     }
 }
