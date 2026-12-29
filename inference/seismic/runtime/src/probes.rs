@@ -200,6 +200,19 @@ pub(crate) fn run<P: Probes>(
     device: &[&str],
     deadline: Instant,
 ) -> ProbeRun {
+    run_each::<P>(store, identity, revision, deadline, |probe| process(program, device, probe))
+}
+
+/// [`run`], each probe run by `one` rather than in a process of its own: where no process can be
+/// started (a PS5 title), the probes run in this one, and a probe that crashed the driver's
+/// compiler would end it.
+pub(crate) fn run_each<P: Probes>(
+    store: &dyn ArtifactStore,
+    identity: &Identity,
+    revision: u32,
+    deadline: Instant,
+    mut one: impl FnMut(&'static str) -> Result<(ProbeResult<u64>, String), ProbeFailure>,
+) -> ProbeRun {
     let mut probed: P = stored(store, identity, revision);
     let mut run = ProbeRun::default();
     for probe in probed.unrun() {
@@ -208,7 +221,7 @@ pub(crate) fn run<P: Probes>(
             continue;
         }
         JOB_PROBES_RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (result, report) = match process(program, device, probe) {
+        let (result, report) = match one(probe) {
             Ok(kept) => kept,
             Err(failure) => {
                 run.failures.push(failure);

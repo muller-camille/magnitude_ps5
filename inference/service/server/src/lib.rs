@@ -6,9 +6,32 @@
 
 #![cfg_attr(test, allow(clippy::disallowed_methods, reason = "tests start threads of their own; the code they test starts its threads through seismic-threads"))]
 
+/// A startup step on standard error, on the console only, where nothing else marks a start's
+/// progress: a PS5 title's standard error reaches the kernel log (`inference/ps5/title-rt`),
+/// so the last step written names where a start stalls.
+macro_rules! console_step {
+    ($($argument:tt)*) => {
+        #[cfg(target_vendor = "sie")]
+        eprintln!(
+            "magnitude-inference: startup at {:.1} s: {}",
+            $crate::console_started().elapsed().as_secs_f64(),
+            format_args!($($argument)*)
+        );
+    };
+}
+
+/// When the first console step was marked: the clock [`console_step`]'s seconds count from.
+#[cfg(target_vendor = "sie")]
+#[doc(hidden)]
+pub fn console_started() -> std::time::Instant {
+    static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(std::time::Instant::now)
+}
+
 pub mod allocator;
 pub mod assessment;
 pub mod build_identity;
+pub mod cli;
 pub mod configurations;
 pub mod device_lock;
 pub mod hardware;

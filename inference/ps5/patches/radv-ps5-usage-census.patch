@@ -1,0 +1,67 @@
+diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -26,6 +26,19 @@
+  * APU's memory as (radv_physical_device.c). */
+ uint64_t radv_ps5_allocated_vram_bytes;
+ uint64_t radv_ps5_allocated_gtt_bytes;
++/* The same bytes by the priority each buffer was made with (RADV_BO_PRIORITY_*,
++ * 0 to 31: what it is for; the application's up to 28), how many, and the largest
++ * made: a census of RADV's own buffers beside the application's. A buffer keeps
++ * its priority after its struct (radv_ps5_bo_priority). */
++uint64_t radv_ps5_priority_bytes[32];
++uint64_t radv_ps5_priority_count[32];
++uint64_t radv_ps5_priority_largest[32];
++
++static unsigned *
++radv_ps5_bo_priority(struct radv_ps5_bo *bo)
++{
++   return (unsigned *)(bo + 1);
++}
+ 
+ /* Memory reports (VK_EXT_device_memory_report) name a buffer by an id that is
+  * never 0 and never reused. */
+@@ -43,7 +56,7 @@
+    /* A sparse resource: a range with nothing bound yet (radv_ps5_vrange_*),
+     * placed for capture and replay as any other buffer is. */
+    if (flags & RADEON_FLAG_VIRTUAL) {
+-      struct radv_ps5_bo *const bo = calloc(1, sizeof(*bo));
++      struct radv_ps5_bo *const bo = calloc(1, sizeof(*bo) + sizeof(unsigned));
+       if (!bo)
+          return VK_ERROR_OUT_OF_HOST_MEMORY;
+       if (!radv_ps5_vrange_reserve(size, flags & RADEON_FLAG_32BIT,
+@@ -70,9 +83,10 @@
+    const bool window32 = flags & RADEON_FLAG_32BIT;
+    const bool replayable = (flags & RADEON_FLAG_REPLAYABLE) || replay_address;
+ 
+-   struct radv_ps5_bo *const bo = calloc(1, sizeof(*bo));
++   struct radv_ps5_bo *const bo = calloc(1, sizeof(*bo) + sizeof(unsigned));
+    if (!bo)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
++   *radv_ps5_bo_priority(bo) = priority & 31;
+    if (replayable ? !radv_ps5_memory_alloc_replayable(size, alignment, window32, replay_address, &bo->memory)
+                   : !radv_ps5_memory_alloc(size, alignment, window32, &bo->memory)) {
+       free(bo);
+@@ -98,6 +112,13 @@
+    }
+ 
+    p_atomic_add(&radv_ps5_allocated_bytes, bo->memory.bytes);
++   p_atomic_add(&radv_ps5_priority_bytes[priority & 31], bo->memory.bytes);
++   p_atomic_inc(&radv_ps5_priority_count[priority & 31]);
++   for (uint64_t largest = p_atomic_read(&radv_ps5_priority_largest[priority & 31]); largest < bo->memory.bytes;
++        largest = p_atomic_read(&radv_ps5_priority_largest[priority & 31])) {
++      if (p_atomic_cmpxchg(&radv_ps5_priority_largest[priority & 31], largest, bo->memory.bytes) == largest)
++         break;
++   }
+    if (domain & RADEON_DOMAIN_VRAM) {
+       p_atomic_add(&ws->allocated_vram, bo->memory.bytes);
+       p_atomic_add(&radv_ps5_allocated_vram_bytes, bo->memory.bytes);
+@@ -128,6 +149,8 @@
+       return;
+    }
+    p_atomic_add(&radv_ps5_allocated_bytes, -(int64_t)bo->memory.bytes);
++   p_atomic_add(&radv_ps5_priority_bytes[*radv_ps5_bo_priority(bo)], -(int64_t)bo->memory.bytes);
++   p_atomic_dec(&radv_ps5_priority_count[*radv_ps5_bo_priority(bo)]);
+    if (bo->base.initial_domain & RADEON_DOMAIN_VRAM) {
+       p_atomic_add(&ws->allocated_vram, -(int64_t)bo->memory.bytes);
+       p_atomic_add(&radv_ps5_allocated_vram_bytes, -(int64_t)bo->memory.bytes);

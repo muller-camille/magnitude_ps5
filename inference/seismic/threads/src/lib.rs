@@ -31,6 +31,8 @@
 
 #[cfg(target_os = "linux")]
 pub mod affinity;
+#[cfg(target_vendor = "sie")]
+pub mod allowed;
 pub mod pool;
 
 use std::any::Any;
@@ -66,8 +68,16 @@ pub fn set_share(share: NonZeroUsize) {
 /// The CPUs the process may keep busy at once: its affinity, under a
 /// cgroup's CPU quota (`cpu.max`), as `available_parallelism` reads them;
 /// one where the OS reports none.
+#[cfg(not(target_vendor = "sie"))]
 pub fn quota() -> NonZeroUsize {
     std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN)
+}
+
+/// The CPUs the process may keep busy at once: on the PS5, the CPUs the
+/// system gives it ([`allowed::allowed`]); one where the kernel refuses them.
+#[cfg(target_vendor = "sie")]
+pub fn quota() -> NonZeroUsize {
+    allowed::allowed().and_then(|cpus| NonZeroUsize::new(cpus.len())).unwrap_or(NonZeroUsize::MIN)
 }
 
 /// The stack of every thread this process starts, and of every runtime
@@ -86,11 +96,30 @@ pub fn quota() -> NonZeroUsize {
 ///
 /// So 9 MiB. It is address space reserved for the thread's life; only the
 /// pages a call touches are committed.
+///
+/// A PS5 title's stacks are not: each is direct memory taken whole as its
+/// thread starts (no address space is reserved there without memory behind
+/// it), and the GPU's allocations share that memory. Its stacks hold the same
+/// needs twice ([`TITLE_STACK_MARGIN`]), 5 MiB: at 9 MiB, the fifty threads a
+/// loaded model keeps held 450 MiB, and the five hundred an assessment's
+/// blocking calls start at once 4.5 GiB (2026-12-13).
+#[cfg(not(ps5_title))]
 pub const STACK_BYTES: usize = {
     let engine = PROGRAM_BYTES + LOAD_PATH_BYTES;
     let need = if engine > COMPILER_PEAK_BYTES { engine } else { COMPILER_PEAK_BYTES };
     (need * STACK_MARGIN).div_ceil(1 << 20) << 20
 };
+#[cfg(ps5_title)]
+pub const STACK_BYTES: usize = {
+    let engine = PROGRAM_BYTES + LOAD_PATH_BYTES;
+    let need = if engine > COMPILER_PEAK_BYTES { engine } else { COMPILER_PEAK_BYTES };
+    (need * TITLE_STACK_MARGIN).div_ceil(1 << 20) << 20
+};
+
+/// How many times the larger need a PS5 title's stacks hold ([`STACK_BYTES`]):
+/// its one platform compiler is RADV's, its programs the engine's own.
+#[cfg(ps5_title)]
+pub const TITLE_STACK_MARGIN: usize = 2;
 
 /// The stack one walk of a Seismic program may take: parsing, checking,
 /// monomorphizing, encoding or decoding it. Every such walk recurses with
@@ -171,6 +200,15 @@ pub fn spawn<T: Send + 'static>(
     builder(name).spawn(move || Panics::ENDS.on(work))
 }
 
+/// The stack of a leaf thread ([`spawn_scoped_leaf`]): one that runs only
+/// its own shallow loop, such as reads into a buffer and copies out of it,
+/// and never a program walk, the load path or a platform compiler, whose
+/// needs [`STACK_BYTES`] holds. Where a stack is address space only this
+/// spares little; a PS5 title takes each stack whole from the memory its GPU
+/// allocations share, and the storage probe's readers, as many at once as a
+/// window holds reads, took 2.4 GiB of its 12 at 5 MiB each (2026-12-13).
+pub const LEAF_STACK_BYTES: usize = 256 << 10;
+
 /// [`spawn`] in `scope`: the spawning thread waits for it, so a panic on
 /// it ends as one on the spawner would.
 pub fn spawn_scoped<'scope, 'env, T: Send + 'scope>(
@@ -181,6 +219,21 @@ pub fn spawn_scoped<'scope, 'env, T: Send + 'scope>(
     install();
     let panics = Panics::here();
     builder(name).spawn_scoped(scope, move || panics.on(work))
+}
+
+/// [`spawn_scoped`] with [`LEAF_STACK_BYTES`] of stack: for a leaf thread's
+/// work only.
+pub fn spawn_scoped_leaf<'scope, 'env, T: Send + 'scope>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    name: impl Into<String>,
+    work: impl FnOnce() -> T + Send + 'scope,
+) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, T>> {
+    install();
+    let panics = Panics::here();
+    std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(LEAF_STACK_BYTES)
+        .spawn_scoped(scope, move || panics.on(work))
 }
 
 /// `work` on a thread of its own ([`spawn_scoped`]) while the caller waits:

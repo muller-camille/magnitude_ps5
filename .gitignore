@@ -32,3 +32,7 @@ packages/launcher/bin/magnitude.js
 packages/acn-protocol/src/rpc-version.ts
 
 .humanlayer/tasks/
+
+# local secrets (never commit)
+password_ssh.txt
+.webui_secret_key

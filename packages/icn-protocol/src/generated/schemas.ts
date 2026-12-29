@@ -1368,6 +1368,8 @@ export const HardwareReportedBy = S.Union(
   S.Literal("linux_mem_total"),
   S.Literal("mac_os_memsize"),
   S.Literal("windows_total_phys"),
+  S.Literal("ps5_flexible_memory"),
+  S.Literal("ps5_direct_memory"),
   S.Literal("linux_mem_available"),
   S.Literal("mach_movable_pages"),
   S.Literal("mac_os_free_pages"),

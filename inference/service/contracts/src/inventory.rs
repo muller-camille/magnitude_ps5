@@ -198,6 +198,8 @@ mod schema {
         LinuxMemTotal,
         MacOsMemsize,
         WindowsTotalPhys,
+        Ps5FlexibleMemory,
+        Ps5DirectMemory,
         LinuxMemAvailable,
         MachMovablePages,
         MacOsFreePages,

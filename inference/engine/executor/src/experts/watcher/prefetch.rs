@@ -1036,7 +1036,9 @@ impl<F: Fn(&super::telemetry::ReadPrice) -> DriveBudget> Admit for Admitting<'_,
         let p_eff = p.clamp(0.0, 1.0);
         let t_read = price.measured_read_seconds(self.bytes);
         let slack = budget.slack_for(t_read);
-        let admitted = !budget.exhausted(t_read) && price.admits_with_idle(p_eff, self.bytes, slack);
+        let exhausted = budget.exhausted(t_read);
+        let admitted = !exhausted && price.admits_with_idle(p_eff, self.bytes, slack);
+        crate::experts::interest::readahead_census::decided(p_eff, if admitted { 0 } else if exhausted { 1 } else { 2 });
         if admitted {
             budget.consume(t_read);
         }

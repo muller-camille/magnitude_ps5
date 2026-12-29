@@ -466,7 +466,31 @@ pub(crate) fn uncached(file: &File, path: &Path) -> Result<Through, Error> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+/// FreeBSD (a PS5 title's kernel among its systems) opens the file again by
+/// its path, past the cache (`O_DIRECT`); a filesystem that refuses it is
+/// read through the cache, which nothing here can drop pages of (a title is
+/// refused `posix_fadvise`). Through the cache, a probe of the volume timed
+/// the cache: a PS5's storage probe read 64 MiB in 15.6 ms (4.3 GB/s), where
+/// the expert reads planned by it came at 107 MB/s (2026-12-13). The file at
+/// the path is the source's own: its sources are model files the service
+/// opened, which nothing replaces under it.
+#[cfg(target_os = "freebsd")]
+pub(crate) fn uncached(file: &File, path: &Path) -> Result<Through, Error> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(path) {
+        Ok(direct) => Ok(Through::direct(IoFile(direct))),
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "direct I/O refused on open; falling back to cached reads"
+            );
+            Ok(Through::Dropped(IoFile(file.try_clone()?)))
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", windows)))]
 pub(crate) fn uncached(file: &File, path: &Path) -> Result<Through, Error> {
     tracing::warn!(
         path = %path.display(),

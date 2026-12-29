@@ -1,0 +1,25 @@
+diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -162,6 +162,21 @@
+ {
+    struct radv_ps5_cs *const cs = radv_ps5_cs(base);
+    assert(cs->base.cdw <= cs->base.reserved_dw || cs->status != VK_SUCCESS);
++   /* A finished stream keeps only the words it holds. Its chunk was made with
++    * room for RADV_PS5_CS_INITIAL_DW words or a grown chunk's, and an
++    * application that records thousands of streams of a few hundred words each
++    * kept that room in title memory: some 250 MiB of Magnitude's 12 GiB. Nothing
++    * writes a finished stream (a submission copies it, and a reset or a new
++    * recording grows it again), so its words may move. */
++   if (cs->status == VK_SUCCESS && cs->base.max_dw > cs->base.cdw + 64) {
++      const uint32_t keep = MAX2(cs->base.cdw, 16);
++      uint32_t *const words = realloc(cs->base.buf, (size_t)keep * sizeof(uint32_t));
++      if (words) {
++         cs->base.buf = words;
++         cs->base.max_dw = keep;
++         cs->base.reserved_dw = MIN2(cs->base.reserved_dw, keep);
++      }
++   }
+    return cs->status;
+ }
+ 

@@ -4354,9 +4354,21 @@ impl<'a> Preparation<'a> {
                 }
                 self.tuning.set_invocations(calls, false);
             }
-            let form = b
-                .streams
-                .map_or((1, self.hidden), |streams| (streams.geometry.streams, 0));
+            // The head's readout input as its graph reads it (`programs::native_head`: a streamed
+            // head's exit site sums its streams into one unnormalized row, `InputForm::PLAIN`), as
+            // its progressive readout is prepared and as qualification feeds it (`readout_form`).
+            // Prepared over every stream instead, a GPU backend's statics refused the head
+            // ("dimension `PT` is 1, but the native implementation was prepared for 4":
+            // Qwen4-35B-A3B's draft layer on Vulkan, 2026-12-13).
+            let form = self
+                .tuning
+                .model()
+                .readout_form(head_scope(head_index), self.hidden)
+                .map_err(|outcome| CatalogFailure::Preparation {
+                    entry: "readout_features_rows",
+                    bindings: bindings.clone(),
+                    outcome,
+                })?;
             let features =
                 self.features_at(&bindings, b.output_norm, b.activation, self.hidden, form)?;
             let shortlist_columns = b.shortlist.map(|_| crate::shortlist::SHORTLIST_K);

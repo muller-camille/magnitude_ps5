@@ -1,7 +1,8 @@
 //! The OS's memory pressure events, which wake a reading of host RAM: no
 //! timer. macOS's memory pressure dispatch source, Linux PSI triggers
 //! (`poll()` on the machine's and this process's cgroup v2's PSI files),
-//! and Windows' memory resource notifications.
+//! and Windows' memory resource notifications. The PS5 gives a payload
+//! none.
 
 /// The OS's memory pressure events, waited on by one thread and woken by any
 /// ([`PressureWaker`]), so the thread that reads host RAM waits for the OS
@@ -683,6 +684,38 @@ mod platform {
     }
 }
 
+/// The PS5: its kernel gives a payload no memory pressure event, so there
+/// is no source, and no waker of one.
+#[cfg(target_vendor = "sie")]
+mod platform {
+    use super::Wake;
+
+    pub(super) enum Source {}
+
+    impl Source {
+        pub(super) fn open() -> Option<Self> {
+            None
+        }
+
+        pub(super) fn wait(&self) -> Wake {
+            match *self {}
+        }
+
+        pub(super) fn waker(&self) -> Waker {
+            match *self {}
+        }
+    }
+
+    #[derive(Clone)]
+    pub(super) enum Waker {}
+
+    impl Waker {
+        pub(super) fn wake(&self) {
+            match *self {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -745,8 +778,8 @@ mod tests {
     fn a_wake_ends_the_wait() {
         let Some(events) = PressureEvents::open() else {
             // Only Linux may refuse this process its pressure triggers
-            // (`platform::refused`).
-            assert!(cfg!(target_os = "linux"), "macOS and Windows always give pressure events");
+            // (`platform::refused`), and the PS5 gives none.
+            assert!(cfg!(any(target_os = "linux", target_vendor = "sie")), "macOS and Windows always give pressure events");
             return;
         };
         let waker = events.waker();

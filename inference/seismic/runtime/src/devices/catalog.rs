@@ -169,10 +169,34 @@ impl Devices {
             #[cfg(not(target_os = "macos"))]
             ExecutorSelector::Vulkan { uuid } => {
                 let identity = topology.executor_identity(id).ok_or(OpenError::Stale(id))?;
+                // A PS5 title may start no process, nor find its own executable: its probes run
+                // in it, on the device opened once for them as a probe process opens it (the
+                // backend's probes ran so on the console's driver: `inference/ps5`'s T2).
+                #[cfg(all(target_vendor = "sie", ps5_title))]
+                {
+                    let _ = selector;
+                    let device = seismic_vulkan::probe::argument(&uuid);
+                    let mut opened: Option<Result<seismic_vulkan::Device, String>> = None;
+                    return Ok(crate::probes::run_each::<seismic_vulkan::Probed>(
+                        store,
+                        &identity,
+                        seismic_vulkan::probe::REVISION,
+                        deadline,
+                        |probe| {
+                            let failed = |reason: String| crate::probes::ProbeFailure::Failed { probe, reason };
+                            let device = opened.get_or_insert_with(|| seismic_vulkan::probe::open(&device)).as_ref().map_err(|reason| failed(reason.clone()))?;
+                            seismic_vulkan::probe::run(device, probe).map(|result| (result, String::new())).map_err(failed)
+                        },
+                    ));
+                }
+                #[cfg(not(all(target_vendor = "sie", ps5_title)))]
                 let unavailable = |reason: String| OpenError::Unavailable { selector, reason };
+                #[cfg(not(all(target_vendor = "sie", ps5_title)))]
                 let program = std::env::current_exe()
                     .map_err(|error| unavailable(format!("locating the running executable for its probes: {error}")))?;
+                #[cfg(not(all(target_vendor = "sie", ps5_title)))]
                 let device = seismic_vulkan::probe::argument(&uuid);
+                #[cfg(not(all(target_vendor = "sie", ps5_title)))]
                 Ok(crate::probes::run::<seismic_vulkan::Probed>(
                     store,
                     &identity,

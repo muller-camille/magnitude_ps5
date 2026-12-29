@@ -1,0 +1,26 @@
+[package]
+name = "ps5-unpack7z"
+description = "Extracts a 7z archive on a PS5: a payload started from a console shell with arguments"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "unpack7z"
+path = "src/main.rs"
+
+[lints.rust]
+# The PS5 target (../x86_64-sie-freebsd.json) names a vendor rustc's own targets do not.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_vendor, values("sie"))'] }
+
+# On the console only: on a host, its `fcntl` and `kevent` would replace the system's, and the
+# tests run there.
+[target.'cfg(target_vendor = "sie")'.dependencies]
+ps5-std-rt.workspace = true
+
+[dependencies]
+# Decoders only, and only those written in Rust (zstd's is C): LZMA, LZMA2, BCJ and BCJ2
+# always, with AES-256, BZip2, Deflate and PPMd, which 7-Zip also writes. 0.20 is the last
+# release the pinned Rust (inference/rust-toolchain.toml) builds: 0.21 on need Rust 1.93.
+sevenz-rust2 = { version = "0.20", default-features = false, features = ["aes256", "bzip2", "deflate", "ppmd"] }

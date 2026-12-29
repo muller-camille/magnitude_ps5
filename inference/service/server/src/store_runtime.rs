@@ -133,9 +133,12 @@ impl StoreRuntime {
             let catalog = Arc::clone(&catalog);
             let (kernels, storage) = (kernels.clone(), storage.clone());
             magnitude_service_utils::blocking::run(move || {
+                console_step!("store runtime: serving device");
                 let serving_device = ServingDevice::select(&catalog)?;
+                console_step!("store runtime: assessment structure");
                 let structure =
                     Arc::new(assessment_structure(&catalog, serving_device, Some(kernels.as_path()))?);
+                console_step!("store runtime: stored measurements");
                 let stored = structure.stored(&kernels, &storage);
                 anyhow::Ok((serving_device, structure, stored))
             })
@@ -153,6 +156,7 @@ impl StoreRuntime {
         );
         let (measurement_shutdown_tx, measurement_shutdown_rx) = watch::channel(false);
         let measurement_shutdown_tx = Arc::new(measurement_shutdown_tx);
+        console_step!("store runtime: measurement");
         let (measurement, measurement_owner) = measurement::start(
             Arc::new(ServiceMachine::new(
                 structure,
@@ -166,6 +170,7 @@ impl StoreRuntime {
             host.settled(),
             measurement_shutdown_rx,
         );
+        console_step!("store runtime: model downloads");
         let model_downloads = Arc::new(
             ManagedModelDownloads::open(inventory.clone())
                 .await
@@ -179,6 +184,7 @@ impl StoreRuntime {
             config.release_catalog.clone(),
             assessment_environment,
         ));
+        console_step!("store runtime: model instances");
         let instances = ModelInstances::start(ResidencyEnvironment {
             models: inventory.clone(),
             model_variants: model_variants.clone(),
@@ -198,6 +204,7 @@ impl StoreRuntime {
             instance_id_namespace: config.instance_id.clone(),
         });
         let instances = Arc::new(instances);
+        console_step!("store runtime: model services");
         let model_services = managed_model_services(
             model_variants.clone(),
             model_downloads.clone(),
@@ -221,6 +228,7 @@ impl StoreRuntime {
             let downloads = model_downloads.clone();
             async move { downloads.resume_requested_downloads().await }
         });
+        console_step!("store runtime: assessments");
         let assessments = ManagedModelAssessments::start(
             assessor,
             model_services.explore.clone(),
@@ -239,6 +247,7 @@ impl StoreRuntime {
             candidates.clone(),
             candidates.clone(),
         ));
+        console_step!("store runtime: hardware inventory");
         let hardware = Arc::new(
             HardwareInventory::new(
                 Arc::clone(catalog.inventory()),
@@ -303,7 +312,9 @@ impl SwappableRuntime {
         initial_root: PathBuf,
         initial_local_models: LocalModelsConfiguration,
     ) -> anyhow::Result<Self> {
+        console_step!("store runtime: open store");
         let served = StoreRuntime::open_store(&config, initial_root, initial_local_models).await?;
+        console_step!("store runtime: start");
         let runtime = StoreRuntime::start(&config, served, None).await?;
         let (generation_tx, _) = watch::channel(0u64);
         Ok(Self(Arc::new(SwappableRuntimeInner {

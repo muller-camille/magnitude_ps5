@@ -64,11 +64,33 @@ impl Drop for Instance {
     }
 }
 
+/// The system Vulkan loader's entry points.
+#[cfg(not(all(target_vendor = "sie", ps5_title)))]
+fn entry() -> Result<ash::Entry, LoaderError> {
+    // SAFETY: loading the system Vulkan loader library.
+    unsafe { ash::Entry::load() }.map_err(|error| LoaderError::Missing(error.to_string()))
+}
+
+/// In a PS5 title, which has no loader and may not load libraries, the
+/// entry points of the RADV archive it links (`inference/ps5/title/link.sh`),
+/// as Mesa's driver interface names them.
+#[cfg(all(target_vendor = "sie", ps5_title))]
+fn entry() -> Result<ash::Entry, LoaderError> {
+    extern "system" {
+        fn vk_icdGetInstanceProcAddr(instance: vk::Instance, name: *const std::ffi::c_char) -> vk::PFN_vkVoidFunction;
+    }
+    // SAFETY: RADV's entry point answers the global commands for a null
+    // instance, as a loader's does.
+    Ok(unsafe {
+        ash::Entry::from_static_fn(ash::StaticFn {
+            get_instance_proc_addr: vk_icdGetInstanceProcAddr,
+        })
+    })
+}
+
 impl Instance {
     fn create() -> Result<Self, LoaderError> {
-        // SAFETY: loading the system Vulkan loader library.
-        let entry = unsafe { ash::Entry::load() }
-            .map_err(|error| LoaderError::Missing(error.to_string()))?;
+        let entry = entry()?;
         let version = unsafe { entry.try_enumerate_instance_version() }
             .map_err(|result| LoaderError::Call {
                 call: "vkEnumerateInstanceVersion",

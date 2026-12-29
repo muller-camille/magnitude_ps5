@@ -162,6 +162,22 @@ mod platform {
     }
 }
 
+/// The PS5: a volume is its device number. FreeBSD keeps no UUID of a
+/// filesystem a payload can read.
+#[cfg(target_vendor = "sie")]
+mod platform {
+    use seismic_topology::VolumeId;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    pub(super) fn identify(path: &Path) -> std::io::Result<VolumeId> {
+        Ok(VolumeId {
+            device: std::fs::metadata(path)?.dev(),
+            uuid: None,
+        })
+    }
+}
+
 #[cfg(windows)]
 mod platform {
     use seismic_topology::VolumeId;

@@ -1,12 +1,27 @@
 //! Contained service child processes. Every child runs the service executable with a role
-//! subcommand, cannot outlive its owning service, and on Windows is owned by a job object.
+//! subcommand, cannot outlive its owning service, and on Windows is owned by a job object. On
+//! the PS5, which starts no process, each role runs on a thread of the service instead
+//! ([`in_process`]).
 
+#[cfg(not(target_vendor = "sie"))]
 use std::path::PathBuf;
+#[cfg(not(target_vendor = "sie"))]
 use std::process::Command;
 
 use anyhow::Context;
 
 use crate::machine_budget::ThreadShare;
+
+// Built on every Unix host for its tests; the PS5's own workers.
+#[cfg(any(target_vendor = "sie", all(test, unix)))]
+mod in_process;
+
+/// What a worker is started from ([`WorkerLauncher::command`]): the service executable's role
+/// command, or on the PS5 the role a thread runs.
+#[cfg(not(target_vendor = "sie"))]
+pub type WorkerCommand = Command;
+#[cfg(target_vendor = "sie")]
+pub use in_process::WorkerCommand;
 
 /// The private subcommands the service executable runs as a contained child.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +40,7 @@ impl WorkerRole {
 /// Spawns role children of one service executable.
 #[derive(Clone, Debug)]
 pub struct WorkerLauncher {
+    #[cfg(not(target_vendor = "sie"))]
     executable: PathBuf,
 }
 
@@ -42,17 +58,25 @@ pub struct ContainedChild {
 }
 
 /// The process of a [`BlockingChild`]: killing it and waiting for it proves its retirement.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_vendor = "sie")))]
 pub type BlockingProcess = std::process::Child;
 #[cfg(windows)]
 pub type BlockingProcess = magnitude_service_utils::windows_process::OwnedWindowsChild;
+#[cfg(target_vendor = "sie")]
+pub type BlockingProcess = in_process::InProcessWorker;
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_vendor = "sie")))]
 pub type BlockingStdin = std::process::ChildStdin;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_vendor = "sie")))]
 pub type BlockingStdout = std::process::ChildStdout;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_vendor = "sie")))]
 pub type BlockingStderr = std::process::ChildStderr;
+#[cfg(target_vendor = "sie")]
+pub type BlockingStdin = std::os::unix::net::UnixStream;
+#[cfg(target_vendor = "sie")]
+pub type BlockingStdout = std::os::unix::net::UnixStream;
+#[cfg(target_vendor = "sie")]
+pub type BlockingStderr = std::os::unix::net::UnixStream;
 #[cfg(windows)]
 pub type BlockingStdin = std::fs::File;
 #[cfg(windows)]
@@ -122,6 +146,7 @@ impl ContainedChild {
 
 impl WorkerLauncher {
     /// Children of the running service executable.
+    #[cfg(not(target_vendor = "sie"))]
     pub fn current() -> anyhow::Result<Self> {
         Ok(Self {
             executable: std::env::current_exe()
@@ -129,9 +154,29 @@ impl WorkerLauncher {
         })
     }
 
+    /// Workers on threads of the running service.
+    #[cfg(target_vendor = "sie")]
+    pub fn current() -> anyhow::Result<Self> {
+        Ok(Self {})
+    }
+
+    /// The role, on a thread of the service, whose share of the machine it shares.
+    #[cfg(target_vendor = "sie")]
+    pub fn command(&self, role: WorkerRole, _threads: ThreadShare) -> anyhow::Result<WorkerCommand> {
+        Ok(WorkerCommand { role })
+    }
+
+    /// Start `command`'s role on a thread of the service ([`in_process`]), with its transport's
+    /// host ends as blocking handles.
+    #[cfg(target_vendor = "sie")]
+    pub fn spawn_blocking_io(&self, command: WorkerCommand) -> anyhow::Result<BlockingChild> {
+        in_process::start(command).map(BlockingChild::from)
+    }
+
     /// The role command, run on `threads` (the child's share of the machine, its
     /// `--threads`), with parent-lifetime protection and child telemetry disabled; the caller
     /// appends the role's own arguments.
+    #[cfg(not(target_vendor = "sie"))]
     pub fn command(&self, role: WorkerRole, threads: ThreadShare) -> anyhow::Result<Command> {
         let mut command = Command::new(&self.executable);
         configure_parent_lifetime(&mut command)?;
@@ -150,6 +195,7 @@ impl WorkerLauncher {
     }
 
     /// Spawn `command` (from [`Self::command`]) contained, with piped standard streams.
+    #[cfg(not(target_vendor = "sie"))]
     pub fn spawn(&self, command: Command) -> anyhow::Result<ContainedChild> {
         #[cfg(unix)]
         {
@@ -170,6 +216,7 @@ impl WorkerLauncher {
 
     /// Spawn `command` (from [`Self::command`]) contained, with piped standard streams as
     /// blocking handles, for a framed protocol driven from blocking threads.
+    #[cfg(not(target_vendor = "sie"))]
     pub fn spawn_blocking_io(&self, command: Command) -> anyhow::Result<BlockingChild> {
         #[cfg(unix)]
         {
@@ -245,7 +292,7 @@ impl WorkerLauncher {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_vendor = "sie")))]
 fn configure_parent_lifetime(command: &mut Command) -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt as _;
     let parent = std::process::id() as libc::pid_t;

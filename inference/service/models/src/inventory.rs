@@ -313,8 +313,11 @@ impl InventoryConfig {
     /// Validate the configuration and establish the paths the store serves, which hardware
     /// volume discovery reads ([`ManagedModelStore::served_paths`]).
     async fn prepare_roots(&self) -> Result<(), InventoryError> {
+        console_step("roots: configuration");
         validate_config(self)?;
+        console_step("roots: store layout");
         ensure_store_layout(&self.root).await?;
+        console_step("roots: cache root");
         tokio::fs::create_dir_all(&self.cache_root)
             .await
             .map_err(io_error)
@@ -454,6 +457,15 @@ impl ManagedModelStore {
     pub(crate) async fn open_unbounded(config: InventoryConfig) -> Result<Self, InventoryError> {
         Self::open(config, Arc::new(|_| Ok::<_, InventoryError>(u64::MAX))).await
     }
+}
+
+/// A step of the store's opening on standard error, on the console only, where a PS5 title's
+/// standard error reaches the kernel log (`inference/ps5/title-rt`) and nothing else marks it.
+pub(crate) fn console_step(step: &str) {
+    #[cfg(target_vendor = "sie")]
+    eprintln!("magnitude-inference: {step}");
+    #[cfg(not(target_vendor = "sie"))]
+    let _ = step;
 }
 
 pub(crate) trait InstalledPackagesObserver: Send + Sync {
@@ -676,23 +688,30 @@ impl ManagedModelStore {
         download_space: Arc<dyn DownloadSpace>,
     ) -> BoxFuture<'static, Result<Self, InventoryError>> {
         Box::pin(async move {
+            console_step("store open: roots");
             config.prepare_roots().await?;
+            console_step("store open: hub client");
             let client = hub_client(&config, None)?;
+            console_step("store open: header cache");
             let cache = ModelCache::with_header_capacity_and_seed(
                 &config.cache_root,
                 config.header_cache_capacity,
                 config.header_seed.clone(),
             )
             .map_err(io_error)?;
+            console_step("store open: legacy aliases");
             let legacy_package_aliases = crate::catalog::load_legacy_package_aliases(&config.root);
             let local_models = Arc::new(RwLock::new(config.local_models.clone()));
+            console_step("store open: HTTP client");
+            let http = reqwest::Client::new();
+            console_step("store open: store state");
             let manager = Self {
                 volume: Arc::new(crate::download::VolumeWrites::new(download_space)),
                 download_slots: Arc::new(tokio::sync::Semaphore::new(config.max_concurrent_downloads)),
                 config,
                 client,
                 hub_credential: Arc::new(RwLock::new(None)),
-                http: reqwest::Client::new(),
+                http,
                 models: Arc::new(RwLock::new(BTreeMap::new())),
                 operations: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
                 cache,
@@ -713,7 +732,9 @@ impl ManagedModelStore {
             };
             // The release catalog's headers are pinned from the start; the installed packages' once
             // reconciliation finds them.
+            console_step("store open: pinned headers");
             manager.pin_headers();
+            console_step("store open: reconciliation requested");
             manager.request_installed_model_reconciliation();
             Ok(manager)
         })

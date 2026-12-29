@@ -1,0 +1,82 @@
+ps5-std-rt (https://github.com/neokuze/ps5-rust, GPL-3.0-or-later) at the rev
+inference/ps5/Cargo.toml pins: setup.sh applies this to its copy in vendor/.
+
+1. syscall6 declares the six argument registers as inputs only, so the compiler
+   keeps values in them across the `syscall`. The PS5 kernel returns with r8, r9
+   and r10 cleared: `kevent` then reads its `nevents` (kept in r8) as 0, its
+   copy-back loop never meets its bound, and it writes events past the caller's
+   array until the stack ends (mio's first registration, as tokio starts).
+
+2. std reads directories with readdir_r on FreeBSD, which this crate does not
+   define beside its own opendir and readdir: libc's readdir_r then took the
+   crate's `Dir` for its DIR and faulted on the first directory listed (the
+   server's model store). readdir_r is defined on top of the crate's readdir.
+
+3. PS5_STD_RT_TITLE: a title build (inference/ps5/title) takes its libc from its
+   libc.prx and the system modules, so build.rs leaves out its libc copy and its
+   syscall stubs there.
+
+--- a/build.rs
++++ b/build.rs
+@@ -30,6 +30,14 @@
+     }
+     println!("cargo:rustc-link-search=native={}", out.display());
+     println!("cargo:rerun-if-changed=build.rs");
++    println!("cargo:rerun-if-env-changed=PS5_STD_RT_TITLE");
++    if env::var_os("PS5_STD_RT_TITLE").is_some() {
++        // A PS5 title (Magnitude's inference/ps5/title): its libc is its libc.prx and the
++        // system modules the title recipe links, whose syscall wrappers check errors. No libc
++        // copy and no stubs, which would stand beside them as a second libc.
++        fs::write(out.join("syscalls.s"), "").unwrap();
++        return;
++    }
+     println!("cargo:rerun-if-env-changed=PS5_PAYLOAD_SDK");
+ 
+     let sdk = PathBuf::from(env::var("PS5_PAYLOAD_SDK").unwrap_or_else(|_| "/opt/ps5-payload-sdk".into()));
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -107,6 +107,9 @@
+ }
+ 
+ /// FreeBSD syscall: on error the carry flag is set and rax holds errno.
++///
++/// The PS5 kernel returns with argument registers cleared (r8, r9 and r10 at
++/// least), so every one is an output the compiler must not read back.
+ unsafe fn syscall6(n: u64, a: [u64; 6]) -> i64 {
+     let ret: i64;
+     let failed: u8;
+@@ -115,8 +118,8 @@
+         "setc {failed}",
+         failed = out(reg_byte) failed,
+         inlateout("rax") n as i64 => ret,
+-        in("rdi") a[0], in("rsi") a[1], in("rdx") a[2],
+-        in("r10") a[3], in("r8") a[4], in("r9") a[5],
++        inlateout("rdi") a[0] => _, inlateout("rsi") a[1] => _, inlateout("rdx") a[2] => _,
++        inlateout("r10") a[3] => _, inlateout("r8") a[4] => _, inlateout("r9") a[5] => _,
+         lateout("rcx") _, lateout("r11") _,
+         options(nostack),
+     );
+@@ -502,6 +505,23 @@
+     (*d).fd
+ }
+ 
++/// readdir_r(3), which std reads directories with on FreeBSD: the next entry
++/// copied into `entry`, the end as a null `*result` and 0, an error as its
++/// number. Without it, libc's own takes this crate's `Dir` for its DIR.
++#[no_mangle]
++pub unsafe extern "C" fn readdir_r(d: *mut Dir, entry: *mut Dirent12, result: *mut *mut Dirent12) -> c_int {
++    // readdir leaves errno as it was at the end and sets it on an error.
++    *__error() = 0;
++    let next = readdir(d);
++    if next.is_null() {
++        *result = core::ptr::null_mut();
++        return *__error();
++    }
++    core::ptr::copy_nonoverlapping(next, entry, 1);
++    *result = entry;
++    0
++}
++
+ // ---------------------------------------------------------------------------
+ // getrandom(2) appeared in FreeBSD 12; the getrandom crate (rustls/ring)
+ // calls it. arc4random_buf, which std already uses on the console, is

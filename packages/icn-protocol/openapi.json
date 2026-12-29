@@ -5426,6 +5426,8 @@
           "linux_mem_total",
           "mac_os_memsize",
           "windows_total_phys",
+          "ps5_flexible_memory",
+          "ps5_direct_memory",
           "linux_mem_available",
           "mach_movable_pages",
           "mac_os_free_pages",

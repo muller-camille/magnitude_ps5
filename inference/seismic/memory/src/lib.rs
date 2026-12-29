@@ -533,6 +533,7 @@ mod host {
     /// Map `bytes` of readable, writable zero pages, nothing backed yet, at
     /// a multiple of `align` (a whole number of pages): the excess of a
     /// larger mapping is returned on both sides.
+    #[cfg(not(ps5_title))]
     pub(super) fn map(bytes: usize, align: usize) -> Result<NonNull<u8>, AllocationFailure> {
         let page = page()?;
         let span = bytes.checked_add(align - page).ok_or(AllocationFailure::Unrepresentable)?;
@@ -559,6 +560,40 @@ mod host {
             }
         }
         Ok(NonNull::new(unsafe { base.cast::<u8>().add(lead) }).expect("mmap never returns null on success"))
+    }
+
+    /// In a PS5 title, `bytes` of zeroed, readable, writable pages at a
+    /// multiple of `align`, from direct memory: 12 GiB of it beside the 448
+    /// MiB of flexible memory `mmap` draws from (`inference/ps5/README.md`,
+    /// "M3, the server as a title"). They are backed at once.
+    ///
+    /// A block of [`title::DIRECT_FROM`] or more is direct memory of its own,
+    /// mapped where the kernel places it, which [`unmap`] returns to the
+    /// system at once, as `munmap` would. A smaller one comes from the title's
+    /// heap (the platform layer's `malloc`, also direct memory), whose
+    /// 64 KiB-unit blocks would waste most of a direct allocation of their
+    /// own. The heap keeps what it is given back in segments of 16 MiB that
+    /// one live block holds, so the larger blocks stay out of it: blocks the
+    /// measurement and the model load map and unmap left 3 GiB of the 12 in
+    /// the heap's hands (2026-12-13).
+    #[cfg(ps5_title)]
+    pub(super) fn map(bytes: usize, align: usize) -> Result<NonNull<u8>, AllocationFailure> {
+        let base = match bytes >= title::DIRECT_FROM {
+            true => title::map(bytes, align)?,
+            false => {
+                let mut base = std::ptr::null_mut();
+                // SAFETY: an output this frame owns; `align` is a power of
+                // two, a multiple of the pointer size.
+                if unsafe { libc::posix_memalign(&mut base, align, bytes) } != 0 {
+                    return Err(AllocationFailure::OutOfMemory);
+                }
+                NonNull::new(base.cast::<u8>()).expect("posix_memalign never returns null on success")
+            }
+        };
+        // SAFETY: the `bytes` just allocated, which the caller is promised as
+        // zero pages (direct memory comes as the process last left it).
+        unsafe { std::ptr::write_bytes(base.as_ptr(), 0, bytes) };
+        Ok(base)
     }
 
     /// Have the mapped `[start, start + bytes)`, whole large pages, fault
@@ -687,11 +722,29 @@ mod host {
 
     /// Make the mapped `[base, base + bytes)` readable and executable,
     /// guarded where `branch_targets` asks and the host enforces it.
+    #[cfg(not(ps5_title))]
     pub(super) unsafe fn seal_executable(base: NonNull<u8>, bytes: usize, branch_targets: bool) -> std::io::Result<()> {
         let protection = libc::PROT_READ | libc::PROT_EXEC | guarded(branch_targets);
         match unsafe { libc::mprotect(base.as_ptr().cast(), bytes, protection) } {
             0 => Ok(()),
             _ => Err(std::io::Error::last_os_error()),
+        }
+    }
+
+    /// In a PS5 title, make the heap's `[base, base + bytes)` readable,
+    /// writable and executable: the console grants execute to direct memory
+    /// mapped read-write (PS5_Vulkan's platform `docs/PROBE.md`), and the heap
+    /// takes the pages back writable. Nothing writes them again (`CodePages`).
+    #[cfg(ps5_title)]
+    pub(super) unsafe fn seal_executable(base: NonNull<u8>, bytes: usize, _branch_targets: bool) -> std::io::Result<()> {
+        unsafe extern "C" {
+            fn sceKernelMprotect(address: *const libc::c_void, length: usize, protection: libc::c_int) -> libc::c_int;
+        }
+        let protection = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
+        // SAFETY: whole pages of the heap that the caller's `CodePages` owns.
+        match unsafe { sceKernelMprotect(base.as_ptr().cast(), bytes, protection) } {
+            0 => Ok(()),
+            code => Err(std::io::Error::other(format!("sceKernelMprotect refused execute: {code:#x}"))),
         }
     }
 
@@ -702,15 +755,117 @@ mod host {
         const PROT_BTI: libc::c_int = 0x10;
         if branch_targets && std::arch::is_aarch64_feature_detected!("bti") { PROT_BTI } else { 0 }
     }
-    #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+    #[cfg(not(any(all(target_arch = "aarch64", target_os = "linux"), ps5_title)))]
     fn guarded(_: bool) -> libc::c_int {
         0
     }
 
     /// Unmap a whole block, returning its pages at once.
+    #[cfg(not(ps5_title))]
     pub(super) unsafe fn unmap(base: NonNull<u8>, bytes: usize) {
         unsafe { libc::munmap(base.as_ptr().cast(), bytes) };
     }
+
+    /// In a PS5 title, return a whole block: direct memory of its own to the
+    /// system, a smaller one to the heap.
+    #[cfg(ps5_title)]
+    pub(super) unsafe fn unmap(base: NonNull<u8>, _bytes: usize) {
+        if !unsafe { title::unmap(base) } {
+            unsafe { libc::free(base.as_ptr().cast()) };
+        }
+    }
+
+    /// A title's blocks of direct memory of their own ([`map`]).
+    #[cfg(ps5_title)]
+    pub(super) mod title {
+        use super::AllocationFailure;
+        use std::collections::BTreeMap;
+        use std::ptr::NonNull;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        unsafe extern "C" {
+            // libkernel's: 0, or an `SCE_KERNEL_ERROR_*`.
+            fn sceKernelGetDirectMemorySize() -> i64;
+            // ps5-title-rt's (every title links it): `sceKernelAllocateDirectMemory`'s call,
+            // placed from the top of the pool, away from the GPU's memory, which RADV takes from
+            // the bottom.
+            fn ps5_title_direct_high(start: i64, end: i64, length: usize, alignment: usize, kind: libc::c_int, physical: *mut i64) -> libc::c_int;
+            fn sceKernelMapDirectMemory(address: *mut *mut libc::c_void, length: usize, protection: libc::c_int, flags: libc::c_int, physical: i64, alignment: usize) -> libc::c_int;
+            fn sceKernelMunmap(address: *mut libc::c_void, length: usize) -> libc::c_int;
+            fn sceKernelReleaseDirectMemory(physical: i64, length: usize) -> libc::c_int;
+        }
+
+        /// The smallest block given direct memory of its own.
+        pub(in super::super) const DIRECT_FROM: usize = 1 << 20;
+        /// Direct memory's unit, which a block's length and alignment are
+        /// whole multiples of.
+        const UNIT: usize = 64 << 10;
+        /// Memory the CPU reads and writes (`ps5platform/kernel.h`'s
+        /// `PS5_KERNEL_DIRECT_TYPE_CPU`, and its CPU read and write bits).
+        const CPU: libc::c_int = 12;
+        const READ_WRITE: libc::c_int = 0x01 | 0x02;
+
+        /// Each block by its address: its direct memory and length.
+        fn blocks() -> std::sync::MutexGuard<'static, BTreeMap<usize, (i64, usize)>> {
+            static BLOCKS: Mutex<BTreeMap<usize, (i64, usize)>> = Mutex::new(BTreeMap::new());
+            BLOCKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        /// The bytes the blocks hold now, and the most they have held.
+        static HELD: AtomicUsize = AtomicUsize::new(0);
+        static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+        /// The bytes the blocks hold now, the most they have held, and how many
+        /// there are.
+        pub fn held() -> (usize, usize, usize) {
+            (HELD.load(Ordering::Relaxed), PEAK.load(Ordering::Relaxed), blocks().len())
+        }
+
+        /// `bytes` of direct memory of their own, at a multiple of `align`.
+        pub(in super::super) fn map(bytes: usize, align: usize) -> Result<NonNull<u8>, AllocationFailure> {
+            let length = bytes.checked_next_multiple_of(UNIT).ok_or(AllocationFailure::Unrepresentable)?;
+            let alignment = align.max(UNIT);
+            let mut physical = 0i64;
+            // SAFETY: an output this frame owns; the pool's whole range.
+            if unsafe { ps5_title_direct_high(0, sceKernelGetDirectMemorySize(), length, alignment, CPU, &mut physical) } != 0 {
+                return Err(AllocationFailure::OutOfMemory);
+            }
+            let mut address = std::ptr::null_mut();
+            // SAFETY: the direct memory just allocated, mapped where the
+            // kernel places it.
+            if unsafe { sceKernelMapDirectMemory(&mut address, length, READ_WRITE, 0, physical, alignment) } != 0 || address.is_null() {
+                unsafe { sceKernelReleaseDirectMemory(physical, length) };
+                return Err(AllocationFailure::OutOfMemory);
+            }
+            blocks().insert(address as usize, (physical, length));
+            let held = HELD.fetch_add(length, Ordering::Relaxed) + length;
+            PEAK.fetch_max(held, Ordering::Relaxed);
+            Ok(NonNull::new(address.cast()).expect("the mapping is not null"))
+        }
+
+        /// Returns the block at `base` to the system: false where `base` is
+        /// no such block.
+        pub(in super::super) unsafe fn unmap(base: NonNull<u8>) -> bool {
+            let Some((physical, length)) = blocks().remove(&(base.as_ptr() as usize)) else {
+                return false;
+            };
+            // SAFETY: a block of this module's, which its owner is done with.
+            unsafe {
+                sceKernelMunmap(base.as_ptr().cast(), length);
+                sceKernelReleaseDirectMemory(physical, length);
+            }
+            HELD.fetch_sub(length, Ordering::Relaxed);
+            true
+        }
+    }
+}
+
+/// In a PS5 title, the bytes its blocks of direct memory of their own hold
+/// now, the most they have held, and how many there are ([`host::map`]).
+#[cfg(ps5_title)]
+pub fn title_direct_blocks() -> (usize, usize, usize) {
+    host::title::held()
 }
 
 #[cfg(windows)]

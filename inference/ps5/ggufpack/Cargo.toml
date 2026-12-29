@@ -1,0 +1,10 @@
+[package]
+name = "magnitude-ps5-ggufpack"
+description = "Rewrites a GGUF on the console with each layer's tensors together, for /data's slow distant reads"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ps5-std-rt.workspace = true

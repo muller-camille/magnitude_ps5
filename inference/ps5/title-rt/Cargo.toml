@@ -1,0 +1,14 @@
+[package]
+name = "ps5-title-rt"
+description = "Rust's FreeBSD std as a PS5 title: what a title's system modules lack, or give in FreeBSD 11's layouts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+libc = "0.2"
+
+[lints.rust]
+# The PS5 target (../x86_64-sie-freebsd.json) names a vendor rustc's own targets do not.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_vendor, values("sie"))'] }

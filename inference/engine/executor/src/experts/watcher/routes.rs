@@ -52,6 +52,8 @@ pub struct RecordedRoutes {
 pub(super) struct KeyRecords {
     /// Each streamed layer's key records and its experts.
     layers: Vec<(Words, usize)>,
+    /// Each streamed layer's expert stack and whether a draft model's, for [`usage`].
+    stacks: Vec<(usize, bool)>,
     words: RegionWords,
     selected: usize,
 }
@@ -60,7 +62,12 @@ impl KeyRecords {
     /// The key records of `layers`, of records shaped by `words`, `selected`
     /// choices a row.
     pub(super) fn of(layers: &[Layer], words: RegionWords, selected: usize) -> Self {
-        Self { layers: layers.iter().map(|layer| (layer.keys.clone(), layer.experts)).collect(), words, selected }
+        Self {
+            layers: layers.iter().map(|layer| (layer.keys.clone(), layer.experts)).collect(),
+            stacks: layers.iter().map(|layer| (layer.stack, layer.draft)).collect(),
+            words,
+            selected,
+        }
     }
 
     /// Decode-form step `sequence`'s keys, of `launch`, which completes and
@@ -90,6 +97,7 @@ impl KeyRecords {
             .expect("a completing step owns its key records");
         let placed = launch.placed();
         let guessed = launch.guessed.mask();
+        usage::observe(&self.stacks, &self.layers, &layers, rows, guessed, self.selected);
         let exact = |request| {
             placed
                 .iter()
@@ -193,5 +201,120 @@ impl RouteRecorder {
         let mut recorded = self.recorded.lock().expect("the recorded routes");
         let selected = recorded.selected;
         std::mem::replace(&mut *recorded, RecordedRoutes { selected, ..RecordedRoutes::default() })
+    }
+}
+
+/// How each streamed layer's experts are used, a diagnostic: over every exact row of every
+/// decode-form step, how often each expert is among a row's choices and how often each two are
+/// together, written whole to the file `MAGNITUDE_ROUTE_STATS` names every [`usage::EVERY`] steps
+/// (to a sibling first, then renamed), when it names one. Laying a model's experts out by their
+/// use takes it (`inference/ps5/ggufpack`'s permutation). The file, little-endian: `RSTA`, its
+/// version (1), the layers, a row's choices, the steps and the rows counted; then each layer's
+/// expert stack, whether a draft model's (0 or 1) and experts `E`, its `E` counts and its
+/// `E * E` pair counts (row-major, symmetric), each a `u32`.
+mod usage {
+    use crate::experts::Words;
+    use std::sync::{Mutex, OnceLock};
+
+    /// The steps between writes of the file.
+    pub(super) const EVERY: u64 = 256;
+
+    struct Layer {
+        stack: usize,
+        draft: bool,
+        experts: usize,
+        chosen: Vec<u32>,
+        pairs: Vec<u32>,
+    }
+
+    struct Usage {
+        path: String,
+        selected: usize,
+        steps: u64,
+        rows: u64,
+        layers: Vec<Layer>,
+    }
+
+    fn path() -> Option<&'static str> {
+        static PATH: OnceLock<Option<String>> = OnceLock::new();
+        PATH.get_or_init(|| std::env::var("MAGNITUDE_ROUTE_STATS").ok().filter(|path| !path.is_empty())).as_deref()
+    }
+
+    /// A step's `keys` (each streamed layer's `[rows, E]` selection keys), its exact rows those
+    /// `guessed` has no bit of.
+    pub(super) fn observe(stacks: &[(usize, bool)], layers: &[(Words, usize)], keys: &[Vec<f32>], rows: usize, guessed: u32, selected: usize) {
+        let Some(path) = path() else {
+            return;
+        };
+        let mut guard = USAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let usage = guard.get_or_insert_with(|| Usage {
+            path: path.to_owned(),
+            selected,
+            steps: 0,
+            rows: 0,
+            layers: stacks
+                .iter()
+                .zip(layers)
+                .map(|(&(stack, draft), &(_, experts))| Layer { stack, draft, experts, chosen: vec![0; experts], pairs: vec![0; experts * experts] })
+                .collect(),
+        });
+        let exact = (0..rows).filter(|row| guessed >> row & 1 == 0).collect::<Vec<_>>();
+        for (layer, keys) in usage.layers.iter_mut().zip(keys) {
+            let experts = layer.experts;
+            for &row in &exact {
+                let Some(row_keys) = keys.get(row * experts..(row + 1) * experts) else {
+                    continue;
+                };
+                // A row's choices: its `selected` largest keys, ties to the higher expert.
+                let mut order = (0..experts).collect::<Vec<_>>();
+                order.sort_unstable_by(|&a, &b| row_keys[b].total_cmp(&row_keys[a]).then(b.cmp(&a)));
+                let chosen = &order[..selected.min(experts)];
+                for (index, &expert) in chosen.iter().enumerate() {
+                    layer.chosen[expert] += 1;
+                    for &other in &chosen[index + 1..] {
+                        layer.pairs[expert * experts + other] += 1;
+                        layer.pairs[other * experts + expert] += 1;
+                    }
+                }
+            }
+        }
+        usage.steps += 1;
+        usage.rows += exact.len() as u64;
+        if usage.steps % EVERY == 0 {
+            usage.write();
+        }
+    }
+
+    static USAGE: Mutex<Option<Usage>> = Mutex::new(None);
+
+    impl Usage {
+        /// The record, streamed to a sibling through a small buffer and renamed over the file:
+        /// it is some megabytes, more than a title can always find in one piece.
+        fn write(&self) {
+            use std::io::Write;
+            let partial = format!("{}.partial", self.path);
+            let streamed = |file: std::fs::File| -> std::io::Result<()> {
+                let mut out = std::io::BufWriter::with_capacity(64 << 10, file);
+                out.write_all(b"RSTA")?;
+                for value in [1u32, self.layers.len() as u32, self.selected as u32] {
+                    out.write_all(&value.to_le_bytes())?;
+                }
+                out.write_all(&self.steps.to_le_bytes())?;
+                out.write_all(&self.rows.to_le_bytes())?;
+                for layer in &self.layers {
+                    for value in [layer.stack as u32, u32::from(layer.draft), layer.experts as u32] {
+                        out.write_all(&value.to_le_bytes())?;
+                    }
+                    for &count in layer.chosen.iter().chain(&layer.pairs) {
+                        out.write_all(&count.to_le_bytes())?;
+                    }
+                }
+                out.flush()
+            };
+            let written = std::fs::File::create(&partial).and_then(streamed).and_then(|()| std::fs::rename(&partial, &self.path));
+            if let Err(error) = written {
+                tracing::warn!(path = %self.path, %error, "expert usage could not be written");
+            }
+        }
     }
 }

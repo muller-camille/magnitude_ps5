@@ -1,0 +1,11 @@
+[package]
+name = "magnitude-ps5-readbench"
+description = "Measures how fast a PS5 reads a file under /data, by read size, reads in flight and cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ps5-std-rt.workspace = true
+libc = "0.2"

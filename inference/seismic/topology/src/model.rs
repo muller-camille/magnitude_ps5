@@ -121,6 +121,12 @@ pub enum ReportedBy {
     MacOsMemsize,
     /// Windows `GlobalMemoryStatusEx` `ullTotalPhys`: RAM the OS can use.
     WindowsTotalPhys,
+    /// PS5 `sceKernelConfiguredFlexibleMemorySize`: the RAM a payload may
+    /// map, the one memory figure the console gives it.
+    Ps5FlexibleMemory,
+    /// PS5 `sceKernelGetDirectMemorySize`: the pool a title allocates from,
+    /// which its allocator and its Vulkan driver's device memory share.
+    Ps5DirectMemory,
     /// The CPU backend's largest allocation, the host's address-size limit.
     CpuAddressSpace,
     /// `MTLDevice.maxBufferLength`.

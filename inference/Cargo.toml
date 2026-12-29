@@ -121,6 +121,9 @@ default-members = [
 # Other lints warn.
 [workspace.lints.rust]
 unused_must_use = "deny"
+# The PS5 target (ps5/x86_64-sie-freebsd.json) names a vendor rustc's own targets do not;
+# ps5/title/build.sh sets ps5_title.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_vendor, values("sie"))', 'cfg(ps5_title)'] }
 
 [workspace.lints.clippy]
 disallowed_methods = "deny"

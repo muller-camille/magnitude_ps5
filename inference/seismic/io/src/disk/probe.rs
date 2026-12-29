@@ -640,7 +640,8 @@ fn rate(file: &SourceFile, read: u64, depth: usize) -> Result<(f64, f64), Error>
             }
         };
         let spawned = (0..depth as u64)
-            .map(|thread| seismic_threads::spawn_scoped(scope, "disk-probe", reader(thread)))
+            // A reader only reads into its buffer and copies out of it: a leaf thread's stack.
+            .map(|thread| seismic_threads::spawn_scoped_leaf(scope, "disk-probe", reader(thread)))
             .collect::<Result<Vec<_>, _>>();
         let began = Instant::now();
         let until = spawned.as_ref().ok().map(|_| began + std::time::Duration::from_secs_f64(PROBE_SECONDS));

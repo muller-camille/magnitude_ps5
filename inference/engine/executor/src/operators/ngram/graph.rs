@@ -26,7 +26,7 @@ use magnitude_kernels::{
     ngram_add, ngram_gate, ngram_inject, ngram_rows, project_rows, stored_rows,
 };
 use seismic::{Argument, Dim, Element, NativeGraph, NativePort, Table, WorkflowTensor};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 pub(crate) struct NGramEntries<'a, G: GraphDraft + 'a> {
     pub rows: G::Binding<'a, ngram_rows::Entry>,
@@ -287,10 +287,42 @@ pub(crate) fn split(
     ))
 }
 
-/// `values` as a table's bytes, each value's `word`.
+/// `values` as a table's bytes, each value's `word`. A table of [`SHARED_FROM`]
+/// bytes or more is the one every live table of the same bytes holds: each
+/// split of each block at each class makes the model's token map again
+/// (`[vocabulary]` words), and an assessment of Qwen4-35B-A3B held 2.7 GB of
+/// copies of it at once, thousands of 256 to 512 KiB tables (a PS5 title,
+/// 2026-12-13).
 fn bytes<V: Copy, const N: usize>(values: &[V], word: fn(V) -> [u8; N]) -> Arc<[u8]> {
-    values.iter().copied().flat_map(word).collect()
+    if values.len() * N < SHARED_FROM {
+        return values.iter().copied().flat_map(word).collect();
+    }
+    let same = |table: &Arc<[u8]>| {
+        table.len() == values.len() * N
+            && table.chunks_exact(N).zip(values).all(|(bytes, &value)| *bytes == word(value))
+    };
+    // The live tables of this length, compared outside the lock.
+    let live = || -> Vec<Arc<[u8]>> {
+        let mut tables = SHARED_TABLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        tables.retain(|table| table.strong_count() > 0);
+        tables.iter().filter_map(Weak::upgrade).filter(|table| table.len() == values.len() * N).collect()
+    };
+    if let Some(table) = live().into_iter().find(same) {
+        return table;
+    }
+    let table: Arc<[u8]> = values.iter().copied().flat_map(word).collect();
+    SHARED_TABLES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(Arc::downgrade(&table));
+    table
 }
+
+/// The least bytes of a table [`bytes`] shares.
+const SHARED_FROM: usize = 64 << 10;
+
+/// The shared tables, each held while any graph holds it.
+static SHARED_TABLES: Mutex<Vec<Weak<[u8]>>> = Mutex::new(Vec::new());
 
 /// The fragment's state ports (its bank components, in component order)
 /// and the ports each step binds.
@@ -572,4 +604,37 @@ pub(crate) fn ngram<'a, G: GraphDraft + 'a>(
             controls: made,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_tables_of_the_same_bytes_are_one() {
+        let map: Vec<u32> = (0..40_000).map(|token| token * 7 % 1_000).collect();
+        let first = bytes(&map, u32::to_le_bytes);
+        let second = bytes(&map, u32::to_le_bytes);
+        assert!(Arc::ptr_eq(&first, &second), "a live table of the same bytes is shared");
+        assert_eq!(&first[..8], &[0, 0, 0, 0, 7, 0, 0, 0]);
+
+        let mut other = map.clone();
+        other[39_999] += 1;
+        let third = bytes(&other, u32::to_le_bytes);
+        assert!(!Arc::ptr_eq(&first, &third), "other bytes are a table of their own");
+        assert_eq!(third.len(), first.len());
+
+        let small = [1u64, 2, 3];
+        assert!(!Arc::ptr_eq(&bytes(&small, u64::to_le_bytes), &bytes(&small, u64::to_le_bytes)), "a small table is made each time");
+    }
+
+    #[test]
+    fn a_table_nothing_holds_is_made_again() {
+        let map: Vec<u32> = (0..30_000).map(|token| token ^ 0x55).collect();
+        drop(bytes(&map, u32::to_le_bytes));
+        let again = bytes(&map, u32::to_le_bytes);
+        assert_eq!(again.len(), 120_000);
+        assert_eq!(&again[..4], &0x55u32.to_le_bytes());
+        assert_eq!(Arc::strong_count(&again), 1, "the dropped table's entry is gone, not revived");
+    }
 }

@@ -56,9 +56,12 @@ impl ServedVolumes {
 /// then discover the devices with the paths it serves ([`ManagedModelStore::served_paths`]),
 /// the model store's volume and the kernel cache's tagged with their roles.
 pub async fn open_served_store(config: InventoryConfig) -> anyhow::Result<ServedStore> {
+    console_step!("open store: kernel cache");
     let kernels = ModelCache::new(&config.cache_root)?.kernel_directory();
+    console_step!("open store: volume reserves");
     let reserves = Arc::new(VolumeReserves::new(Some(kernels)));
     let space = Arc::new(Arc::clone(&reserves).space(config.root.clone()));
+    console_step!("open store: model store");
     let (model_store, kernel_cache) = (config.root.clone(), config.cache_root.clone());
     let store = Arc::new(
         ManagedModelStore::open(config, space)
@@ -66,9 +69,11 @@ pub async fn open_served_store(config: InventoryConfig) -> anyhow::Result<Served
             .context("failed to initialize model inventory")?,
     );
     let served = store.served_paths();
+    console_step!("open store: device discovery");
     let devices = magnitude_service_utils::blocking::run(move || Devices::discover(&served))
         .await
         .context("device discovery failed")?;
+    console_step!("open store: volumes");
     let volumes = magnitude_service_utils::blocking::run(move || {
         let mut volumes = ServedVolumes::new(reserves);
         volumes.tag(&model_store, HardwareVolumeRole::ModelStore)?;

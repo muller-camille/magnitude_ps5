@@ -1,0 +1,228 @@
+strata-ps5-grow-fix.patch - Strata v0.2.29 (+ strata-ps5's PS5 patch) on the PS5, applied 2026-12-15.
+
+Why: on 2026-12-15 at 23:29 a decode froze. The watchdog stopped the engine after 60 s with the stage
+"verify window: the CPU experts of layer 16"; flag A was up and flag B down, so the host was inside
+ps5_stage_end. strata-grow (the PS5 stage-pool grower, STRATA_PS5_STAGE_GROW) was running, and
+strata-host and every pool, stage and I/O thread slept on a futex. No machine checks, no kernel errors.
+The cause is unproven: Linux on the console has no gdb and Strata saves no stacks there.
+
+What it changes:
+- engine/src/core/expert_source.cpp, ps5_grow_worker: a buffer the grower page-locked after a prompt
+  began is freed (cudaHostUnregister) after stage_mu_ is released, not under it (the hazard Strata's
+  own comment records for the 2026-12-09 deadlock), and it no longer stays in ps5_grow_dev_.
+- Breadcrumbs: the grower's step, ps5_stage_end's wait and claim_stage's runtime calls under stage_mu_,
+  printed as "PS5 ..." lines in the stall report (generate.cpp stall_report -> strata::core::ps5_diag).
+
+Apply in /data/build/q4/Strata-v0229 with `patch -p1 < strata-ps5-grow-fix.patch`, then
+`JOBS=4 bash ~/strata-ps5/qwen4/scripts/build-engine.sh` with the server stopped (67 s: two files).
+Rollback: build-engine-gfx1013/strata.pre-growfix, or `patch -R -p1` and rebuild.
+Measured after: 76.3 tok/s on bench.py (76.3-77.7 before), 6 long follow-up turns without a stall.
+
+diff -ru a/engine/src/core/expert_source.cpp b/engine/src/core/expert_source.cpp
+--- a/engine/src/core/expert_source.cpp	2026-12-15 23:45:42.808370300 +0100
++++ b/engine/src/core/expert_source.cpp	2026-12-15 23:45:42.874977800 +0100
+@@ -2806,6 +2806,44 @@
+     return 1;
+ }
+ 
++// PS5 stage pool: breadcrumbs for the stall report (ps5_diag, called by generate.cpp's stall_report).  A decode stopped
++// on 2026-12-15 (a verify window at "the CPU experts of layer 16" for 60 s; flag A up and flag B down, so the host was
++// inside ps5_stage_end; strata-grow running, strata-host and every pool, stage and I/O thread on a futex) and left no
++// stacks: the console has no gdb.  These name the step the grower, ps5_stage_end and claim_stage's runtime calls under
++// stage_mu_ were in, and for how long.
++namespace {
++int64_t ps5_now_ns() {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++struct Ps5Crumb {
++    std::atomic<const char*> where{"never ran"};
++    std::atomic<int64_t> since_ns{0};
++    std::atomic<int64_t> layer{-1};
++    void at(const char* w, int64_t l = -1) {
++        layer.store(l, std::memory_order_relaxed);
++        since_ns.store(ps5_now_ns(), std::memory_order_relaxed);
++        where.store(w, std::memory_order_release);
++    }
++    void print(std::FILE* f, const char* who) const {
++        const char* w = where.load(std::memory_order_acquire);
++        const int64_t t = since_ns.load(std::memory_order_relaxed), l = layer.load(std::memory_order_relaxed);
++        if (t == 0) { std::fprintf(f, "  %s: never ran\n", who); return; }
++        const double ms = (double) (ps5_now_ns() - t) / 1e6;
++        if (l >= 0) std::fprintf(f, "  %s: %s (layer %lld), %.0f ms ago\n", who, w, (long long) l, ms);
++        else std::fprintf(f, "  %s: %s, %.0f ms ago\n", who, w, ms);
++    }
++};
++Ps5Crumb g_crumb_grow, g_crumb_stage_end, g_crumb_claim_rt;
++}  // namespace
++
++void ps5_diag(std::FILE* f) {
++    if (g_crumb_grow.since_ns.load() == 0 && g_crumb_stage_end.since_ns.load() == 0 && g_crumb_claim_rt.since_ns.load() == 0)
++        return;   // not the PS5's stage pool: nothing to say
++    g_crumb_grow.print(f, "PS5 stage-pool grower");
++    g_crumb_stage_end.print(f, "PS5 ps5_stage_end");
++    g_crumb_claim_rt.print(f, "PS5 claim_stage runtime call under stage_mu_");
++}
++
+ // The grower: page-locks buffers for the pool (malloc'd, touched, cudaHostRegister'ed: userptr, no TTM pages) while a decode
+ // is claiming, the pool plus the ready ones is under STRATA_PS5_STAGE_GROW and MemAvailable stays above
+ // STRATA_PS5_STAGE_KEEP_MIB (default 900) plus 32 buffers; at most 8 ready ahead.
+@@ -2819,16 +2857,19 @@
+     bool room = true;
+     for (;;) {
+         {
++            g_crumb_grow.at("taking stage_mu_ to wait for work");
+             std::unique_lock<std::mutex> lk(stage_mu_);
+             ps5_grow_busy_ = false;
+             ps5_grow_cv_.notify_all();
++            g_crumb_grow.at("waiting for work");
+             ps5_grow_cv_.wait_for(lk, std::chrono::milliseconds(500), [&] {
+                 return ps5_grow_quit_ || (ps5_grow_active_ && !ps5_grow_failed_ && ps5_grow_free_.size() < 8 &&
+                                           ps5_prompts_.load(std::memory_order_acquire) == 0 &&
+                                           stage_buf_.size() + ps5_grow_free_.size() < ps5_stage_grow_n());
+             });
+-            if (ps5_grow_quit_) return;
++            if (ps5_grow_quit_) { g_crumb_grow.at("stopped"); return; }
+             ps5_grow_busy_ = true;
++            g_crumb_grow.at("woken");
+         }
+         {   // the safety valve: under STRATA_PS5_STAGE_LOW_MIB (default 600) of MemAvailable the pool stops growing and gives its
+             // grown buffers back at the next quiet point (ps5_prompt_begin, ps5_room_hold), never here.  Freeing a page-locked
+@@ -2849,6 +2890,7 @@
+                     ps5_grow_busy_ = false;
+                 }
+                 ps5_grow_cv_.notify_all();
++                g_crumb_grow.at("RAM low (the valve): sleeping 200 ms");
+                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                 continue;
+             }
+@@ -2875,6 +2917,7 @@
+                 ps5_grow_busy_ = false;
+             }
+             ps5_grow_cv_.notify_all();
++            g_crumb_grow.at("no room: sleeping 200 ms");
+             std::this_thread::sleep_for(std::chrono::milliseconds(200));
+             checks = 0;
+             continue;
+@@ -2882,25 +2925,40 @@
+         void* q = nullptr;
+         uint8_t* got = nullptr;
+         g_ps5_grow_map_bytes.store((size_t) bytes, std::memory_order_release);   // (every grown buffer: mmap'd, see StageBufFree)
++        g_crumb_grow.at("mmap");
+         q = mmap(nullptr, (size_t) bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+         if (q == MAP_FAILED) q = nullptr;
+         if (q != nullptr) {
++            g_crumb_grow.at("memset (touching the new pages)");
+             std::memset(q, 0, bytes);
++            g_crumb_grow.at("cudaHostRegister");
+             if (cudaHostRegister(q, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) got = (uint8_t*) q;
+             else { (void) cudaGetLastError(); (void) munmap(q, (size_t) bytes); }
+         }
+         void* gdev = nullptr;
++        g_crumb_grow.at("cudaHostGetDevicePointer");
+         if (got != nullptr && (cudaHostGetDevicePointer(&gdev, got, 0) != cudaSuccess || gdev == nullptr)) { (void) cudaGetLastError(); gdev = nullptr; }
+-        std::lock_guard<std::mutex> lk(stage_mu_);
+-        if (got != nullptr) ps5_grow_dev_.push_back({got, (uint8_t*) gdev});
+-        if (got == nullptr) {
+-            ps5_grow_failed_ = true;
+-            std::fprintf(stderr, "FileExpertSource: PS5 stage pool growth stopped at %zu buffers (a page-locked buffer was refused)\n",
+-                         stage_buf_.size());
+-        } else if (!ps5_grow_active_) {   // a prompt began meanwhile: its RAM
+-            StageBufFree{true, true}(got);
+-        } else {
+-            ps5_grow_free_.push_back(got);
++        uint8_t* unwanted = nullptr;   // a prompt began meanwhile (its RAM): freed below, outside stage_mu_
++        g_crumb_grow.at("taking stage_mu_ to hand the buffer over");
++        {
++            std::lock_guard<std::mutex> lk(stage_mu_);
++            if (got == nullptr) {
++                ps5_grow_failed_ = true;
++                std::fprintf(stderr, "FileExpertSource: PS5 stage pool growth stopped at %zu buffers (a page-locked buffer was refused)\n",
++                             stage_buf_.size());
++            } else if (!ps5_grow_active_) {
++                unwanted = got;   // (and not in ps5_grow_dev_: a later mmap at the same address would find this one's device address)
++            } else {
++                ps5_grow_dev_.push_back({got, (uint8_t*) gdev});
++                ps5_grow_free_.push_back(got);
++            }
++        }
++        // Freeing a page-locked buffer makes the HIP runtime wait for the GPU, and during a decode the GPU waits for the host's
++        // flags while the host waits for stage_mu_ (begin_layer, ps5_stage_end): never under stage_mu_ (the 2026-12-09
++        // deadlock in ps5_trim_stage_pool).  ps5_grow_busy_ stays set until it is done: a waiter for the grower waits for it.
++        if (unwanted != nullptr) {
++            g_crumb_grow.at("cudaHostUnregister of an unwanted buffer (outside stage_mu_)");
++            StageBufFree{true, true}(unwanted);
+         }
+     }
+ }
+@@ -3020,8 +3078,12 @@
+             ps5_grow_free_.pop_back();
+             want_pin = false;
+         }
+-        if (want_pin) pin_err = ps5_stage_nc() ? ps5_host_alloc(&p, (size_t) stage_blob_, true)
+-                                               : cudaHostAlloc(&p, (size_t) stage_blob_, cudaHostAllocDefault);
++        if (want_pin) {
++            g_crumb_claim_rt.at("page-locking a new stage buffer (cudaHostAlloc)");
++            pin_err = ps5_stage_nc() ? ps5_host_alloc(&p, (size_t) stage_blob_, true)
++                                     : cudaHostAlloc(&p, (size_t) stage_blob_, cudaHostAllocDefault);
++            g_crumb_claim_rt.at("done (cudaHostAlloc)");
++        }
+         // (a grown buffer is page-locked too: the GPU reads it in place and its reuse waits for the GPU's copies - #1237)
+         const bool pinned = grown != nullptr || (want_pin && pin_err == cudaSuccess && p != nullptr);
+         if (!pinned) (void) cudaGetLastError();   // the failed alloc's sticky error is ours, not the caller's
+@@ -3035,8 +3097,10 @@
+                     if (ps5_grow_dev_[j].first == grown) { dv = ps5_grow_dev_[j].second; ps5_grow_dev_[j] = ps5_grow_dev_.back(); ps5_grow_dev_.pop_back(); break; }
+             } else if (pinned) {
+                 void* dd = nullptr;
++                g_crumb_claim_rt.at("the new buffer's device address (cudaHostGetDevicePointer)");
+                 if (cudaHostGetDevicePointer(&dd, raw, 0) == cudaSuccess && dd != nullptr) dv = (const uint8_t*) dd;
+                 else (void) cudaGetLastError();
++                g_crumb_claim_rt.at("done (cudaHostGetDevicePointer)");
+             }
+             if (stage_dev_.size() < stage_buf_.size() - 1) stage_dev_.resize(stage_buf_.size() - 1, nullptr);
+             stage_dev_.push_back(dv);
+@@ -3360,19 +3424,23 @@
+ 
+ bool FileExpertSource::ps5_stage_end(int64_t layer, const int64_t* experts, const uint8_t* const* dev, int64_t n) {
+     {   // this layer's reads
++        g_crumb_stage_end.at("waiting for the stage thread's reads (ps5_sp_done_)", layer);
+         std::unique_lock<std::mutex> lk(ps5_sp_mu_);
+         ps5_sp_cv_.wait(lk, [&] { return ps5_sp_done_; });
+     }
+     bool ok = true;
++    g_crumb_stage_end.at("taking stage_mu_", layer);
+     std::unique_lock<std::mutex> lk(stage_mu_);
+     for (int64_t i = 0; i < n && i < (int64_t) ps5_sp_host_.size(); ++i) {
+         if (dev[i] == nullptr) continue;
+         const int64_t key = layer * n_expert_ + experts[i];
+         // one the read-ahead (or another thread) is still filling
++        g_crumb_stage_end.at("waiting for a stage buffer another thread fills (stage_busy_)", layer);
+         stage_cv_.wait(lk, [&] { const auto it = stage_of_.find(key); return it == stage_of_.end() || !stage_busy_[it->second]; });
+         const auto it = stage_of_.find(key);
+         if (it == stage_of_.end() || stage_buf_[it->second].get() != ps5_sp_host_[(size_t) i]) ok = false;   // its read failed
+     }
++    g_crumb_stage_end.at("returned", layer);
+     return ok;
+ }
+ 
+diff -ru a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+--- a/engine/src/program/generate.cpp	2026-12-15 23:45:42.842923700 +0100
++++ b/engine/src/program/generate.cpp	2026-12-15 23:45:42.908853100 +0100
+@@ -323,6 +323,10 @@
+     std::printf("\n");
+ }
+ 
++// PS5 stage pool: what the grower, ps5_stage_end and claim_stage's runtime calls were doing (expert_source.cpp; prints
++// nothing where none of them ran).  Declared here, not in a header, to keep the rebuild to the two files.
++namespace strata::core { void ps5_diag(std::FILE* f); }
++
+ namespace {
+ namespace nib = strata::core::nibble;
+ // llama.cpp's MMQ prompt kernels are in this build (STRATA_PREFILL_MMQ, defined on strata_prefill only): the start-up lines that name them ask
+@@ -2214,6 +2218,7 @@
+         if (auto fn = strata::core::diag_pool_fn().load()) fn(f);
+         if (auto fn = strata::core::diag_verify_fn().load()) fn(f);
+         if (auto fn = strata::core::diag_pipeline_fn().load()) fn(f);
++        strata::core::ps5_diag(f);
+ #if !defined(_WIN32)
+         disk_wait_threads(f);
+ #endif

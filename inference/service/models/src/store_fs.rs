@@ -517,6 +517,7 @@ fn store_path(path: &Path) -> (&Path, &Path) {
 }
 
 pub(crate) async fn ensure_store_layout(root: &Path) -> Result<(), InventoryError> {
+    crate::inventory::console_step("layout: root metadata");
     match tokio::fs::symlink_metadata(root).await {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
         Ok(_) => {
@@ -530,9 +531,13 @@ pub(crate) async fn ensure_store_layout(root: &Path) -> Result<(), InventoryErro
         }
         Err(error) => return Err(io_error(error)),
     }
+    crate::inventory::console_step("layout: hub folder");
     ensure_owned_directory(&root.join("hub")).await?;
+    crate::inventory::console_step("layout: store");
     let committed = model_store(root)?;
+    crate::inventory::console_step("layout: removals");
     magnitude_service_utils::blocking::run(move || finish_removals(&committed)).await;
+    crate::inventory::console_step("layout: sweep");
     sweep(root.to_owned());
     Ok(())
 }

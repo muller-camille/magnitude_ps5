@@ -125,6 +125,8 @@ pub fn reported_by(by: ReportedBy) -> HardwareReportedBy {
         ReportedBy::LinuxMemTotal | ReportedBy::LinuxSysinfo => HardwareReportedBy::LinuxMemTotal,
         ReportedBy::MacOsMemsize => HardwareReportedBy::MacOsMemsize,
         ReportedBy::WindowsTotalPhys => HardwareReportedBy::WindowsTotalPhys,
+        ReportedBy::Ps5FlexibleMemory => HardwareReportedBy::Ps5FlexibleMemory,
+        ReportedBy::Ps5DirectMemory => HardwareReportedBy::Ps5DirectMemory,
         ReportedBy::CpuAddressSpace => HardwareReportedBy::CpuAddressSpace,
         ReportedBy::MetalMaxBufferLength => HardwareReportedBy::MetalMaxBufferLength,
         ReportedBy::MetalRecommendedWorkingSet => HardwareReportedBy::MetalRecommendedWorkingSet,

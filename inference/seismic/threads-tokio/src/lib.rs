@@ -20,13 +20,23 @@
 /// panic ends the process at the panic.
 pub fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
     let init = seismic_threads::worker_init();
-    tokio::runtime::Builder::new_multi_thread()
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder
         .worker_threads(seismic_threads::share().get())
         .enable_all()
         .thread_stack_size(seismic_threads::STACK_BYTES)
-        .on_thread_start(init)
-        .build()
+        .on_thread_start(init);
+    // A PS5 title's stacks are memory taken whole (`seismic_threads::STACK_BYTES`): Tokio's
+    // 512 blocking threads, which an assessment's blocking calls reached some 500 of at once,
+    // held 4.5 GiB there. Four for each thread of the process's share keep its work going.
+    #[cfg(ps5_title)]
+    builder.max_blocking_threads(seismic_threads::share().get() * TITLE_BLOCKING_PER_THREAD);
+    builder.build()
 }
+
+/// A PS5 title's blocking threads for each thread of the process's share.
+#[cfg(ps5_title)]
+const TITLE_BLOCKING_PER_THREAD: usize = 4;
 
 #[cfg(test)]
 mod tests {

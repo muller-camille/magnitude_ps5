@@ -1,0 +1,39 @@
+# The PS5 build (README.md): its own workspace, so the main workspace, its
+# Cargo.lock and the release builds never see PS5-only crates. Build with
+# build.sh, which sets the target, the SDK's compilers and -Zbuild-std.
+[workspace]
+resolver = "2"
+members = ["ggufpack", "probe", "readbench", "server", "unpack7z", "title-rt", "title-hello", "title-vulkan"]
+exclude = ["vendor"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+# Bridges the PS5's FreeBSD 11 kernel and the SDK's libc to Rust's FreeBSD std.
+# GPL-3.0-or-later: a PS5 binary that links it is GPL-3.0 (README.md, decision 3).
+ps5-std-rt = { git = "https://github.com/neokuze/ps5-rust", rev = "19a6ac08d22ca997f8938ab592dbe74751aa7e45" }
+
+# That rev with patches/ps5-std-rt.patch applied, which setup.sh puts in vendor/: its raw
+# system calls let the compiler rely on registers the PS5 kernel clears.
+[patch."https://github.com/neokuze/ps5-rust"]
+ps5-std-rt = { path = "vendor/ps5-std-rt" }
+
+# Cargo.lock started as a copy of inference/Cargo.lock, so the PS5 build resolves the
+# versions the shipped builds use; cargo adds only what the PS5 crates bring.
+
+# The main workspace's release profile (inference/Cargo.toml), for the crates it names.
+[profile.release]
+panic = "abort"
+debug = "line-tables-only"
+
+[profile.release.package.magnitude-kernels-cpu]
+debug = 0
+
+[profile.release.package.seismic-native-cpu]
+debug = 0
+
+[profile.release.build-override]
+opt-level = 2

@@ -2339,6 +2339,7 @@ impl Ledger {
             return;
         }
         let predictions = self.token_routes.predict(request, tokens);
+        readahead_census::published(predictions.iter().map(|&(_, _, _, p)| p));
         if predictions.is_empty() {
             return;
         }
@@ -4688,5 +4689,67 @@ mod tests {
         let live_hist = tr.per_request.get(&RequestId(3)).expect("live request history");
         let live_tokens: Vec<TokenId> = live_hist.tokens.iter().copied().collect();
         assert_eq!(live_tokens.as_slice(), &[TokenId(50), TokenId(60)]);
+    }
+}
+
+/// A diagnostic of reads ahead (PS5 port, 2026-12-13): how many token-conditioned predictions
+/// (`Source::Token`) the ledger publishes and how likely, and what `watcher::prefetch`'s
+/// admission makes of the reads ahead it prices, logged every 50 publications.
+pub(in crate::experts) mod readahead_census {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static PUBLICATIONS: AtomicU64 = AtomicU64::new(0);
+    static EMPTY: AtomicU64 = AtomicU64::new(0);
+    /// Predictions by probability: below 0.1, 0.1 to 0.3, 0.3 to 0.5, 0.5 to 0.7, 0.7 and above.
+    static BY_P: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    /// Admission decisions: admitted, refused for the drive budget, refused on price.
+    static DECIDED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    /// Admission decisions by probability, admitted then refused, as `BY_P`.
+    static ADMITTED_BY_P: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    static REFUSED_BY_P: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+    fn bucket(p: f64) -> usize {
+        match p {
+            p if p < 0.1 => 0,
+            p if p < 0.3 => 1,
+            p if p < 0.5 => 2,
+            p if p < 0.7 => 3,
+            _ => 4,
+        }
+    }
+
+    pub(in crate::experts) fn published(probabilities: impl Iterator<Item = f64>) {
+        let mut count = 0;
+        for p in probabilities {
+            BY_P[bucket(p)].fetch_add(1, Relaxed);
+            count += 1;
+        }
+        if count == 0 {
+            EMPTY.fetch_add(1, Relaxed);
+        }
+        let publications = PUBLICATIONS.fetch_add(1, Relaxed) + 1;
+        if publications % 50 == 0 {
+            let read = |counts: &[AtomicU64]| counts.iter().map(|count| count.load(Relaxed).to_string()).collect::<Vec<_>>().join("/");
+            tracing::info!(
+                publications,
+                empty = EMPTY.load(Relaxed),
+                predictions_by_p = %read(&BY_P),
+                admitted_budget_price = %read(&DECIDED),
+                admitted_by_p = %read(&ADMITTED_BY_P),
+                refused_by_p = %read(&REFUSED_BY_P),
+                "read-ahead census"
+            );
+        }
+    }
+
+    /// An admission decision of a read ahead of probability `p`: 0 admitted, 1 refused for the
+    /// drive budget, 2 refused on price.
+    pub(in crate::experts) fn decided(p: f64, outcome: usize) {
+        DECIDED[outcome].fetch_add(1, Relaxed);
+        match outcome {
+            0 => &ADMITTED_BY_P,
+            _ => &REFUSED_BY_P,
+        }[bucket(p)]
+            .fetch_add(1, Relaxed);
     }
 }

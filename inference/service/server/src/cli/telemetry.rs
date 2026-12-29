@@ -75,7 +75,7 @@ pub fn init(export: bool) -> anyhow::Result<TelemetryGuard> {
         .with_service_name(SERVICE_NAME)
         .with_attributes([
             KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
-            KeyValue::new("process.executable.name", env!("CARGO_BIN_NAME")),
+            KeyValue::new("process.executable.name", super::EXECUTABLE),
         ])
         .build();
 
@@ -516,7 +516,7 @@ mod tests {
         let discovery = magnitude_service_models::HuggingFaceDiscovery::new(
             store.clone(),
             magnitude_service_models::candidate_files::RecognizedArchitectures::default(),
-            std::sync::Arc::new(magnitude_service_server::assessment::assessor::EngineHeaderVerdicts),
+            std::sync::Arc::new(crate::assessment::assessor::EngineHeaderVerdicts),
             magnitude_service_models::lineage::CatalogLineage::new(
                 store.clone(),
                 magnitude_service_models::RecommendableModelCatalog {

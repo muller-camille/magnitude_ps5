@@ -10,5 +10,9 @@ license.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 
+# The CPUs the PS5 gives the process (`allowed`).
+[target.'cfg(target_vendor = "sie")'.dependencies]
+libc.workspace = true
+
 [lints]
 workspace = true

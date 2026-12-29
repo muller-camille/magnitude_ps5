@@ -1,0 +1,137 @@
+diff -ru a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -3267,14 +3267,22 @@
+ {
+    memset(heap_info, 0, sizeof(*heap_info));
+ #ifdef RADV_PS5
+-   /* One pool, which the CPU draws on too: the driver's own allocations and
+-    * what the pool has handed out to anyone. */
++   /* One pool, which the CPU draws on too: what the pool has handed out to
++    * anyone, as the usage of the visible VRAM heap, which with GTT is how RADV
++    * shows an APU's memory; and the driver's own allocations once each, on the
++    * heap of the domain it was made in, as amdgpu reports an APU's (radv_ps5_bo.c
++    * counts them). Counted as both VRAM and visible VRAM, and none as GTT, they
++    * gave the GTT heap a budget without its own usage, which an application that
++    * takes its usage from the budget counted twice: a model's load was refused
++    * its GTT blocks with 7 GiB of the pool free (magnitude_ps5, 2026-12-13). */
++   extern uint64_t radv_ps5_allocated_vram_bytes;
++   extern uint64_t radv_ps5_allocated_gtt_bytes;
+    uint64_t pool = 0, available = 0, driver = 0;
+    radv_ps5_winsys_heap_usage(&pool, &available, &driver);
+-   heap_info->allocated_vram = driver;
+-   heap_info->allocated_vram_vis = driver;
+-   heap_info->vram_usage = pool - MIN2(available, pool);
+-   heap_info->vram_vis_usage = heap_info->vram_usage;
++   (void)driver;
++   heap_info->allocated_vram_vis = __atomic_load_n(&radv_ps5_allocated_vram_bytes, __ATOMIC_RELAXED);
++   heap_info->allocated_gtt = __atomic_load_n(&radv_ps5_allocated_gtt_bytes, __ATOMIC_RELAXED);
++   heap_info->vram_vis_usage = pool - MIN2(available, pool);
+ #endif
+ }
+ #else
+diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -21,6 +21,11 @@
+  * 2^47 (R86-R88). */
+ 
+ uint64_t radv_ps5_allocated_bytes;
++/* The same bytes by the domain each buffer was made in, over every device's
++ * winsys: what radv_query_heap_info reports of the two heaps RADV shows an
++ * APU's memory as (radv_physical_device.c). */
++uint64_t radv_ps5_allocated_vram_bytes;
++uint64_t radv_ps5_allocated_gtt_bytes;
+ 
+ /* Memory reports (VK_EXT_device_memory_report) name a buffer by an id that is
+  * never 0 and never reused. */
+@@ -93,10 +98,13 @@
+    }
+ 
+    p_atomic_add(&radv_ps5_allocated_bytes, bo->memory.bytes);
+-   if (domain & RADEON_DOMAIN_VRAM)
++   if (domain & RADEON_DOMAIN_VRAM) {
+       p_atomic_add(&ws->allocated_vram, bo->memory.bytes);
+-   else
++      p_atomic_add(&radv_ps5_allocated_vram_bytes, bo->memory.bytes);
++   } else {
+       p_atomic_add(&ws->allocated_gtt, bo->memory.bytes);
++      p_atomic_add(&radv_ps5_allocated_gtt_bytes, bo->memory.bytes);
++   }
+ 
+    *out_bo = &bo->base;
+    return VK_SUCCESS;
+@@ -120,10 +128,13 @@
+       return;
+    }
+    p_atomic_add(&radv_ps5_allocated_bytes, -(int64_t)bo->memory.bytes);
+-   if (bo->base.initial_domain & RADEON_DOMAIN_VRAM)
++   if (bo->base.initial_domain & RADEON_DOMAIN_VRAM) {
+       p_atomic_add(&ws->allocated_vram, -(int64_t)bo->memory.bytes);
+-   else
++      p_atomic_add(&radv_ps5_allocated_vram_bytes, -(int64_t)bo->memory.bytes);
++   } else {
+       p_atomic_add(&ws->allocated_gtt, -(int64_t)bo->memory.bytes);
++      p_atomic_add(&radv_ps5_allocated_gtt_bytes, -(int64_t)bo->memory.bytes);
++   }
+    if (bo->placed)
+       radv_ps5_memory_unmap_at(bo->placed, bo->memory.bytes, false);
+    radv_ps5_memory_free(&bo->memory);
+diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -275,14 +275,51 @@
+    return bytes > 0 ? (uint64_t)bytes : 0;
+ }
+ 
++/* The least free run counted as memory the GPU can have: a run under it holds
++ * no block an application's allocator makes of device memory. */
++#define RADV_PS5_COUNTED_RUN (UINT64_C(4) << 20)
++#define RADV_PS5_COUNTED_RUNS 64
++
++/* Every free run of the pool of RADV_PS5_COUNTED_RUN or more: libkernel gives
++ * the largest run in a range, so each is the largest in a part not searched
++ * yet, and the parts beside it are searched next. The pool's free memory lies
++ * in several runs once the CPU, which draws on it too, has allocated and freed,
++ * and an allocation needs one run of its own, not the largest: counting the
++ * largest alone halved the budget of a title whose 10.7 GiB free lay in runs of
++ * 6.5 GiB and less (magnitude_ps5, 2026-12-13). */
+ uint64_t
+ radv_ps5_memory_available_bytes(void)
+ {
+    const int64_t pool = sceKernelGetDirectMemorySize();
+-   int64_t start = -1;
+-   size_t available = 0;
+-   if (pool <= 0 || sceKernelAvailableDirectMemorySize(0, pool, RADV_PS5_PAGE_BYTES, &start, &available) != 0)
++   if (pool <= 0)
+       return 0;
++   int64_t lows[RADV_PS5_COUNTED_RUNS], highs[RADV_PS5_COUNTED_RUNS];
++   unsigned parts = 1, runs = 0;
++   uint64_t available = 0;
++   lows[0] = 0;
++   highs[0] = pool;
++   while (parts > 0 && runs < RADV_PS5_COUNTED_RUNS) {
++      parts--;
++      const int64_t low = lows[parts], high = highs[parts];
++      if (high - low < (int64_t)RADV_PS5_COUNTED_RUN)
++         continue;
++      int64_t start = -1;
++      size_t size = 0;
++      if (sceKernelAvailableDirectMemorySize(low, high, RADV_PS5_PAGE_BYTES, &start, &size) != 0 ||
++          size < RADV_PS5_COUNTED_RUN || start < low)
++         continue;
++      available += size;
++      runs++;
++      /* The parts beside it, as many as there is room to keep. */
++      if (parts < RADV_PS5_COUNTED_RUNS) {
++         lows[parts] = low;
++         highs[parts++] = start;
++      }
++      if (parts < RADV_PS5_COUNTED_RUNS) {
++         lows[parts] = start + (int64_t)size;
++         highs[parts++] = high;
++      }
++   }
+    return available;
+ }
+ 

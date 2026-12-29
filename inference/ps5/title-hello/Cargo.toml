@@ -1,0 +1,29 @@
+[package]
+name = "magnitude-ps5-title-hello"
+description = "Step T0 of the server's title port: Rust std as a PS5 title, reporting to the kernel log"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "title-hello"
+path = "src/main.rs"
+
+[lints.rust]
+# The PS5 target (../x86_64-sie-freebsd.json) names a vendor rustc's own targets do not;
+# title/build.sh sets ps5_title.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_vendor, values("sie"))', 'cfg(ps5_title)'] }
+
+[dependencies]
+# T1: the server's async runtime, as it serves (service/server).
+tokio = { version = "1.53", features = ["rt-multi-thread", "net", "io-util", "time", "macros"] }
+libc = "0.2"
+mio = { version = "1", features = ["os-poll", "os-ext"] }
+
+# A title links ps5-title-rt; a payload, ps5-std-rt.
+[target.'cfg(all(target_vendor = "sie", ps5_title))'.dependencies]
+ps5-title-rt = { path = "../title-rt" }
+
+[target.'cfg(all(target_vendor = "sie", not(ps5_title)))'.dependencies]
+ps5-std-rt.workspace = true

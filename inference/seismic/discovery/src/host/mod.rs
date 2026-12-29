@@ -6,6 +6,10 @@
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+// The PS5's readings build on every host for their tests; only its live
+// readings are the console's own.
+#[cfg(any(target_vendor = "sie", test))]
+mod ps5;
 #[cfg(target_os = "windows")]
 mod windows;
 
@@ -13,6 +17,8 @@ mod windows;
 use linux as platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
+#[cfg(target_vendor = "sie")]
+use ps5 as platform;
 #[cfg(target_os = "windows")]
 use windows as platform;
 

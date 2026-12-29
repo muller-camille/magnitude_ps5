@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use magnitude_engine::error::{LoadError, UnloadCause};
 use magnitude_engine::options::ExecutionManifest;
 use magnitude_engine::worker::protocol::LoadProgress;
-use magnitude_engine::worker::transport::{FramedTransport, stdio_worker_transport};
+use magnitude_engine::worker::transport::{FramedTransport, WorkerTransport, stdio_worker_transport};
 use magnitude_engine::LoadAttempt;
 use magnitude_engine::worker::{
     EngineClient, WorkerConnection, WorkerEnd, WorkerExit, WorkerProcess, WorkerReport, connect_worker,
@@ -56,6 +56,21 @@ pub fn run_inference_worker(threads: std::num::NonZeroUsize) -> ! {
         eprintln!("inference worker ended: {:?}", served.exit);
     }
     served.end_process(code)
+}
+
+/// An inference worker within the service, on a thread of it (the PS5's,
+/// [`crate::worker_process`]): serve one load over `transport` as
+/// [`run_inference_worker`] does, then drop what the load holds, which no process end releases
+/// here, and return the code a worker process would end with.
+pub fn serve_inference_worker(transport: impl WorkerTransport) -> i32 {
+    let served = serve_worker(transport);
+    let code = worker_exit_code(&served.exit);
+    if code != 0 {
+        tracing::warn!(exit = ?served.exit, "inference worker ended");
+    }
+    // Joins the load's teardown.
+    drop(served);
+    code
 }
 
 /// How long a load failure waits for an ended worker's exit status.

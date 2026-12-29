@@ -6,8 +6,16 @@ use magnitude_service_contracts::bootstrap_protocol::IcnInstallationDeclaration;
 const MAX_DECLARATION_BYTES: u64 = 64 * 1024;
 
 pub(crate) fn executable_name() -> String {
-    format!("{}{}", env!("CARGO_BIN_NAME"), std::env::consts::EXE_SUFFIX)
+    format!("{}{}", super::EXECUTABLE, EXECUTABLE_SUFFIX)
 }
+
+/// The suffix of an installation's executable: the host's.
+#[cfg(not(target_vendor = "sie"))]
+const EXECUTABLE_SUFFIX: &str = std::env::consts::EXE_SUFFIX;
+
+/// The suffix of an installation's executable: a PS5 payload's, `.elf`.
+#[cfg(target_vendor = "sie")]
+const EXECUTABLE_SUFFIX: &str = ".elf";
 
 /// A verified installation: `installation.json`, `bin/`, the model planner inputs and, where the
 /// host's engine loads NVRTC, `runtime/` (integration spec §11.1).

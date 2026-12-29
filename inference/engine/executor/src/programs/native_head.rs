@@ -411,6 +411,10 @@ struct CheckedHeadEntries {
     copy: [(&'static str, Element); 1],
     input: [(&'static str, Element); 6],
     attention: CheckedAttentionEntries,
+    /// The priming graph's projection, key and value only, as `preparation.rs` prepares the
+    /// native one (`AttentionBinding::as_key_value_only`): its absent indexer query is the query
+    /// segment's element, where the attention's own reads the indexer's.
+    priming: CheckedAttentionEntries,
     feed_forward: CheckedHeadFeedForwardEntries,
     bank: Option<CheckedBankEntries>,
     features: [(&'static str, Element); 2],
@@ -445,6 +449,7 @@ impl CheckedHeadEntries {
                 ("CW", binding.combine),
             ],
             attention: CheckedAttentionEntries::new(binding.attention, backend, false)?,
+            priming: CheckedAttentionEntries::new(binding.attention.as_key_value_only(binding.attention.norm), backend, false)?,
             feed_forward: match binding.feed_forward {
                 FeedForwardProgramSlot::Dense(binding) => {
                     CheckedHeadFeedForwardEntries::Dense(CheckedDenseEntries::new(binding))
@@ -486,7 +491,7 @@ impl CheckedHeadEntries {
             input: G::bind_ranged(&self.input),
             copy: G::bind(&self.copy),
             attention: self.attention.entries()?,
-            priming_project: self.attention.entries::<G>()?.project,
+            priming_project: self.priming.entries::<G>()?.project,
             feed_forward: match &self.feed_forward {
                 CheckedHeadFeedForwardEntries::Dense(entries) => {
                     HeadFeedForwardEntries::Dense(entries.entries())

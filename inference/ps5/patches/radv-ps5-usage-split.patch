@@ -1,0 +1,26 @@
+diff -ru a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -3419,8 +3419,22 @@
+          /* Distribute the total free space (2/3rd as VRAM and 1/3rd as GTT) to match the heap
+           * sizes, and align down to the page size to be conservative.
+           */
++#ifdef RADV_PS5
++         /* One pool behind both heaps: its free space goes to each in proportion
++          * to the room the heap has left, not to its size. Two thirds to a VRAM
++          * heap near its size was free space nothing could allocate: an
++          * application's buffers growing in GTT were refused with 485 MiB of the
++          * pool free (magnitude_ps5, 2026-12-13). In MiB, so the product fits. */
++         const uint64_t gtt_room = gtt_heap_size - MIN2(gtt_heap_size, gtt_internal_usage);
++         const uint64_t rooms_mib = (vram_vis_free_space + gtt_room) >> 20;
++         vram_vis_free_space = ROUND_DOWN_TO(
++            MIN2(rooms_mib ? (((total_free_space >> 20) * (vram_vis_free_space >> 20) / rooms_mib) << 20) : 0,
++                 vram_vis_free_space),
++            pdev->info.gart_page_size);
++#else
+          vram_vis_free_space =
+             ROUND_DOWN_TO(MIN2((total_free_space * 2) / 3, vram_vis_free_space), pdev->info.gart_page_size);
++#endif
+          uint64_t gtt_free_space = total_free_space - vram_vis_free_space;
+ 
+          memoryBudget->heapBudget[vram_vis_heap_idx] = vram_vis_free_space + vram_vis_internal_usage;

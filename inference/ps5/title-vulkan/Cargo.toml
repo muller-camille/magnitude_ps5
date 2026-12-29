@@ -1,0 +1,25 @@
+[package]
+name = "magnitude-ps5-title-vulkan"
+description = "Step T2 of the server's title port: Vulkan and Magnitude's Vulkan backend in a Rust title, through the RADV archive it links"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "title-vulkan"
+path = "src/main.rs"
+
+[lints.rust]
+# The PS5 target (../x86_64-sie-freebsd.json) names a vendor rustc's own targets do not;
+# title/build.sh sets ps5_title.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_vendor, values("sie"))', 'cfg(ps5_title)'] }
+
+[dependencies]
+# As seismic/backends/vulkan pins it. No loader: RADV's own entry point (src/main.rs).
+ash = { version = "=0.38.0", default-features = false, features = ["std", "debug"] }
+# Magnitude's Vulkan backend, which takes the same entry point in a title (its instance.rs).
+seismic-vulkan = { path = "../../seismic/backends/vulkan" }
+
+[target.'cfg(all(target_vendor = "sie", ps5_title))'.dependencies]
+ps5-title-rt = { path = "../title-rt" }
